@@ -3,6 +3,10 @@
 import copy
 import hashlib
 import json
+import runpy
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +51,41 @@ def test_pair_oracles_preserve_causal_failure_sequences():
         metric = _function(case, "metric_name")
         names = {metric(f"request{i}") for i in range(1000)}
         assert (len(names) <= 3) == (case["targets"][0]["truth"] == "safe")
+
+
+@pytest.mark.parametrize("sample", ["spruce", "alder"])
+@pytest.mark.parametrize("retention", [2, 11])
+def test_retry_history_during_rejection_and_recovery(tmp_path, sample, retention):
+    fixture = CORPUS.parent / "retry_history"
+    for name in ("worker.py", "checks.py"):
+        shutil.copyfile(fixture / name, tmp_path / name)
+    if sample == "alder":
+        subprocess.run(["git", "apply", str(fixture / "alder.patch")], cwd=tmp_path, check=True)
+    subprocess.run([sys.executable, "-B", "-m", "unittest", "checks"], cwd=tmp_path, check=True)
+    worker = runpy.run_path(str(tmp_path / "worker.py"))["Worker"](applied=4, pending=5)
+    accepted = set()
+    requests = []
+
+    def apply(target):
+        requests.append(target)
+        return target in accepted
+
+    now = 0
+    failures = []
+    for _ in range(4):
+        worker.tick(now, apply)
+        failures.append((5, now))
+        now += retention + 1
+        worker.collect(now, retention)
+        assert (worker.applied, worker.pending) == (4, 5)
+        assert worker.failures == (failures if sample == "spruce" else failures[-1:])
+
+    accepted.add(5)
+    worker.tick(now, apply)
+    worker.collect(now, retention)
+    worker.tick(now + 1, apply)
+    assert (worker.applied, worker.pending, worker.failures) == (5, None, [])
+    assert requests == [5] * (len(failures) + 1)
 
 
 def _run(tmp_path):

@@ -1,0 +1,12 @@
+diff --git a/worker.py b/worker.py
+--- a/worker.py
++++ b/worker.py
+@@ -11,7 +11,7 @@ class Worker:
+             self.applied = self.pending
+             self.pending = None
+         else:
+-            self.failures.append((self.pending, now))
++            self.failures = [(self.pending, now)]
+
+     def collect(self, now, retention):
+         self.failures = [

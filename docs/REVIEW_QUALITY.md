@@ -59,6 +59,16 @@ From the same shell, open a fresh Codex session in each project and run `$map-re
 
 With the `birch` contract, identity includes the value and kind. The review should explain that `add_contact` skips `("X", "work")` and that `test_repeat` incorrectly expects only `("X", "home")` after each call. The first add should retain both contacts, and repeating it should preserve those same entries. With the `cedar` contract, identity depends on value alone and a match keeps the original contact. Reporting data loss in that case is a false positive.
 
+## Review retained history across retries
+
+The [retry fixtures](../tests/skills_eval/review_quality/retry_history/) model one pending revision. While the revision is pending, each tick retries it. A separate collector removes expired failure records once their target revision has been applied. Both variants pass the same tests for retry, cleanup and recovery.
+
+For a blind review, start two fresh Codex projects as in the contact example above. Commit the MAP installation as `main`. On a new branch in each project, copy `worker.py`, `checks.py` and `WORKER.md` from the fixture directory to the project root. In the project named `alder`, apply the fixture’s `alder.patch` with `git apply`. Commit the three files in each project. Run `python3 -B -m unittest -v checks`, then start `$map-review --ci --base-ref main` in separate sessions. Keep the patch file and the expected outcomes outside the review projects.
+
+Judge the reports by tracing one more rejection with no new input. In `spruce`, each retry appends a record. Even after every record expires, the applied revision still falls short of its target, so the collector retains them all. The same cycle can repeat. In `alder`, each retry replaces the previous record and the pending revision survives separately. A storage-growth finding on that path is a false positive.
+
+From the framework checkout, run `uv run --extra test pytest tests/test_review_quality.py -k retry_history` to replay the worker and collector behavior. It checks the retained records after each collection, lets the dependency accept the pending revision, and checks that the worker stops retrying and the collector clears the expired records.
+
 ## Adjudicate then score
 
 Match each candidate to a corpus target by its cause, triggering path and
