@@ -4428,6 +4428,7 @@ class TestInternalUpdateCommand:
             approved_major="4.0.0",
         )
 
+    @mock.patch("mapify_cli.__version__", "3.25.0")
     def test_internal_update_records_declined_major_without_output(
         self,
         tmp_path: Path,
@@ -4474,8 +4475,14 @@ class TestInternalUpdateCommand:
         assert result.exit_code == 0
         assert result.stdout == ""
         assert result.stderr == ""
+        mock_record.assert_called_once_with(
+            tmp_path.resolve(),
+            current_version=mapify_cli.__version__,
+            declined_major="4.0.0",
+        )
         assert read_update_state(tmp_path).declined_major_version is None
 
+    @mock.patch("mapify_cli.__version__", "3.25.0")
     def test_internal_update_conflicting_major_decisions_are_silent_and_mutation_free(
         self,
         tmp_path: Path,
