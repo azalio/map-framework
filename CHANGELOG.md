@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-11-29
+
 ### Removed
 
 - MAP no longer ships the Safety Guardrails hook for Claude or Codex. On upgrade, MAP removes the shipped hook and its registrations. Existing filename and shell command patterns in `.map/config.yaml` no longer have an effect. Staging a file such as `.env` or `.env.example` no longer blocks the end of a turn on the filename alone. The hook’s verifier-specific write checks and additional Git checks for `--autonomy` are also removed. Claude still evaluates the native Git deny rules in its local settings. (#705)
