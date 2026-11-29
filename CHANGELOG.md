@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- MAP no longer ships the Safety Guardrails hook for Claude or Codex. Upgrading removes its filename and shell command filters, including patterns from `.map/config.yaml`. Staging a file named `.env` or `.env.example` no longer blocks the end of a turn. The hook’s verifier-specific write checks and additional Git checks for `--autonomy` are also removed. Claude still evaluates the native Git deny rules in its local settings. (#705)
+- MAP no longer ships the Safety Guardrails hook for Claude or Codex. On upgrade, MAP removes the shipped hook and its registrations. Existing filename and shell command patterns in `.map/config.yaml` no longer have an effect. Staging a file such as `.env` or `.env.example` no longer blocks the end of a turn on the filename alone. The hook’s verifier-specific write checks and additional Git checks for `--autonomy` are also removed. Claude still evaluates the native Git deny rules in its local settings. (#705)
 
 ### Added
+
+- Plan a feature that spans multiple Git repositories from one checkout. MAP checks each repository’s changes against its recorded base and runs its local command in the current checkout. Once all local checks pass, MAP runs the joint check from the coordinator checkout. (#717)
+- Run `/map-check --mutations PLAN.json` to see which small source changes your selected tests detect. The report lists changes that passed the tests and those the run left untested. (#722)
+- Maintainers can replay paired reviews of contact identity and retry history. The cases vary the contact contract or how much history one more background retry retains. (#725, #726)
 
 - Reviewers preserve substantive discarded hypotheses for parent verification at Step A.3. Snapshot-bound candidate audits keep incomplete reviews unsealed, require checked refutations, and link restored defects to the existing finding validation gate.
 - Codex can explicitly recheck discarded candidates in the pending round, resuming admitted readers without bypassing source evidence, role contracts or independent validation.
@@ -19,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An offline paired review evaluator reports precision/recall before and after verification and identifies true defects lost or recovered, with neutral context exports and hash-bound independently adjudicated reports.
 
 ### Fixed
+
+- After a Codex review loses its connection, the runner resumes interrupted readers and collects the remaining reports. If a required reader fails, the verdict keeps the other readers’ findings and marks the review incomplete. (#710)
+- Codex reviewers can reread the frozen diff and source files by line number. When a reviewer requests an admitted file with the wrong prefix, the runner returns the resource ID to retry in the same session. (#709, #716)
+- Adding a citation or moving a line keeps the finding ID and its feedback. New evidence makes the updated finding eligible for publication. (#715)
+- If the review runner cannot import PyYAML, the error tells you to rerun the review with the Python interpreter that has mapify installed. (#725)
+- Hook counters are stored separately from workflow progress. The next state-changing command can recover a complete state record with a recognized trailing fragment and saves the original before resuming. (#706)
+- Regenerating the verification summary preserves successful acceptance proofs. Changing a proof input still requires a new run. (#707)
+- Resuming a plan counts subtask contracts and schedules prerequisites first. A dependency cycle is reported before execution state changes. (#713)
+- After an acceptance revision, edit reminders and the first message after compaction show the current subtask and phase in sequential mode, or each member’s phase in the active wave. (#718)
+- `/map-plan` records what already works and what needs to change. When you reject a proposed restriction, the planner removes it from requirements, subtasks and checks. (#719)
+- On a branch with no workflow, asking for the current or next step returns `no_workflow`. The branch stays idle and the MAP workflow gate allows edits. (#723)
 
 - A compatible transport update preserves pending review rounds, including completed checks, reviewer reports and delivery progress. Scripts explicitly selected with `--policy-file` still bind the review. (#704)
 
