@@ -18,6 +18,11 @@ from mapify_cli.delivery.managed_file_copier import (
 )
 
 RETIRED_SAFETY_HOOK = "safety-guardrails.py"
+_WORKTREE_ROOT = "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+RETIRED_CODEX_COMMAND = (
+    f'CLAUDE_PROJECT_DIR="{_WORKTREE_ROOT}" python3 '
+    f'"{_WORKTREE_ROOT}/.codex/hooks/{RETIRED_SAFETY_HOOK}"'
+)
 _CLAUDE_LAUNCHERS = {
     f"$CLAUDE_PROJECT_DIR/.claude/hooks/{RETIRED_SAFETY_HOOK}",
     f'"$CLAUDE_PROJECT_DIR"/.claude/hooks/{RETIRED_SAFETY_HOOK}',
@@ -37,6 +42,15 @@ def _groups(settings: dict) -> Iterator[tuple[str, dict, list]]:
 def _command(hook: Any) -> str:
     value = hook.get("command") if isinstance(hook, dict) else None
     return value if isinstance(value, str) else ""
+
+
+def has_retired_codex_registration(settings: dict) -> bool:
+    return any(
+        _command(hook) == RETIRED_CODEX_COMMAND
+        for event, _, hooks in _groups(settings)
+        if event == "PreToolUse"
+        for hook in hooks
+    )
 
 
 def read_settings_for_refresh(path: Path) -> dict:

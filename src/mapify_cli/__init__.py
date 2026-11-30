@@ -1505,7 +1505,7 @@ def init(
         try:
             counts = codex_provider.install(project_path)
         except RuntimeError as exc:
-            console.print(f"[red]Error:[/red] {exc}")
+            console.print(f"Error: {exc}", markup=False, soft_wrap=True)
             raise typer.Exit(1) from exc
         total = sum(counts.values())
         tracker.complete("create-codex", f"{total} files")

@@ -1286,6 +1286,8 @@ Claude-then-Codex order, retain `.claude/skills/map-upgrade` and
 are present, `mapify check`/`doctor` operate in codex mode. The default provider
 (without `--provider` flag) remains Claude Code.
 
+Codex can load project hooks from the primary checkout when you run it in a linked Git worktree. If that checkout still registers the retired MAP hook, `mapify init . --provider codex` identifies the primary checkout. For a MAP-managed hook, run the printed refresh command with the same version of `mapify`, then retry the installation in the linked worktree. For a project-owned hook, restore the script in the linked worktree or update its registration in the primary checkout.
+
 ## Navigation
 
 - **Skill-eval (trigger accuracy & description tuning):** see [docs/SKILL-EVAL.md](SKILL-EVAL.md)

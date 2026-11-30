@@ -9,7 +9,10 @@ Never touches .claude/.
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import shutil
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -32,7 +35,9 @@ from mapify_cli.delivery.managed_file_copier import (
     copy_managed_file,
 )
 from mapify_cli.delivery.retired_hooks import (
+    RETIRED_CODEX_COMMAND,
     RETIRED_SAFETY_HOOK,
+    has_retired_codex_registration,
     project_owns_retired_script,
     remove_retired_safety_hook,
 )
@@ -134,9 +139,7 @@ def _is_map_managed_codex_hook(hook: Any, managed_names: frozenset[str]) -> bool
     if not isinstance(command, str):
         return False
     # Only the exact retired MAP launcher belongs to the installer.
-    root = "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-    retired_command = f'CLAUDE_PROJECT_DIR="{root}" python3 "{root}/.codex/hooks/{RETIRED_SAFETY_HOOK}"'
-    if command == retired_command:
+    if command == RETIRED_CODEX_COMMAND:
         return RETIRED_SAFETY_HOOK in managed_names
     return any(
         f".codex/hooks/{name}" in command
@@ -269,6 +272,46 @@ def _install_codex_hooks_json(src: Path, dst: Path, hooks_dir_src: Path) -> None
     _atomic_write(dst, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
 
 
+def _check_primary_checkout_hooks(project_path: Path) -> None:
+    if not (project_path / ".git").is_file():
+        return
+    try:
+        listing = subprocess.check_output(
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            cwd=project_path, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+    # Git lists the primary checkout first. Bare repositories have no primary checkout.
+    fields = listing.partition(b"\0\0")[0].split(b"\0")
+    if not fields[0].startswith(b"worktree ") or b"bare" in fields:
+        return
+    primary = Path(os.fsdecode(fields[0].removeprefix(b"worktree ")))
+    if primary.resolve() == project_path.resolve():
+        return
+    settings = primary / ".codex" / "hooks.json"
+    if not has_retired_codex_registration(_load_json_object(settings) or {}):
+        return
+    directory = project_path / ".codex"
+    script = directory / "hooks" / RETIRED_SAFETY_HOOK
+    if script.is_file() and project_owns_retired_script(directory):
+        return
+
+    message = f"Codex loads {settings}, which still runs {RETIRED_SAFETY_HOOK} in this worktree.\n"
+    if project_owns_retired_script(settings.parent):
+        raise RuntimeError(
+            f"{message}Install the project-owned script at {script} or update its "
+            "registration in the primary checkout, then retry."
+        )
+    raise RuntimeError(
+        f"{message}Remove the retired registration there or refresh the primary "
+        "Codex installation with the command below, then retry.\n"
+        f"(cd {shlex.quote(str(primary))} && mapify init . --force --no-git "
+        "--provider codex --refresh-existing)"
+    )
+
+
 def create_codex_files(project_path: Path) -> dict[str, int]:
     """Copy Codex template files into target project.
 
@@ -313,6 +356,8 @@ def create_codex_files(project_path: Path) -> dict[str, int]:
 
     if not codex_templates.exists():
         return empty_counts
+
+    _check_primary_checkout_hooks(project_path)
 
     if map_scripts_src.exists():
         link = _first_symlink_component(project_path, map_scripts_dst)
