@@ -279,8 +279,8 @@ Start before any capture or fan-out. Stdout is a compact summary (full rows stay
 fourth automatic round. A round is a review/fix iteration, not a reviewer/tool
 retry or an ordering collection. Pending admission restores its identity and inferred mode; all other inputs must still match.
 Completed rounds are immutable. Use `--round-id <stored-id>` for an explicit retry. Do not dispatch reviewers when admission reports `completed: true`. For a stale pending round or one whose reviewers could not run,
-explicitly run `abandon_review_round <round-id> --reason "<why>"` through the runner before new admission;
-abandonment preserves audit/findings and consumes an unsuccessful attempt, never resets the cap (out-of-harness review: see reference).
+run `abandon_review_round <round-id> --reason "<why>"` before starting a new round. The runner keeps the audit trail and findings.
+An abandoned round counts toward the three-attempt cap only if the ledger already contains a verdict for that round. For reviews outside the harness, see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates).
 After the initial full review, verified baseline/static impact enables incremental
 prioritization of delta + affected dependencies + unresolved findings, not exemption
 from admitted required_files coverage. Unknown impact retains full-scope fallback.
