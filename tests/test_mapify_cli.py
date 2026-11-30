@@ -2430,6 +2430,99 @@ class TestRefreshExistingInit:
                         decision = json.loads(result.stdout or "{}").get("hookSpecificOutput", {})
                         assert decision.get("permissionDecision") != "deny"
 
+    @pytest.fixture
+    def linked_codex_checkouts(self, tmp_path):
+        primary = tmp_path / "primary [checkout]"
+        linked = tmp_path / "feature"
+        subprocess.run(["git", "init", "-q", str(primary)], check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=MAP", "-c", "user.email=map@example.test",
+             "commit", "-qm", "initial", "--allow-empty"],
+            cwd=primary, check=True,
+        )
+        subprocess.run(["git", "worktree", "add", "--detach", str(linked)], cwd=primary, check=True)
+        return primary, linked
+
+    @pytest.mark.parametrize("refresh", [False, True], ids=["init", "refresh"])
+    def test_linked_codex_install_with_retired_primary_hook(
+        self, tmp_path, monkeypatch, linked_codex_checkouts, refresh
+    ):
+        from mapify_cli.delivery.managed_file_copier import copy_managed_file
+
+        primary, linked = linked_codex_checkouts
+        args = ["init", ".", "--force", "--provider", "codex", "--no-git"]
+        for checkout in [primary, linked] if refresh else [primary]:
+            monkeypatch.chdir(checkout)
+            setup = runner.invoke(app, [*args, "--mcp", "none"])
+            assert setup.exit_code == 0, setup.output
+
+        # The 3.35.1 launcher resolves the script from the calling worktree.
+        root = "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+        relative = Path(".codex/hooks/safety-guardrails.py")
+        command = f'CLAUDE_PROJECT_DIR="{root}" python3 "{root}/{relative.as_posix()}"'
+        custom = {"type": "command", "command": "echo .codex/hooks/safety-guardrails.py"}
+        hooks = primary / ".codex/hooks.json"
+        data = json.loads(hooks.read_text())
+        data["hooks"]["PreToolUse"].append(
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": command}, custom]}
+        )
+        old_settings = json.dumps(data)
+        hooks.write_text(old_settings)
+        source = tmp_path / "old.py"
+        source.write_text("print('{}')\n")
+        assert copy_managed_file(source, primary / relative, "3.35.1").success
+        if refresh:
+            assert copy_managed_file(source, linked / relative, "3.35.1").success
+
+        monkeypatch.chdir(linked)
+        install = [*args, "--refresh-existing"] if refresh else [*args, "--mcp", "none"]
+        blocked = runner.invoke(app, install)
+        assert blocked.exit_code == 1, blocked.output
+        assert shlex.quote(str(primary)) in blocked.output
+        assert "mapify init . --force --no-git --provider codex --refresh-existing" in blocked.output
+        assert hooks.read_text() == old_settings
+        assert (primary / relative).is_file()
+        assert (linked / relative).exists() is refresh
+        assert (linked / ".codex/hooks.json").exists() is refresh
+
+        monkeypatch.chdir(primary)
+        repaired = runner.invoke(app, [*args, "--refresh-existing"])
+        assert repaired.exit_code == 0, repaired.output
+        registered = [h for group in json.loads(hooks.read_text())["hooks"]["PreToolUse"] for h in group["hooks"]]
+        assert all(h["command"] != command for h in registered)
+        assert custom in registered
+        monkeypatch.chdir(linked)
+        retried = runner.invoke(app, install)
+        assert retried.exit_code == 0, retried.output
+        assert not (linked / relative).exists()
+        assert (linked / ".codex/hooks/workflow-gate.py").is_file()
+
+    def test_linked_codex_install_with_project_owned_hook(self, monkeypatch, linked_codex_checkouts):
+        from mapify_cli.delivery.retired_hooks import (
+            RETIRED_CODEX_COMMAND,
+            RETIRED_SAFETY_HOOK,
+        )
+
+        primary, linked = linked_codex_checkouts
+        script = Path(".codex/hooks") / RETIRED_SAFETY_HOOK
+        (primary / script).parent.mkdir(parents=True)
+        (primary / script).write_text("print('custom')\n")
+        settings = primary / ".codex/hooks.json"
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"hooks": [{"type": "command", "command": RETIRED_CODEX_COMMAND}]}
+        ]}}))
+        monkeypatch.chdir(linked)
+        args = ["init", ".", "--provider", "codex", "--force", "--no-git"]
+        blocked = runner.invoke(app, args)
+        assert blocked.exit_code == 1
+        assert "Install the project-owned script" in blocked.output
+        (linked / script).parent.mkdir(parents=True)
+        (linked / script).write_text("print('linked')\n")
+        retried = runner.invoke(app, args)
+        assert retried.exit_code == 0, retried.output
+        assert (linked / script).read_text() == "print('linked')\n"
+        assert (primary / script).read_text() == "print('custom')\n"
+
     @pytest.mark.parametrize(("provider", "scope"), [
         ("claude", "local"), ("claude", "project"), ("claude", "user"),
         ("codex", "project"), ("codex", "user"),

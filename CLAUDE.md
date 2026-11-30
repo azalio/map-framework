@@ -42,7 +42,7 @@ Validation:
 - When changing what a planning agent should consider, inspect the prompt it actually receives on each provider. Run the same request with and without one explicit constraint to check that the plan changes for the right reason.
 - Before changing a reviewer prompt for a missed defect, give fresh sessions a case with the defect and a control. Vary only the contract clause or implementation detail that determines the outcome. For a background retry, check what the next cycle changes without a new request. Compare the final reports for the missed defect and a false alarm in the control.
 - When a runner counts a failed test as evidence, run it against a passing baseline, a real assertion failure and a setup failure. Strengthen a test that misses a known boundary and check that it catches the same fault on the next run.
-- When retiring an installed component, test a fresh install and an upgrade from the old layout. Check the provider’s active configuration after the upgrade. Preserve independently owned programs. Derive removal of the shipped file from its ownership, without interpreting user shell commands.
+- When retiring an installed component, test a fresh install and an upgrade from the old layout. Check the provider’s active configuration after the upgrade. In a linked worktree, verify which checkout supplies the hook registration and which checkout the command uses to find its script. Preserve independently owned programs. Derive removal of the shipped file from its ownership, without interpreting user shell commands.
 - When changing user-facing behavior, also update relevant docs:
   - `README.md` (quick-start)
   - `docs/USAGE.md` (workflows and CLI usage)

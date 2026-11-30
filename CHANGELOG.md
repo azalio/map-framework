@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When a linked Git worktree inherits the retired MAP-managed hook from the primary checkout, `mapify init --provider codex` shows where to refresh the hook configuration before retrying. (#729)
+
 ## [4.0.0] - 2026-11-29
 
 ### Removed
