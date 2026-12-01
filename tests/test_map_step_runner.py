@@ -19364,7 +19364,7 @@ class TestRoleReviewers:
             roles=["maintainer"],
         )["prompts"]["maintainer"]["prompt"]
         for marker in (
-            "A1.", "A2.", "A3.",
+            "A1.", "A2.", "A3.", "A4. Comment promises",
             "\nB.", "\nC.", "\nD.", "\nE.", "\nF.", "\nG.",
             "H1.", "H2.", "H3.",
             "\nI.",
