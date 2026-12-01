@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-01
+
 ### Added
 
 - In `map-review`, the maintainer reviewer checks edited comments and comments that describe changed behavior against callers, tests or the documented contract. The reviewer reports a workaround as a defect only when they can identify what triggers the failure and what goes wrong. A comment that only repeats the code does not affect the verdict. (#733)
