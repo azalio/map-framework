@@ -240,14 +240,13 @@ TEST QUALITY REQUIREMENTS — avoid "2+2=4" tests:
 - Every test must verify SEMANTIC BEHAVIOR, not just that a single branch executes.
   Bad: "returns error when input is nil" (trivial nil-check).
   Good: "returns NotFound error and does NOT call downstream API when input is nil".
-- Tests must assert MULTIPLE CONSEQUENCES of an action (side effects, return values,
-  state changes, calls to dependencies). A test that asserts only one thing from
-  a single if-branch is trivial — combine it with assertions about what else
-  should or should NOT happen.
+- Assert the consequences promised by the contract (return value, persisted state,
+  dependency calls). A single assertion can fully check preservation when a
+  forbidden write would change the observed value.
 - Prefer scenario-based tests that exercise a CHAIN of behavior (setup → action →
   verify multiple outcomes) over unit-level tests that check one field.
-- For each test name the assertion that fails if the code does nothing (returns
-  `None`/`[]`/`{}`/`""`, no side effect). None → the test is vacuous: rewrite or drop it.
+- Name the assertion that detects omitted required work or a forbidden effect.
+  For preservation, exercise the operation and check what must remain intact.
 - Aim for at least 60% of tests being full semantic scenarios (multi-step, multi-assert).
 
 Output:
@@ -304,7 +303,9 @@ fi
 **Then evaluate test results:**
 
 - **Tests FAIL with assertion/import errors** → GOOD. This is the expected TDD state ("Red" phase). But also run the quality check below before proceeding.
-- **Tests PASS** → PROBLEM. Tests are trivial or not testing real behavior. Go back to TEST_WRITER with feedback: "Tests pass without implementation. Tests must assert behavior that requires code to be written."
+- **Tests PASS** → Check whether the criterion already holds. Keep a passing
+  preservation test that would catch the forbidden effect. For missing new
+  behavior, ask TEST_WRITER for a test that exposes the gap.
 - **Tests have syntax errors** → Go back to TEST_WRITER with feedback to fix syntax.
 
 **Quality gate (run even if tests correctly fail):**
@@ -312,7 +313,9 @@ fi
 Review the test files and classify each test as:
 - **Semantic** — tests real behavior with multi-step scenario or multi-assert verification
 - **Trivial ("2+2=4")** — tests a single if-branch or obvious nil-check with one assert
-- **Vacuous** — stays green against a do-nothing implementation; even one → back to TEST_WRITER to rewrite it
+- **Vacuous** — observes no consequence of violating its contract. Return it to
+  TEST_WRITER with the missing observation. A preservation test is semantic when
+  its assertion detects a forbidden effect, even if a no-op passes.
 
 If more than 40% of tests are trivial, go back to TEST_WRITER with feedback:
 "Too many trivial tests. [N] of [M] tests are single-branch checks. Merge trivial
