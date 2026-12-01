@@ -14838,7 +14838,7 @@ REVIEW_PROMPT_SPECS: dict[str, dict[str, str]] = {
 - Code correctness and logic errors
 - Security vulnerabilities (OWASP top 10)
 - Standards compliance
-- Test coverage gaps
+- Test coverage gaps: omission exposes missing work; a forbidden effect exposes a broken preservation guarantee. A bare call checks neither.
 - Performance issues""",
     },
     "predictor": {

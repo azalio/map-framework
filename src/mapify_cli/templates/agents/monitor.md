@@ -1295,12 +1295,16 @@ for user in users:
 4. Validate test assertions are specific
 5. Apply the vacuous-test check below to every new or changed test
 
-**Vacuous-test check (do-nothing implementation).** For every new or changed
-test, name the assertion that would FAIL if the code under test were replaced by
-a do-nothing implementation: each function returns the empty value of its return
-type (`None`, `[]`, `{}`, `""`, `0`, `False`) and performs no side effect (no
-write, no call, no state change). No such assertion means the test is
-**vacuous**: it stays green when the code does nothing, so it verifies no behavior.
+**Vacuous-test check (do-nothing implementation).** Identify the behavior the
+test promises, then name a fault its assertions detect. For a required result
+or side effect, try an empty return with no work. For a preservation or
+no-action contract, try the forbidden effect instead: overwrite existing data,
+send the suppressed notification, or repeat the write. For a content guarantee, read the
+file after the operation. For a ban on writes or notifications, observe whether
+the action occurred; writing the same bytes preserves content but still writes.
+If the test observes no consequence of violating its contract, it is vacuous.
+For example, calling the operation without checking the protected state misses
+an overwrite.
 
 Typical vacuous shapes:
 - no assertion at all: `process(data)`
@@ -1328,14 +1332,14 @@ is the only test for a requirement, otherwise MEDIUM.
 - Tests cover happy path and errors
 - Tests are deterministic and isolated
 - Assertions validate specific behaviors
-- Every new or changed test fails against a do-nothing implementation
+- Each new or changed test detects a violation of the behavior it checks
 
 #### Common Failures
 - Hardcoded external dependencies
 - Missing tests for error cases
 - Flaky tests (time-dependent, order-dependent)
 - Generic assertions (assertTrue without specifics)
-- Vacuous tests that stay green against a do-nothing implementation
+- Tests with no observation that distinguishes the promised behavior from its violation
 
 #### Severity Mapping
 - **Critical**: Untestable design blocking all testing

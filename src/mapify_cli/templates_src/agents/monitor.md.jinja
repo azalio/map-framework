@@ -1226,14 +1226,14 @@ is the only test for a requirement, otherwise MEDIUM.
 - Tests cover happy path and errors
 - Tests are deterministic and isolated
 - Assertions validate specific behaviors
-- Every new or changed test fails against a do-nothing implementation
+- Each new or changed test detects a violation of the behavior it checks
 
 #### Common Failures
 - Hardcoded external dependencies
 - Missing tests for error cases
 - Flaky tests (time-dependent, order-dependent)
 - Generic assertions (assertTrue without specifics)
-- Vacuous tests that stay green against a do-nothing implementation
+- Tests with no observation that distinguishes the promised behavior from its violation
 
 #### Severity Mapping
 - **Critical**: Untestable design blocking all testing

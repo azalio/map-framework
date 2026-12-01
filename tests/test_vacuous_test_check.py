@@ -1,9 +1,7 @@
 """The vacuous-test rule shipped to Actor/Monitor/Evaluator and /map-tdd.
 
-The rule: a test is vacuous when it stays green against a do-nothing
-implementation. The examples in the shared partial are executed here against
-both a real and a do-nothing implementation, so a misclassified example in the
-prompt text fails this suite.
+A useful test detects a violation of the behavior it promises to check.
+The controls below omit required work or perform a forbidden write.
 """
 
 from __future__ import annotations
@@ -114,7 +112,7 @@ def test_vacuous_shapes_stay_green_against_do_nothing_implementation(
     case: Callable[[SimpleNamespace], None], tmp_path: Path
 ) -> None:
     case(_real_impl(tmp_path))
-    case(_do_nothing_impl(tmp_path))  # green on empty code: verifies nothing
+    case(_do_nothing_impl(tmp_path))  # these cases assert no relevant result
 
 
 @pytest.mark.parametrize("case", BEHAVIORAL, ids=lambda f: f.__name__)
@@ -153,7 +151,9 @@ def test_partial_examples_match_the_executed_fixtures() -> None:
     ],
 )
 def test_rule_ships_once_in_each_review_and_actor_prompt(rendered: str) -> None:
-    assert (REPO / rendered).read_text().count(RULE_HEADING) == 1
+    text = (REPO / rendered).read_text()
+    assert text.count(RULE_HEADING) == 1
+    assert 'forbidden effect' in text
 
 
 def test_monitor_treats_vacuous_tests_as_missing_coverage() -> None:
@@ -175,5 +175,32 @@ def test_monitor_treats_vacuous_tests_as_missing_coverage() -> None:
 )
 def test_map_tdd_quality_gate_rejects_any_vacuous_test(rendered: str) -> None:
     text = (REPO / rendered).read_text()
-    assert "the test is vacuous: rewrite or drop it" in text
-    assert "**Vacuous** — stays green against a do-nothing implementation" in text
+    assert "forbidden effect" in text
+    assert "stays green against a do-nothing implementation; even one" not in text
+
+
+@pytest.mark.parametrize("violation", ["none", "overwrite"])
+def test_assertion_on_preserved_content_detects_a_forbidden_write(
+    tmp_path: Path, violation: str
+) -> None:
+    from mapify_cli.delivery.file_copier import create_rules_dir
+
+    readme = tmp_path / ".claude/rules/learned/README.md"
+    readme.parent.mkdir(parents=True)
+    readme.write_text("custom")
+
+    def exercise() -> None:
+        create_rules_dir(tmp_path)
+        if violation == "overwrite":
+            readme.write_text("default")
+
+    def check_content() -> None:
+        exercise()
+        assert readme.read_text() == "custom"
+
+    if violation == "overwrite":
+        with pytest.raises(AssertionError):
+            check_content()
+    else:
+        check_content()
+    exercise()  # A call without an assertion accepts either outcome.
