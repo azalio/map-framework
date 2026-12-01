@@ -11,10 +11,13 @@ sources.
 from __future__ import annotations
 
 import filecmp
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
@@ -100,6 +103,36 @@ def test_acceptance_authoring_and_verifier_contract_delivered(tmp_path: Path) ->
         decomposer = decomposer_path.read_text(encoding="utf-8")
         assert "freeze_acceptance_contract" in decomposer
         assert "updated by final-verifier" not in decomposer
+
+
+@pytest.mark.parametrize(("provider", "skills"), [("claude", ".claude/skills"), ("codex", ".agents/skills")])
+def test_installed_tdd_refactor_handoff(tmp_path: Path, provider: str, skills: str) -> None:
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(
+        app, ["init", str(project), "--no-git", "--mcp", "none", "--provider", provider],
+    )
+    assert result.exit_code == 0, result.output
+    tdd = (project / skills / "map-tdd/SKILL.md").read_text()
+    actor_stage = tdd.split("## Phase: ACTOR in TDD Mode", 1)[1]
+    actor_dispatches = [block.lower() for block in re.findall(r"```(?:python|text)\n(.*?)\n```", actor_stage, re.DOTALL)
+                        if "<TDD_Mode>code_only</TDD_Mode>" in block
+                        or ("followup_task(" in block and "actor" in block.lower())]
+    assert any("refactor" in block or "simplif" in block for block in actor_dispatches), provider
+
+    refactor = re.search(r"^### [^\n]*refactor[^\n]*\n(.*?)(?:\n---|\Z)", actor_stage, re.IGNORECASE | re.DOTALL | re.MULTILINE)
+    assert refactor, provider
+    handoff = " ".join(refactor.group(1).lower().split())
+    assert re.search(r"monitor.{0,220}(compar|repeat|replay|re-run|rerun|check|verif|report|receiv)"
+                     r"|(pass|send|give|provide|include|attach|forward|hand off).{0,180}monitor", handoff)
+    assert "before" in handoff and "after" in handoff
+    assert "input" in handoff and ("output" in handoff or "result" in handoff)
+    assert "error" in handoff and ("side effect" in handoff or "side-effect" in handoff)
+    assert "unchanged" in handoff or "skip" in handoff or "as-is" in handoff
+    assert "proof" in handoff and ("revis" in handoff or "test_writer" in handoff)
 
 
 class TestGetEnvironment:

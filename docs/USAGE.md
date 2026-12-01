@@ -342,6 +342,8 @@ Default docs are `README.md` and `docs/**/*.md`; a directory argument expands to
 
 The full TDD flow is the primary test-first path. The targeted subtask flow is the fine-grained variant when you want to drive one subtask at a time.
 
+After the tests turn GREEN, Actor can simplify production code. Actor records a public result before the change, repeats the same inputs from equivalent state, and reruns the frozen tests. Monitor checks the final implementation and compares the observations. An already simple implementation goes straight to the normal review and Monitor handoff.
+
 In targeted TDD, `/map-tdd ST-001` now stops after the red phase once it has written `test_contract_ST-001.md` and `test_handoff_ST-001.json`. `/map-task ST-001` detects those artifacts and resumes at implementation time instead of re-running research or test authoring.
 
 Philosophically, MAP still ends with `LEARN`. Runtime keeps that step soft and token-aware by auto-writing `.map/<branch>/learning-handoff.md` and `.json` after `/map-efficient`, `/map-debug`, `/map-check`, and `/map-review`, so `/map-learn` can auto-load the workflow context with no manual reconstruction. The same handoff write also updates `learning-metrics.json` with repeated learned-rule violation signals when current findings overlap existing rules, so teams can tell whether saved lessons are actually reducing repeat mistakes. If a review-fix commit changes the admitted review base before this closeout, the learning handoff uses the current default-base code snapshot and records `review_binding_drift`; the admitted review bundle remains bound to its original snapshot. Corrupt admission metadata returns a structured error.

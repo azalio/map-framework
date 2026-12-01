@@ -95,7 +95,7 @@ fi
 
 **If error mentions "No plan found":** Run `/map-plan` first to create a decomposition.
 **If error mentions "not found in plan":** The output lists available subtask IDs — pick one.
-**If persisted TDD artifacts exist:** `/map-task` resumes at `ACTOR` using `test_contract_<subtask>.md` + `test_handoff_<subtask>.json` instead of restarting research.
+**If persisted TDD artifacts exist:** `/map-task` resumes at `ACTOR` using `test_contract_<subtask>.md` + `test_handoff_<subtask>.json` instead of restarting research. Use [the map-tdd Actor and Monitor handoff](../map-tdd/SKILL.md#phase-actor-in-tdd-mode-23) for this resumed subtask, including same-input comparisons after a refactor.
 
 ## Step 2: Load Subtask Context
 
