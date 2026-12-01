@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In `map-review`, the maintainer reviewer checks edited comments and comments that describe changed behavior against callers, tests or the documented contract. The reviewer reports a workaround as a defect only when they can identify what triggers the failure and what goes wrong. A comment that only repeats the code does not affect the verdict. (#733)
+
 ### Fixed
 
 - When a linked Git worktree inherits the retired MAP-managed hook from the primary checkout, `mapify init --provider codex` shows where to refresh the hook configuration before retrying. (#729)
+- The Claude and Codex `map-review` instructions now match the runner’s three-attempt limit. Abandoning a round uses an attempt only if the runner has already recorded a verdict for that round. (#730)
 
 ## [4.0.0] - 2026-11-29
 
