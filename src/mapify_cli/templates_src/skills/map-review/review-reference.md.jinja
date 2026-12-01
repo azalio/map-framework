@@ -276,6 +276,7 @@ temporary decisions tied to the current task? Checks:
 | A1 | Branch-scoped litter in comments (plan/tracker IDs, `.map/` paths, "step N") — it rots after merge |
 | A2 | Implementation vocabulary leaking into help/error/log/doc text and generated surfaces (CRD descriptions, API schemas, CLI help) |
 | A3 | Undiagnosable errors: a failure the user cannot explain from one run — no field name, data source, expected vs actual, safe value fragment, cause, or object id |
+| A4 | Check promises in changed or affected comments against callers, tests or the documented contract. A workaround needs a concrete failure scenario to warrant a finding. Keep local rationale in code. Reserve ADRs for cross-component choices with meaningful alternatives. Repetition alone is advisory. |
 | B | Copy-paste: near-identical logic in 2+ places that must change in sync |
 | C | Single source of truth: one decision computed in more than one place (not the sequential defaults/overrides chain) |
 | D | Overcomplication: twisted booleans, deep nesting, mixed responsibilities, hops that unify nothing |
