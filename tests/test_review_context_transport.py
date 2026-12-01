@@ -28,6 +28,8 @@ def git(root, *args):
 def make_seed(root, count):
     """Create a real branch with individually small changed sources."""
     git(root, "init", "-q", "-b", "main")
+    # Each test copies the seed, including .git, as soon as the commits return.
+    git(root, "config", "maintenance.auto", "false")
     git(root, "config", "user.name", "Test")
     git(root, "config", "user.email", "test@example.invalid")
     (root / ".gitignore").write_text(".map/\n")

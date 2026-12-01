@@ -36,7 +36,7 @@ When `tdd.enforce: true` is set in `.map/config.yaml`, this law is mandatory —
 |-------|--------|--------------|
 | **RED** | Write a failing test | VERIFY it fails for the right reason — not import error, not typo |
 | **GREEN** | Write minimal code to pass | VERIFY all tests pass |
-| **REFACTOR** | Clean up | VERIFY tests still pass after each change |
+| **REFACTOR** | Simplify GREEN implementation when useful | Compare public behavior on the same inputs and rerun the frozen checks |
 
 Never skip the RED phase. A test that is "obviously going to fail" still needs a run to confirm it fails for the right reason.
 
@@ -375,15 +375,19 @@ STRICT RULES:
 1. Write ONLY implementation code. Do NOT modify test files (the files in <TDD_Tests> are READ-ONLY).
 2. Your goal: make ALL existing tests pass (turn Red → Green).
 3. Read the test files first to understand what behavior is expected.
-4. Implement the minimum code needed to satisfy the tests.
-5. Follow the AAG contract as your specification.
+4. Follow the AAG contract and implement the minimum code needed to satisfy the tests.
+5. Once GREEN, simplify implementation code only when you can name a decision or duplication to remove.
+   Before editing, run the GREEN version through its public interface. Record the command, inputs, starting state and relevant results, errors or side effects.
+   Repeat the same inputs on the candidate from equivalent fresh state. Include boundaries that distinguish the affected branches. Compare the observed values and rerun the frozen tests.
+   If a result differs, report the input and both values, then repair or drop the refactor. If GREEN is already simple, return it unchanged through the standard handoff.
+   Keep the observations with the commands in your standard Actor handoff. On resume, recover a known GREEN observation or rerun that version before claiming equivalence.
 
 Output: standard Actor output (approach + code + trade-offs)
 """
 )
 ```
 
-After Actor returns, run the spec compliance reviewer and code quality reviewer (if `tdd.enforce: true`), then run the TDD Refactor step, then call Monitor (2.4).
+After Actor returns, if `tdd.enforce: true`, run spec compliance and code quality in order on the final implementation. Both refactored and unchanged GREEN implementations go to Monitor (2.4).
 
 ### Spec Compliance Reviewer (adversarial, MANDATORY when tdd.enforce=true)
 
@@ -459,20 +463,13 @@ Output:
 
 **Sequential gate**: Spec compliance review MUST complete with `SPEC-COMPLIANT: YES` before code quality review starts. Running them in parallel bypasses the gate.
 
-If code quality review returns `FAIL` (CRITICAL issues), route back to ACTOR. Once it returns `PASS` or `PASS_WITH_MINOR`, proceed to TDD Refactor and then Monitor.
+If code quality review returns `FAIL`, route back to Actor. Apply both reviews to any revised candidate before Monitor.
 
-### TDD Refactor: Clean Stale Red-Phase Comments
+### TDD Refactor handoff to Monitor
 
-After ACTOR completes and tests pass (Green), scan the test files created by TEST_WRITER for stale Red-phase markers. This is the **Refactor** step of Red-Green-Refactor.
+Pass the Actor's observations and final test results to Monitor. For a refactor, Monitor compares the public results, errors and relevant side effects before and after on the same inputs. Replay a distinguishing case. Report the input and differing values even when the original smoke test passes. For unchanged GREEN, validate the implementation and frozen proof as usual.
 
-Look for and clean up:
-- Comments containing "currently FAILS", "expected to FAIL", "will PASS once", "Red phase", "TDD Red"
-- File-level docstrings saying tests "are expected to fail against current implementation"
-- Any temporal language that references the transient Red/Green state
-
-Rewrite matched comments as permanent, implementation-neutral descriptions. If a comment is only a state marker with no semantic value, remove it entirely.
-
-**This cleanup is done by the orchestrating agent (you), NOT by Actor.** Actor in code_only mode cannot modify test files, but you can.
+Frozen proof files, including comments, remain read-only throughout implementation and review. A changed expectation goes through `request_acceptance_revision` and independent TEST_WRITER authoring.
 
 ```bash
 # Validate Actor step, then get_next_step will return MONITOR (2.4)

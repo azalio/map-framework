@@ -1,5 +1,6 @@
 """Completion uses current runner evidence, never a cached terminal flag."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -332,3 +333,86 @@ def test_actor_admission_detects_proof_tampering(completion_workspace):
     result = orchestrator("get_next_step")
     assert result["step_id"] == "ACCEPTANCE_BLOCKED", result
     assert result["is_complete"] is False
+
+
+@pytest.mark.parametrize("change", ["simplify", "already_simple", "strict_threshold"])
+def test_installed_tdd_price_observations_at_monitor(completion_workspace, monkeypatch, change):
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = completion_workspace.parent.parent
+    result = CliRunner().invoke(
+        app, ["init", ".", "--force", "--no-git", "--mcp", "none", "--provider", "codex"],
+    )
+    assert result.exit_code == 0, result.output
+    monkeypatch.setattr(sys.modules[__name__], "SCRIPTS", project / ".map/scripts")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    (completion_workspace / "spec_main.md").write_text(
+        "<!-- mapify:requirements-index:v1 -->\n```yaml\nrequirements:\n"
+        "  - id: AC-1\n    kind: acceptance_criterion\n"
+        "```\n<!-- /mapify:requirements-index:v1 -->\n"
+    )
+    state_path = completion_workspace / "step_state.json"
+    state = json.loads(state_path.read_bytes())
+    state.update(current_step_id="2.25", current_step_phase="TEST_WRITER", tdd_mode=True,
+                 completed_steps=["2.2"], pending_steps=["2.25", "2.26", "2.3", "2.4"])
+    state_path.write_text(json.dumps(state))
+    assert orchestrator("get_next_step")["phase"] == "TEST_WRITER"
+    assert orchestrator("begin_acceptance_authoring", "ST-001")["status"] == "success"
+    proof = project / "price_smoke.py"
+    proof.write_text("from checkout import price\nassert price('shop', 101) == 91\n")
+    product = project / "checkout.py"
+    product.write_text("def price(channel, subtotal):\n    return subtotal\n")
+    command = [sys.executable, "-B", proof.name]
+    red = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert red.returncode != 0 and "AssertionError" in red.stderr
+    assert runner("freeze_acceptance_contract", ac_id="AC-1", command=command,
+                  proof_files=[proof.name], subtask_id="ST-001", author="test-writer")["status"] == "success"
+    (completion_workspace / "test_contract_ST-001.md").write_text("The shop charges 91 on a subtotal of 101.\n")
+    assert runner("record_test_contract_handoff", subtask_id="ST-001", test_files_csv=proof.name,
+                  authoring_result="red", authoring_justification="Smoke reported the missing discount")["status"] == "success"
+    handoff = completion_workspace / "test_handoff_ST-001.json"
+    frozen = json.loads(handoff.read_bytes())["proof_file_hashes"]
+    assert frozen[proof.name] == hashlib.sha256(proof.read_bytes()).hexdigest()
+    for step in ("2.25", "2.26"):
+        admission = orchestrator("validate_step", step)
+        assert admission["valid"], admission
+    assert orchestrator("get_next_step")["phase"] == "ACTOR"
+
+    duplicated = (
+        "def price(channel, subtotal):\n"
+        "    if channel == 'shop':\n"
+        "        return subtotal - 10 if subtotal >= 100 else subtotal\n"
+        "    return subtotal + 5 - 10 if subtotal >= 100 else subtotal + 5\n"
+    )
+    simple = (
+        "def price(channel, subtotal):\n"
+        "    discount = 10 if subtotal >= 100 else 0\n"
+        "    return subtotal - discount + (0 if channel == 'shop' else 5)\n"
+    )
+    product.write_text(simple if change == "already_simple" else duplicated)
+    assert runner("run_acceptance_proofs")["status"] == "success"
+    scenario = (
+        "import json; from checkout import price; "
+        "print(json.dumps([[channel, subtotal, price(channel, subtotal)] "
+        "for channel in ('shop', 'delivery') for subtotal in (99, 100, 101)]))"
+    )
+    before = json.loads(subprocess.check_output([sys.executable, "-B", "-c", scenario]))
+    assert [row[2] for row in before] == [99, 90, 91, 104, 95, 96]
+    if change == "simplify":
+        product.write_text(simple)
+    elif change == "strict_threshold":
+        product.write_text(simple.replace(">= 100", "> 100"))
+
+    assert orchestrator("validate_step", "2.3")["valid"]
+    assert orchestrator("get_next_step")["phase"] == "MONITOR"
+    after = json.loads(subprocess.check_output([sys.executable, "-B", "-c", scenario]))
+    differences = [(channel, subtotal, expected, actual)
+                   for (channel, subtotal, expected), (_, _, actual) in zip(before, after, strict=True)
+                   if expected != actual]
+    assert differences == ([("shop", 100, 90, 100), ("delivery", 100, 95, 105)]
+                           if change == "strict_threshold" else [])
+    assert runner("run_acceptance_proofs", rerun=True)["status"] == "success"
+    assert json.loads(handoff.read_bytes())["proof_file_hashes"] == frozen
+    assert hashlib.sha256(proof.read_bytes()).hexdigest() == frozen[proof.name]
