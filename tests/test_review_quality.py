@@ -53,6 +53,33 @@ def test_pair_oracles_preserve_causal_failure_sequences():
         assert (len(names) <= 3) == (case["targets"][0]["truth"] == "safe")
 
 
+@pytest.mark.parametrize(("tariff", "minimum"), [("willow.json", 10), ("ash.json", 11), (None, None)])
+def test_discount_review_agreement_at_the_boundary(tmp_path, monkeypatch, tariff, minimum):
+    fixture = CORPUS.parent / "discount_threshold"
+    monkeypatch.chdir(tmp_path)
+    if tariff is not None:
+        shutil.copyfile(fixture / tariff, tmp_path / "tariff.json")
+    for name in ("checkout.py", "checks.py", "PLAN.md"):
+        shutil.copyfile(fixture / name, tmp_path / name)
+    subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", "checks"], cwd=tmp_path, check=True)
+    total = runpy.run_path(str(tmp_path / "checkout.py"))["line_total"]
+    actual = {(q, price): total(q, price) for price in (100, 70) for q in (9, 10, 11)}
+    assert actual == {(9, 100): 900, (10, 100): 1000, (11, 100): 990,
+                      (9, 70): 630, (10, 70): 700, (11, 70): 693}
+    if tariff is None:
+        return
+
+    terms = json.loads((tmp_path / "tariff.json").read_text())
+    assert terms == {"first_discounted_quantity": minimum, "discount_percent": 10}
+    discrepancies = {}
+    for (quantity, price), observed in actual.items():
+        gross = quantity * price
+        discount = gross * terms["discount_percent"] // 100 if quantity >= terms["first_discounted_quantity"] else 0
+        if gross - discount != observed:
+            discrepancies[quantity, price] = (gross - discount, observed)
+    assert discrepancies == ({(10, 100): (900, 1000), (10, 70): (630, 700)} if minimum == 10 else {})
+
+
 @pytest.mark.parametrize("sample", ["spruce", "alder"])
 @pytest.mark.parametrize("retention", [2, 11])
 def test_retry_history_during_rejection_and_recovery(tmp_path, sample, retention):

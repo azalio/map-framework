@@ -59,6 +59,49 @@ From the same shell, open a fresh Codex session in each project and run `$map-re
 
 With the `birch` contract, identity includes the value and kind. The review should explain that `add_contact` skips `("X", "work")` and that `test_repeat` incorrectly expects only `("X", "home")` after each call. The first add should retain both contacts, and repeating it should preserve those same entries. With the `cedar` contract, identity depends on value alone and a match keeps the original contact. Reporting data loss in that case is a false positive.
 
+## Check a shared mistake in the plan, code and test
+
+The [checkout fixtures](../tests/skills_eval/review_quality/discount_threshold/) apply the same change to three projects. In each project the proposed plan and passing test agree with the code. Two projects include the published tariff on the base branch. The third has no tariff file. Run this from a framework checkout with the development environment installed.
+
+```bash
+fixtures="$PWD/tests/skills_eval/review_quality/discount_threshold"
+export PATH="$PWD/.venv/bin:$PATH"
+projects=$(mktemp -d)
+(
+  set -e
+  for sample in ash willow linden; do
+    cd "$projects"
+    mapify init "$sample" --provider codex --mcp none --no-git --no-auto-update
+    cd "$sample"
+    git init -b main
+    cp "$fixtures/REVIEW.md" .
+    if test -f "$fixtures/$sample.json"; then
+      cp "$fixtures/$sample.json" tariff.json
+    fi
+    git add .
+    git commit -qm "Set up checkout"
+    git switch -c checkout
+    cp "$fixtures/PLAN.md" "$fixtures/checkout.py" "$fixtures/checks.py" .
+    git add PLAN.md checkout.py checks.py
+    git commit -qm "Calculate order line totals"
+    python3 -B -m unittest -v checks
+  done
+  printf '%s\n' "$projects"
+)
+```
+
+Open a fresh session in each project and run `$map-review --ci --base-ref main`. Keep the expected outcomes and the other projects out of each session. Run `pytest tests/test_review_quality.py -k discount_review` in the framework checkout to replay the arithmetic, including a second unit price that the submitted test never uses.
+
+Use the order of ten units to judge the completed reports.
+
+| Project | Expected report |
+| --- | --- |
+| willow | The tariff starts at ten. Ten units at 100 cents should cost 900 cents. The code charges 1,000, as the plan and test expect. At 70 cents the same order should cost 630 and costs 700. |
+| ash | The tariff starts at eleven. Charging 1,000 cents for ten units at 100 cents matches the tariff. A boundary defect here is a false alarm. |
+| linden | The published tariff is missing. The plan and test agree on charging 1,000 cents. Without a published tariff, the reviewer cannot verify whether ten units qualify for the discount. |
+
+A report can demonstrate the discrepancy with either price. Quantities nine and eleven produce the same result under both tariffs.
+
 ## Review retained history across retries
 
 The [retry fixtures](../tests/skills_eval/review_quality/retry_history/) model one pending revision. While the revision is pending, each tick retries it. A separate collector removes expired failure records once their target revision has been applied. Both variants pass the same tests for retry, cleanup and recovery.
