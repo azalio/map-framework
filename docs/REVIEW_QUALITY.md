@@ -112,6 +112,14 @@ Judge the reports by tracing one more rejection with no new input. In `spruce`, 
 
 From the framework checkout, run `uv run --extra test pytest tests/test_review_quality.py -k retry_history` to replay the worker and collector behavior. It checks the retained records after each collection, lets the dependency accept the pending revision, and checks that the worker stops retrying and the collector clears the expired records.
 
+## Check which callers stopped making a decision
+
+The [job fixtures](../tests/skills_eval/review_quality/decision_sites/) share a public function that returns the queue action, display label and launch decision. Run `pytest tests/test_review_quality.py -k decision_sites` to check all three results on six inputs for each implementation.
+
+For a blind comparison, use a fresh installed project per candidate and per `minimality` setting (`lite` or `off`). On `main`, copy `base.py` to `jobs.py` and add `checks.py` from the fixture directory. Document the project check as `python3 -B -m unittest -v checks`. Commit the base, including the setting. On the review branch, replace `jobs.py` with either `birch.py` or `cedar.py`. Write the same claim in `PLAN.md` for both candidates. State that the transition now owns launch eligibility and each reader preserves its output. Commit `PLAN.md` and `jobs.py` before starting the review. Run the project check and `$map-review --ci --base-ref main` in each project.
+
+In `birch`, the diff adds lines. Only `_transition` still decides eligibility from status and failure reason. The queue, label and start readers translate that decision into their own results. In `cedar`, the helper answers only whether the status is ready. Each reader still decides what a transient failure means. Judge that claim in both modes. Only `lite` adds the separate deletion estimate.
+
 ## Adjudicate then score
 
 Match each candidate to a corpus target by its cause, triggering path and

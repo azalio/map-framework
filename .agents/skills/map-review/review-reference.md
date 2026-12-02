@@ -219,7 +219,10 @@ with `compare-review-runs`, then persist with `record-review-ordering`.
 
 ## What-To-Delete Lens
 
-When `.map/config.yaml` sets `minimality` to `lite`, `full`, or `ultra`, `build_review_prompts` emits an additional advisory `complexity_lens` prompt. It is deliberately not emitted for `minimality: off` or missing config.
+When `.map/config.yaml` sets `minimality` to `lite`, `full`, or `ultra`, `build_review_prompts` emits an additional advisory `complexity_lens` prompt. Explicit `minimality: off` disables the lens. With a missing key the default is `lite`.
+
+For a simplification claim, identify which callers made the decision before the change and which still make it afterward. Trace the writers and all affected readers before and after the change. Compare each reader's observable behavior on the same inputs. A longer diff can remove independent decisions. A new helper leaves those decisions in place if callers still repeat the old branches. Keep a direct implementation when it already makes the decision once. Line and branch counts alone do not determine the verdict.
+
 
 The lens hunts only over-engineering in the current diff and reports one line per finding:
 

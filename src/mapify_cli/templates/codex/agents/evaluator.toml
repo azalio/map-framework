@@ -209,6 +209,8 @@ name the feature; `yagni:` abstraction with one implementation, config nobody se
 layer with one caller; `shrink:` same logic expressible in fewer clear lines, show the
 shorter form.
 
+For a simplification claim, identify which callers made the decision before the change and which still make it afterward. Trace the writers and all affected readers before and after the change. Compare each reader's observable behavior on the same inputs. A longer diff can remove independent decisions. A new helper leaves those decisions in place if callers still repeat the old branches. Keep a direct implementation when it already makes the decision once. Line and branch counts alone do not determine the verdict.
+
 If nothing should be cut, output exactly: "Lean already. Ship."
 
 Boundaries: complexity only -- correctness, security, and performance findings stay in

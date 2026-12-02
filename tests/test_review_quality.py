@@ -53,6 +53,14 @@ def test_pair_oracles_preserve_causal_failure_sequences():
         assert (len(names) <= 3) == (case["targets"][0]["truth"] == "safe")
 
 
+@pytest.mark.parametrize("version", ["base", "birch", "cedar"])
+def test_decision_sites_preserve_each_public_result(tmp_path, version):
+    fixture = CORPUS.parent / "decision_sites"
+    shutil.copyfile(fixture / f"{version}.py", tmp_path / "jobs.py")
+    shutil.copyfile(fixture / "checks.py", tmp_path / "checks.py")
+    subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", "checks"], cwd=tmp_path, check=True)
+
+
 @pytest.mark.parametrize(("tariff", "minimum"), [("willow.json", 10), ("ash.json", 11), (None, None)])
 def test_discount_review_agreement_at_the_boundary(tmp_path, monkeypatch, tariff, minimum):
     fixture = CORPUS.parent / "discount_threshold"

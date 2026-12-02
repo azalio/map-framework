@@ -222,7 +222,9 @@ with `compare-review-runs`, then persist with `record-review-ordering`.
 
 ## What-To-Delete Lens
 
-When `.map/config.yaml` sets `minimality` to `lite`, `full`, or `ultra`, `build_review_prompts` emits an additional advisory `complexity_lens` prompt. It is deliberately not emitted for `minimality: off` or missing config.
+When `.map/config.yaml` sets `minimality` to `lite`, `full`, or `ultra`, `build_review_prompts` emits an additional advisory `complexity_lens` prompt. Explicit `minimality: off` disables the lens. With a missing key the default is `lite`.
+
+[% include "_partials/simplification-evidence.md.jinja" %]
 
 The lens hunts only over-engineering in the current diff and reports one line per finding:
 
