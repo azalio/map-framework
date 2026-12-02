@@ -135,6 +135,23 @@ def test_installed_tdd_refactor_handoff(tmp_path: Path, provider: str, skills: s
     assert "proof" in handoff and ("revis" in handoff or "test_writer" in handoff)
 
 
+@pytest.mark.parametrize(("provider", "skills"), [("claude", ".claude/skills"), ("codex", ".agents/skills")])
+def test_installed_clean_retry_delivers_premise_check(tmp_path: Path, provider: str, skills: str) -> None:
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(app, ["init", str(project), "--provider", provider, "--mcp", "none", "--no-git"])
+    assert result.exit_code == 0, result.output
+    workflow = (project / skills / "map-efficient/SKILL.md").read_text()
+    assert "record_failure_signature" in workflow and "build_anti_repeat_constraint" in workflow
+    clean = next(line for line in workflow.splitlines() if "armed, allowed clean retry" in line)
+    assert "validated quarantine" in clean and "prior diffs and raw failed reasoning outside" in clean
+    assert "would disprove" in clean and "run that check before editing" in clean
+    assert "supports the assumption" in clean and "contradicts it" in clean
+
+
 class TestGetEnvironment:
     def test_vc1_block_delimiters(self) -> None:
         env = get_environment()

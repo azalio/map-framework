@@ -456,20 +456,20 @@ ESCALATE=$(printf '%s' "$REC" | jq -r '.escalation_recommended')
 
 # 2. If armed (same normalized failure >= 2x), prepend the hard constraint to
 #    the TOP of the next Actor prompt. Pass --quarantine-active when CLEAN_RETRY
-#    is set this iteration (CLEAN_RETRY wins; the counter still ticked in step 1).
+#    is set this iteration, or omit the block as below. RETRY_ISOLATION comes from monitor_failed.
 if [ "$ARMED" = "true" ]; then
-  BLOCK=$(python3 .map/scripts/map_step_runner.py \
-    build_anti_repeat_constraint "$SUBTASK_ID" | jq -r '.constraint')
-  # Next Actor prompt = "$BLOCK" + the normal subtask prompt.
+  if [ "$RETRY_ISOLATION" = "clean_retry_required" ]; then
+    # Pass the validated quarantine and the compact diagnostic in SKILL.md.
+    BLOCK=""
+  else
+    BLOCK=$(python3 .map/scripts/map_step_runner.py \
+      build_anti_repeat_constraint "$SUBTASK_ID" | jq -r '.constraint')
+  fi
 fi
 ```
 
-- **Armed semantics.** The constraint is *anti-stagnation*, not *anti-approach*:
-  it binds the next delta to RESOLVE the repeated failure and forbids
-  resubmitting a change that would still produce it — it never bans a whole
-  approach (an over-broad ban pushes the Actor off the genuinely-correct fix).
-  The block is delimited `<intra_run_failure_memory>…</intra_run_failure_memory>`
-  and shows the human-readable sample, not the hash.
+- **When the constraint arms**, Actor compares the failed changes available in the handoff or diff. Before editing, name a shared assumption and run a check that could disprove it. For example, two fixes might both refresh a target ref after a review stops. Compare the reviewed diff and policy across the two revisions. If only the ref moved and all admitted inputs match, investigate the interruption. If an admitted input changed, start a fresh review. Record the observation in the usual handoff. If the earlier changes or the decisive evidence are missing, say what is unknown.
+  The `<intra_run_failure_memory>` block includes the failure sample. The check runs within the existing attempt.
 - **Generic rejections never arm.** "tests still fail", "needs more work" carry
   no concrete anchor (file / symbol / exception / assertion); they are recorded
   with `low_specificity:true` and never produce a block, so a vague Monitor note

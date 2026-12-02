@@ -14687,6 +14687,11 @@ def test_build_anti_repeat_constraint_renders_block_when_armed(branch_workspace)
     assert rec["signature"] not in block
     # Anti-stagnation, not anti-approach.
     assert "MUST directly resolve" in block
+    assert "Before editing" in block
+    assert "shared assumption" in block and "would disprove" in block
+    assert "Run the smallest available check" in block
+    assert "supports the assumption" in block and "contradicts it" in block
+    assert "unavailable" in block and "handoff" in block
 
 
 def test_build_anti_repeat_constraint_suppressed_during_clean_retry(branch_workspace):
