@@ -14413,6 +14413,7 @@ Your one question: can I extend this without re-reading every line, and am I inh
 Check not only the execution but the accuracy of names, the module boundaries, the file structure and its consistency with the project, where decisions are sourced, how settings travel through the layers, and the cost of adding the next case.""",
         "instructions": """WHAT TO CHECK — every finding formatted per the output contract:
 
+[% include "_partials/simplification-evidence.md.jinja" %]
 Ownership and lifecycle pass. Before local cleanup, trace each changed cross-module decision from input to terminal outcome. In `checks_performed`, name the source of truth, the symbols that decide transitions, and the consumers, BEFORE and AFTER the change; say what is unknown when source context is missing. Distinguish an immutable run snapshot from live authoritative state. Follow one input change during execution and one retry/restart through admission, work, status publication and completion. Do consumers merely obey one durable decision, or independently reconstruct validity from flags, annotations or resource versions? Check which module owns cancellation, supersession and terminal failure. A plan or passing tests can encode the same split authority and do not justify it.
 Report a demonstrated split authority as an architecture finding with its concrete conflicting decision or maintenance scenario and evidence from each affected module. Shared readers and ordinary multiple controllers are not a defect by themselves: look for duplicated policy or inconsistent authorities. Moving unchanged code into another file does not resolve a lifecycle ownership problem; propose the decision owner and the resulting consumer contracts, using `design_change` when a local patch cannot express that safely. Choose severity from the impact; absence of a ready patch is not a reason to call it MINOR. Do not invent a runtime failure when the evidence only establishes coupling.
 
@@ -14842,7 +14843,9 @@ REVIEW_PROMPT_SPECS: dict[str, dict[str, str]] = {
 - Security vulnerabilities (OWASP top 10)
 - Standards compliance
 - Test coverage gaps: omission exposes missing work; a forbidden effect exposes a broken preservation guarantee. A bare call checks neither.
-- Performance issues""",
+- Performance issues
+
+[% include "_partials/simplification-evidence.md.jinja" %]""",
     },
     "predictor": {
         "subagent_type": "predictor",
@@ -15434,6 +15437,7 @@ def _render_complexity_lens_prompt(
             "to normal review, not this lens. A single smoke test or assert-based self-check is the minimum; "
             "never flag it for deletion. Sample and verify any `map:simplification:` marker claim; the marker "
             "is evidence, not an exemption.\n"
+            """[% include "_partials/simplification-evidence.md.jinja" %]"""
             "</instructions>"
         ),
         (
@@ -25493,7 +25497,7 @@ def _minimality_doctrine_block(level: str) -> str:
             "6. Otherwise write the minimum maintainable code that works.",
             "Shell/Core rule: shell code at trust boundaries stays defensive; core private helpers stay small.",
             "Hard exceptions: security, accessibility, data integrity, real error handling that prevents data loss, and explicitly requested behavior always win over minimality.",
-            "When choosing a deliberate simplification, include `map:simplification:` with the ceiling and upgrade path. The marker is evidence, not an exemption.",
+            "When choosing a deliberate simplification, include `map:simplification:` with the ceiling and upgrade path. For a removed decision, name its old sites and the behavior each caller keeps.",
             "If retry feedback asks for expansion, re-add code only for named BLOCKER items.",
             "</MAP_Minimality_Doctrine>",
         ]

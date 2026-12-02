@@ -625,6 +625,8 @@ Trace the states readers can observe. If particular combinations violate the con
 
 Keep an existing scalar when it already expresses the required behavior.
 
+For a simplification claim, identify which callers made the decision before the change and which still make it afterward. Trace the writers and all affected readers before and after the change. Compare each reader's observable behavior on the same inputs. A longer diff can remove independent decisions. A new helper leaves those decisions in place if callers still repeat the old branches. Keep a direct implementation when it already makes the decision once. Line and branch counts alone do not determine the verdict.
+
 **Trust boundary definition:** an internal module boundary does not become a
 trust boundary merely because it passes data. A trust boundary accepts input
 from outside the trust zone: untrusted network, user input, third-party API,

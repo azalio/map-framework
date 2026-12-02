@@ -10515,6 +10515,21 @@ class TestCreateReviewBundle:
         ):
             assert token in prompt
 
+    @pytest.mark.parametrize("level", ["off", "lite"])
+    def test_simplification_claims_reach_regular_review_and_only_the_enabled_lens(self, branch_workspace, level):
+        (branch_workspace.parent / "config.yaml").write_text(f"minimality: {level}\n")
+        result = map_step_runner.build_review_prompts(
+            review_bundle_text="# Review Bundle\n", git_diff_text="diff --git a/work.py b/work.py\n"
+        )
+        assert result["status"] == "success"
+        prompts = result["prompts"]
+        assert ("complexity_lens" in prompts) == (level == "lite")
+        roles = ["monitor", "maintainer"]
+        if level == "lite":
+            roles.append("complexity_lens")
+        for role in roles:
+            assert "which callers made the decision" in prompts[role]["prompt"], role
+
     def test_record_token_budget_decision_reports_nonfatal_write_error(
         self, branch_workspace, monkeypatch
     ):
