@@ -307,8 +307,7 @@ Every Monitor failure needs durable evidence:
 3. Fix only the current subtask.
 4. Re-run Monitor.
 
-If retries start repeating, check the orchestrator response for retry isolation
-or circuit-breaker guidance before another Actor attempt.
+On a repeated concrete rejection, follow the Monitor retry instructions in `SKILL.md`. A clean retry tests the assumption against the current contract and quarantine. For example, a moved target ref can leave the diff and policy unchanged or change them. Compare those inputs before deciding whether the review remains reusable. Follow the orchestrator's retry limit and circuit-breaker response.
 
 ## Acceptance proof completion (MANDATORY)
 

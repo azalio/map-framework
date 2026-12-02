@@ -373,6 +373,10 @@ python3 .map/scripts/map_orchestrator.py monitor_failed --feedback "$MONITOR_FEE
 Write a durable `.map/<branch>/code-review-N.md` with exact issues and then fix
 the current subtask. Do not advance until Monitor passes.
 
+For each rejection, record the feedback once with `python3 .map/scripts/map_step_runner.py record_failure_signature "$MONITOR_FEEDBACK" "$SUBTASK_ID"`. On an allowed normal retry with `armed:true`, prepend the `constraint` from `build_anti_repeat_constraint "$SUBTASK_ID"` to Actor's task. Follow the existing retry limit.
+
+On an **armed, allowed clean retry**, pass Actor the validated quarantine and this instruction. Use the current failure and contract to name a possible shared assumption, say what would disprove it, and run that check before editing. If the observation supports the assumption, keep the approach. If it contradicts it, change the approach. Include the result in the usual handoff. Keep prior diffs and raw failed reasoning outside this prompt.
+
 If the failure is inconsistent across repeated identical check runs, record the
 run evidence with `run_flaky_test_triage` (or `record_flaky_test_triage` if the
 repeated runs were already collected) and validate
@@ -386,6 +390,8 @@ a silent green. Monitor signals the defer as the third verdict outcome —
 non-green, exit 0). `defer_flaky_subtask "$SUBTASK_ID" --check-id "<check-id>"`
 remains the lower-level direct close. Do not close this with
 `validate_step 2.4 --recommendation proceed`.
+
+After a retried subtask succeeds, mark its recorded failure history with `set_anti_repeat_subtask_status "$SUBTASK_ID" succeeded`.
 
 On a clean pass, before accepting an isolated candidate, reuse its current regression result from `monitor_instruction` or rerun that exact command with both roots. Never substitute a parent-only result; run the recommended suite in the candidate before acceptance. For a feature with several checkouts, use the repository-specific Monitor results and joint check. For non-isolated execution only, a single-repository subtask runs `python3 .map/scripts/map_step_runner.py detect_cross_subtask_regression_risk "$BRANCH" "$SUBTASK_ID"`. Then record the accepted subtask:
 

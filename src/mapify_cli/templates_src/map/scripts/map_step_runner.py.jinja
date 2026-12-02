@@ -25997,14 +25997,13 @@ def build_anti_repeat_constraint(
 
     lines = [
         "<intra_run_failure_memory>",
-        ("This subtask has already been rejected with the same failure signature "
-        "more than once. Binding anti-stagnation constraint for THIS attempt:"),
-        ("- Your next change MUST directly resolve the repeated failure(s) below; "
-        "do not resubmit a change that would still produce the same rejection."),
-        ("- You may reuse prior code only if the new delta fixes this specific "
-        "blocker — the constraint targets the failure, not any whole approach."),
-        ("- Briefly state how this attempt differs in substance from the rejected "
-        "ones."),
+        "Use this attempt to diagnose the failure below.",
+        ("- Before editing, compare the rejected changes you can recover. Name their shared assumption "
+         "and an observation that would disprove it. If only one change is available, test its assumption."),
+        ("- Run the smallest available check that can distinguish the explanations. If it supports the assumption, "
+         "keep the approach and fix the specific cause. If it contradicts it, revise the approach."),
+        ("- Your next change MUST directly resolve the failure below. Include the check, its result and "
+         "the reason for your change in the usual handoff. If evidence is unavailable or inconclusive, say what remains unknown."),
         "",
     ]
     summaries: list[dict[str, Any]] = []
