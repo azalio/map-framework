@@ -21,5 +21,4 @@ Not vacuous: `assert parse("a,b") == ["a", "b"]`; expected-exception tests
 under test, because a do-nothing implementation does not raise it; and, for code
 whose job is a side effect, assertions on that
 effect (written content, persisted row, a call with the expected arguments).
-This check catches tests that verify nothing; it does not prove a test checks the
-right thing (that needs mutation testing).
+[% include "_partials/mutation-report-evidence.md.jinja" %]

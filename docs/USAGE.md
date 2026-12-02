@@ -290,7 +290,7 @@ Once routed, `/map-auto` drives the chain by invoking the existing slash workflo
 
 ## Check what a test detects
 
-Run `/map-check --mutations PLAN.json` (Codex: `$map-check --mutations PLAN.json`) for a selected change. The plan names the intended behavior, pytest selectors and small source replacements. The runner tests each replacement in a fresh copy of the current Git checkout. A surviving replacement shows which change the selected tests missed.
+Run `/map-check --mutations PLAN.json` (Codex: `$map-check --mutations PLAN.json`) for a selected change. A manual plan names the intended behavior, selected tests and small source replacements. To generate candidates from changed lines, use `/map-check --mutations --discover BASE --criterion TEXT --test SELECTOR`. Select a Python test by its pytest node ID or add `--runner go` and select a Go test such as `price_test.go::TestDiscount`. The runner tests each replacement in a fresh copy of the current Git checkout. A surviving replacement shows which change the selected tests missed.
 
 Use the project’s Python for the direct command, `python .map/scripts/mutation_check.py PLAN.json`. Reports include the baseline, exact patch, test outcomes and any candidates the budget left untested. Use `--check-report` with the saved report path to check whether its inputs still match. See the [example plan and result meanings](../src/mapify_cli/templates/skills/map-check/check-reference.md#mutation-checks).
 

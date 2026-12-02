@@ -10532,6 +10532,19 @@ class TestCreateReviewBundle:
         for role in roles:
             assert "which callers made the decision" in prompts[role]["prompt"], role
 
+    @pytest.mark.parametrize("measured", [False, True])
+    def test_monitor_reads_optional_mutation_as_a_trial(self, branch_workspace, measured):
+        receipt = "Candidate 2 survived: discount(10) changed from True to False."
+        bundle = "# Review Bundle\n" + (receipt if measured else "")
+        result = map_step_runner.build_review_prompts(
+            review_bundle_text=bundle, git_diff_text="diff --git a/price.py b/price.py\n"
+        )
+        assert result["status"] == "success"
+        prompt = result["prompts"]["monitor"]["prompt"]
+        assert (receipt in prompt) == measured
+        assert "mutation patch changes that condition in a temporary copy" in prompt
+        assert "continue the review using the source" in prompt
+
     def test_record_token_budget_decision_reports_nonfatal_write_error(
         self, branch_workspace, monkeypatch
     ):
