@@ -239,6 +239,8 @@ Generated/derived code (files matching *.generated.*, *_pb2.py, *.g.dart, *_gen.
 headers "DO NOT EDIT"/"AUTO-GENERATED"): trace to the generator SOURCE file, analyze
 generator INPUT changes not output, flag "regeneration required" not "manual update".
 
+[% include "_partials/import-direction.md.jinja" %]
+
 Circular dependencies (A imports B imports A, or transitive A->B->C->A): flag explicitly
 in breaking_changes, escalate risk by one level, note deployment "chicken-and-egg" risk.
 

@@ -14494,6 +14494,19 @@ J. Where a setting is applied, and needless transit. For every new flag, paramet
 
 K. The name matches the full contract of the function. For every new or substantially changed function: state in one sentence what it actually does; compare with what the name promises; check every branch, including the one that changes nothing; read every call site. Hunt the asymmetries: the name promises general configuration but the function only disables; promises synchronization but only creates; promises a check but changes state; promises a getter but prepares or writes; promises readiness of a component but checks one subsystem. `apply`, `configure`, `update`, `sync`, `ensure`, `validate`, `get` are not good names by default — check each against the implementation. A function that handles one side of a switch is named for that side. Do not add the reverse action just to justify a name: it can break defaults and overrides. At an unconditional call site it must be clear what the function does and when it changes nothing; an unconditional call to a helper with a no-op branch is not an error by itself. An inaccurate name is a finding even when the implementation is correct. Proposed solution = the new name and the full patch of declarations, calls, tests and comments; a behavior change needs its own justification.
 
+Compare import direction at base and head. An acyclic graph can still violate a
+project boundary. Cite the rule or build target that establishes the boundary,
+the import line, and the path from the importing module to its dependency.
+Trace what changes for an actual caller or build. For example, a domain package
+that ships on its own may now need a SQL adapter to compile.
+
+Follow the direction the project permits. Directory names alone do not establish
+a boundary. If the edge already existed, check whether this change makes it
+reachable from a new caller or build target. Attribute only the new effect to
+the PR. Show the dependency chain in text, for example domain → sql_adapter.
+An available coverage or mutation report can help inspect that path.
+
+
 L. Names and module boundaries reflect the mechanism, not the reason it was built. Check the names of every new file, package, type and function, and what is grouped inside them. Separate the product mechanism (feature composition, integrations, readiness, resource cleanup) from one application of it (a certification, a customer, a temporary rollout, a project or task). Test question: if tomorrow this mechanism serves another purpose, does the name stay accurate? A shared mechanism must not be named after one of its applications — feature enable/disable code is not `certification_controls` because certification needed it first. The application's name is fine inside the profile itself, its fixtures and the tests of that profile; tell those apart from tests of the mechanism. Go beyond renaming the file: does it hold one area of responsibility; are functions grouped only because they arrived in one task; can the expected content be predicted from the file name; does a fitting module already exist? Proposed solution = the final file or package names, the full distribution of declarations, and the changes to references, imports and tests. Binding a shared mechanism to one application is an architecture finding even when the behavior is correct.
 
 M. File structure and consistency with the project. Where a new file lives is under review, not only what it holds; a successful build does not prove the structure is consistent.
@@ -14907,7 +14920,8 @@ For a simplification claim, identify which callers made the decision before the 
 - Breaking changes (API, schema, behavior)
 - Dependencies that need updates
 - Risk assessment (low/medium/high/critical)
-- Integration points affected""",
+- Integration points affected
+- Check import direction at base and head against the project rule. Trace the effect on a caller or build target, even when the graph has no cycles.""",
     },
     "evaluator": {
         "subagent_type": "evaluator",
