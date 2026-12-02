@@ -817,15 +817,16 @@ class TestRenderRepoTreesClaude:
     """ST-002 byte-identity and destination-map tests for render_repo_trees('claude')."""
 
     @_skip_no_templates_src
-    def test_vc1_dry_run_returns_empty(self) -> None:
+    def test_vc1_dry_run_returns_empty(self, tmp_path: Path) -> None:
         """dry_run=True must return an empty list without writing files."""
         result = render_repo_trees(
             "claude",
             dry_run=True,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         assert result == []
+        assert not any(tmp_path.iterdir())
 
     @_skip_no_templates_src
     def test_vc1_templates_dest_byte_identity(self, tmp_path: Path) -> None:
@@ -948,7 +949,7 @@ class TestRenderRepoTreesClaude:
             )
 
     @_skip_no_templates_src
-    def test_vc1_shipped_only_not_written_to_claude(self) -> None:
+    def test_vc1_shipped_only_not_written_to_claude(self, tmp_path: Path) -> None:
         """Shipped-only files must NOT be present in .claude/ after a real render.
 
         This is a negative assertion: confirms the destination-map routes
@@ -957,18 +958,18 @@ class TestRenderRepoTreesClaude:
         result = render_repo_trees(
             "claude",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         written_strs = [str(p) for p in result]
         for rel in _SHIPPED_ONLY_RELS:
-            claude_path = str(_CLAUDE_ROOT / rel)
+            claude_path = str(tmp_path / ".claude" / rel)
             assert claude_path not in written_strs, (
                 f"Shipped-only file was incorrectly written to .claude/: {claude_path}"
             )
 
     @_skip_no_templates_src
-    def test_settings_json_written_to_both_destinations(self) -> None:
+    def test_settings_json_written_to_both_destinations(self, tmp_path: Path) -> None:
         """settings.json is dual-dest: renders to templates/ AND .claude/ (issue #390).
 
         This gates the parity that check-render now enforces: a change to
@@ -978,12 +979,12 @@ class TestRenderRepoTreesClaude:
         result = render_repo_trees(
             "claude",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         written_strs = [str(p) for p in result]
-        templates_path = str(_TEMPLATES_DEST / "settings.json")
-        claude_path = str(_CLAUDE_ROOT / "settings.json")
+        templates_path = str(tmp_path / "src/mapify_cli/templates" / "settings.json")
+        claude_path = str(tmp_path / ".claude" / "settings.json")
         assert templates_path in written_strs, (
             "settings.json was NOT written to templates/ — check renderer destination map"
         )
@@ -1009,20 +1010,20 @@ class TestRenderRepoTreesClaude:
         )
 
     @_skip_no_templates_src
-    def test_vc1_map_scripts_remap(self) -> None:
+    def test_vc1_map_scripts_remap(self, tmp_path: Path) -> None:
         """map/scripts/** templates render to BOTH templates/map/scripts/ AND .map/scripts/."""
         result = render_repo_trees(
             "claude",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         written_strs = [str(p) for p in result]
 
         # Find a known map/scripts file
         sample = "map_utils.py"
-        templates_path = str(_TEMPLATES_DEST / "map" / "scripts" / sample)
-        map_path = str(_MAP_ROOT / "scripts" / sample)
+        templates_path = str(tmp_path / "src/mapify_cli/templates" / "map" / "scripts" / sample)
+        map_path = str(tmp_path / ".map" / "scripts" / sample)
 
         assert templates_path in written_strs, (
             f"Expected templates/map/scripts/{sample} in written paths"
@@ -1032,12 +1033,12 @@ class TestRenderRepoTreesClaude:
         )
 
     @_skip_no_templates_src
-    def test_vc1_hooks_last_across_both_dest_trees(self) -> None:
+    def test_vc1_hooks_last_across_both_dest_trees(self, tmp_path: Path) -> None:
         """Hook paths in BOTH .claude/hooks/ and templates/hooks/ must sort last (INV-9)."""
         result = render_repo_trees(
             "claude",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         hook_indices = [
@@ -1134,58 +1135,43 @@ class TestRenderRepoTreesCodex:
     """ST-003 byte-identity and destination-map tests for render_repo_trees('codex')."""
 
     @_skip_no_codex_templates_src
-    def test_vc1_dry_run_returns_empty(self) -> None:
+    def test_vc1_dry_run_returns_empty(self, tmp_path: Path) -> None:
         """dry_run=True must return an empty list without writing files."""
         result = render_repo_trees(
             "codex",
             dry_run=True,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         assert result == []
+        assert not any(tmp_path.iterdir())
 
     @_skip_no_codex_templates_src
-    def test_vc1_templates_codex_byte_identity(self) -> None:
-        """render_repo_trees('codex') output is byte-identical vs committed templates/codex/**.
-
-        Renders for real and filecmp-compares each destination file against
-        the committed template.  Uses the live tree (HC-5 already verifies
-        empty diff after render, so re-rendering is idempotent).
-        """
-        # Snapshot committed bytes BEFORE the in-place re-render so a stale
-        # committed tree is detectable: an in-place render of a drifted file
-        # would change its bytes, making the post-render comparison fail.
-        # (Comparing the file to itself after rendering is tautological.)
-        before = {
-            committed: committed.read_bytes()
-            for committed in sorted(_TEMPLATES_CODEX.rglob("*"))
-            if committed.is_file() and not _is_bytecode(committed)
-        }
-        render_repo_trees(
-            "codex",
-            dry_run=False,
-            repo_root=_REPO_ROOT,
-            templates_src_root=_TEMPLATES_SRC,
-        )
-        for committed, original in before.items():
-            assert committed.read_bytes() == original, (
-                f"Byte-parity FAILED for templates/codex/{committed.relative_to(_TEMPLATES_CODEX)}"
-            )
+    def test_vc1_templates_codex_byte_identity(self, tmp_path: Path) -> None:
+        """A fresh render matches the committed Codex templates."""
+        render_repo_trees("codex", repo_root=tmp_path, templates_src_root=_TEMPLATES_SRC)
+        for committed in _TEMPLATES_CODEX.rglob("*"):
+            if not committed.is_file() or _is_bytecode(committed):
+                continue
+            rel = committed.relative_to(_REPO_ROOT)
+            assert (tmp_path / rel).read_bytes() == committed.read_bytes(), rel
 
     @_skip_no_codex_templates_src
-    def test_vc1_codex_dev_byte_identity(self) -> None:
+    def test_vc1_codex_dev_byte_identity(self, tmp_path: Path) -> None:
         """Rendered .codex/** files are byte-identical to committed .codex/** sources."""
         render_repo_trees(
             "codex",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         for committed in sorted(_CODEX_ROOT.rglob("*")):
             if not committed.is_file() or _is_bytecode(committed):
                 continue
             rel = committed.relative_to(_CODEX_ROOT)
-            template_copy = _TEMPLATES_CODEX / rel
+            rendered = tmp_path / committed.relative_to(_REPO_ROOT)
+            assert rendered.read_bytes() == committed.read_bytes(), rel
+            template_copy = tmp_path / "src/mapify_cli/templates/codex" / rel
             assert template_copy.exists(), (
                 f"templates/codex/{rel} missing — codex render did not produce it"
             )
@@ -1194,19 +1180,21 @@ class TestRenderRepoTreesCodex:
             )
 
     @_skip_no_codex_templates_src
-    def test_vc1_agents_skills_byte_identity(self) -> None:
+    def test_vc1_agents_skills_byte_identity(self, tmp_path: Path) -> None:
         """Rendered .agents/skills/** files are byte-identical to committed sources."""
         render_repo_trees(
             "codex",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         for committed in sorted(_AGENTS_SKILLS_ROOT.rglob("*")):
             if not committed.is_file() or _is_bytecode(committed):
                 continue
             rel = committed.relative_to(_AGENTS_SKILLS_ROOT)
-            template_copy = _TEMPLATES_CODEX / "skills" / rel
+            rendered = tmp_path / committed.relative_to(_REPO_ROOT)
+            assert rendered.read_bytes() == committed.read_bytes(), rel
+            template_copy = tmp_path / "src/mapify_cli/templates/codex" / "skills" / rel
             assert template_copy.exists(), (
                 f"templates/codex/skills/{rel} missing — codex render did not produce it"
             )
@@ -1215,20 +1203,20 @@ class TestRenderRepoTreesCodex:
             )
 
     @_skip_no_codex_templates_src
-    def test_vc1_skills_remap_to_agents_skills(self) -> None:
+    def test_vc1_skills_remap_to_agents_skills(self, tmp_path: Path) -> None:
         """codex/skills/** templates render to BOTH templates/codex/skills/ AND .agents/skills/."""
         result = render_repo_trees(
             "codex",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         written_strs = [str(p) for p in result]
 
         # Find a known skills file in both destinations
         sample_rel = "map-plan/SKILL.md"
-        templates_path = str(_TEMPLATES_CODEX / "skills" / sample_rel)
-        agents_path = str(_AGENTS_SKILLS_ROOT / sample_rel)
+        templates_path = str(tmp_path / "src/mapify_cli/templates/codex" / "skills" / sample_rel)
+        agents_path = str(tmp_path / ".agents/skills" / sample_rel)
 
         assert templates_path in written_strs, (
             f"Expected templates/codex/skills/{sample_rel} in written paths"
@@ -1238,20 +1226,20 @@ class TestRenderRepoTreesCodex:
         )
 
     @_skip_no_codex_templates_src
-    def test_vc1_non_skills_remap_to_codex_dev(self) -> None:
+    def test_vc1_non_skills_remap_to_codex_dev(self, tmp_path: Path) -> None:
         """codex non-skills files render to BOTH templates/codex/ AND .codex/."""
         result = render_repo_trees(
             "codex",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         written_strs = [str(p) for p in result]
 
         # Check a known agents file
         sample_rel = "agents/decomposer.toml"
-        templates_path = str(_TEMPLATES_CODEX / sample_rel)
-        codex_dev_path = str(_CODEX_ROOT / sample_rel)
+        templates_path = str(tmp_path / "src/mapify_cli/templates/codex" / sample_rel)
+        codex_dev_path = str(tmp_path / ".codex" / sample_rel)
 
         assert templates_path in written_strs, (
             f"Expected templates/codex/{sample_rel} in written paths"
@@ -1324,12 +1312,12 @@ class TestRenderRepoTreesCodex:
         )
 
     @_skip_no_codex_templates_src
-    def test_hooks_last_codex_and_templates_codex(self) -> None:
+    def test_hooks_last_codex_and_templates_codex(self, tmp_path: Path) -> None:
         """Hook paths in BOTH .codex/hooks/ and templates/codex/hooks/ must sort last (INV-9)."""
         result = render_repo_trees(
             "codex",
             dry_run=False,
-            repo_root=_REPO_ROOT,
+            repo_root=tmp_path,
             templates_src_root=_TEMPLATES_SRC,
         )
         hook_indices = [
