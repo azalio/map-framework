@@ -6128,33 +6128,24 @@ class TestBuildContextBlock:
         assert "Decision ladder" in result
         assert "map:simplification:" in result
 
-    def test_build_context_block_invalid_minimality_falls_back_to_lite(
-        self, branch_workspace
-    ):
-        bp = {
-            "summary": "test goal",
-            "subtasks": [
-                {
-                    "id": "ST-001",
-                    "title": "Small task",
-                    "aag_contract": "Actor -> do() -> done",
-                    "affected_files": ["a.py"],
-                    "validation_criteria": ["VC1: check"],
-                    "dependencies": [],
-                }
-            ],
-        }
+    @pytest.mark.parametrize(("raw", "expected"), [
+        ("off", "off"), ('"off"', "off"), ("false", "off"), ("FALSE", "off"), ("No", "off"), ("Off", "off"),
+        ('"false"', "lite"), ("'OFF'", "lite"), ("fAlSe", "lite"), ("maximalist", "lite"), ("full", "full"),
+    ])
+    def test_cli_and_actor_context_agree_on_minimality(self, branch_workspace, raw, expected):
+        from mapify_cli.config.project_config import load_map_config
+
+        bp = {"summary": "test goal", "subtasks": [{"id": "ST-001", "title": "Small task"}]}
         (branch_workspace / "blueprint.json").write_text(json.dumps(bp))
-        (branch_workspace.parent / "config.yaml").write_text(
-            "minimality: maximalist\n"
-        )
+        (branch_workspace.parent / "config.yaml").write_text(f"minimality: {raw}\n")
+        assert load_map_config(branch_workspace.parent.parent).minimality == expected
 
-        result = map_step_runner.build_context_block("test-branch", "ST-001")
-
-        # Phase 3 (#183): an invalid value falls back to the lite default
-        # (was off), so the doctrine block is present at Level: lite.
-        assert "<MAP_Minimality_Doctrine>" in result
-        assert "Level: lite" in result
+        context = map_step_runner.build_context_block("test-branch", "ST-001")
+        assert "Small task" in context
+        if expected == "off":
+            assert "<MAP_Minimality_Doctrine>" not in context
+        else:
+            assert f"Level: {expected}" in context
 
     def test_subtask_boundary_compact_check_uses_standalone_config(
         self, branch_workspace, monkeypatch

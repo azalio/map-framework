@@ -152,6 +152,25 @@ def test_installed_clean_retry_delivers_premise_check(tmp_path: Path, provider: 
     assert "supports the assumption" in clean and "contradicts it" in clean
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_installed_actor_owns_input_meaning_and_state_transitions(tmp_path: Path, provider: str) -> None:
+    import tomllib
+
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(app, ["init", str(project), "--provider", provider, "--mcp", "none", "--no-git"])
+    assert result.exit_code == 0, result.output
+    if provider == "codex":
+        actor = tomllib.loads((project / ".codex/agents/actor.toml").read_text())["developer_instructions"]
+    else:
+        actor = (project / ".claude/agents/actor.md").read_text()
+    rule = (Path(__file__).resolve().parents[1] / "src/mapify_cli/templates_src/_partials/actor-data-model.md.jinja").read_text().strip()
+    assert rule and rule in actor
+
+
 class TestGetEnvironment:
     def test_vc1_block_delimiters(self) -> None:
         env = get_environment()

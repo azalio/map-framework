@@ -619,6 +619,12 @@ abstractions, or exhaustive test matrices.
 3. Standard library, native platform features, and existing dependencies are
    preferred everywhere when they satisfy the contract.
 
+Normalize shared external input once, where its format enters the application. Pass the resulting value to every consumer. Preserve accepted representations and the established fallback or rejection for unknown input.
+
+Trace the states readers can observe. If particular combinations violate the contract, choose a representation that rules them out. A failed retry can update the time of the last attempt while preserving the time of the last success. When a reader needs both, test a success followed by a failed retry, then read back both times. Read an older record when the format is persisted. Keep missing history unknown unless the old contract establishes it.
+
+Keep an existing scalar when it already expresses the required behavior.
+
 **Trust boundary definition:** an internal module boundary does not become a
 trust boundary merely because it passes data. A trust boundary accepts input
 from outside the trust zone: untrusted network, user input, third-party API,
