@@ -292,6 +292,9 @@ temporary decisions tied to the current task? Checks:
 
 For a change involving shared writes, trace the reachable callers to the same mutable object. Before choosing synchronization, identify any overlapping writers and the shared invariant their updates must preserve. If each worker owns an independent result, check that the reader receives both results in either completion order. If writers compete for one resource, identify the owner or atomic decision and check how many requests can succeed. Report a race only when the supported call path allows a conflicting interleaving. Trace separate invocations too: two branches can be mutually exclusive within one request while other requests still reach the same object.
 
+
+When a current mutation report is supplied for a disputed test, cite the criterion, the exact source change and the selected test. Read the candidate condition in the revision under review. Use the PR diff to identify what the author changed. The mutation patch changes that condition in a temporary copy. Attribute the replacement only to the trial. For a detection, cite the assertion that failed on both mutant runs. For a survivor, name the source change the selected test did not detect. If the report is absent, stale or inconclusive, continue the review using the source, tests and available observations. A proposed change to a frozen proof goes through independent test review.
+
 For B, C and H one site is not a finding: the finding is the number of sites and
 the point where they collapse. The maintainer makes four separate passes —
 correctness/completeness; setting propagation and decision sources; names and

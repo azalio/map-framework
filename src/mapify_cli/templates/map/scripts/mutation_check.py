@@ -1,4 +1,4 @@
-"""Measure a bounded set of changes against selected pytest assertions in disposable copies."""
+"""Test bounded mutations against selected Python or Go tests in disposable copies."""
 
 from __future__ import annotations
 
@@ -20,6 +20,15 @@ from collections import Counter
 from pathlib import Path
 
 from map_utils import atomic_write_text
+from mutation_discovery import (
+    candidates,
+    changed_ranges,
+    check_go_modules,
+    go_command,
+    go_evidence,
+    inspect_go,
+    source_encoding,
+)
 
 HERE = Path(__file__).resolve().parent
 PROBE = HERE / "mutation_pytest_probe.py"
@@ -106,13 +115,18 @@ def load_plan(path):
     plan = json.loads(data)
     if not isinstance(plan, dict) or not isinstance(plan.get("criterion"), str) or not plan["criterion"].strip():
         raise ValueError("A plan needs a behavior criterion")
+    runner = plan.get("runner", "pytest")
+    if runner not in ("go", "pytest"):
+        raise ValueError(f"Unknown test runner: {runner}")
     tests = plan.get("tests")
     if not isinstance(tests, list) or not tests:
-        raise ValueError("Select at least one pytest file or node ID")
+        raise ValueError("Select at least one test")
     for test in tests:
         if not isinstance(test, str):
-            raise ValueError("Invalid pytest selector")
+            raise ValueError("Invalid test selector")
         relative(test.split("::", 1)[0])
+    if runner == "go":
+        go_command(tests)
     mutants = plan.get("mutations")
     if not isinstance(mutants, list):
         raise ValueError("mutations must be a list")
@@ -122,6 +136,8 @@ def load_plan(path):
         relative(m["path"])
         if not m["before"] or not m["effect"].strip():
             raise ValueError("Each mutation needs a nonempty original snippet and intended effect")
+        if "line" in m and (type(m["line"]) is not int or m["line"] < 1):
+            raise ValueError("The mutation line must be a positive integer")
     return plan, hashlib.sha256(data).hexdigest()
 
 
@@ -131,11 +147,24 @@ def prepare(seed, case, protected):
     if path.resolve() != path or not path.is_file() or str(name) in protected:
         raise ValueError(f"Target must be an implementation file in the snapshot: {name}")
     raw = path.read_bytes()
-    before, after = case["before"].encode(), case["after"].encode()
-    if raw.count(before) != 1 or before == after:
-        raise ValueError("The original snippet must match once and the replacement must change it")
-    changed = raw.replace(before, after, 1)
-    case["patch"] = "".join(difflib.unified_diff(raw.decode().splitlines(True), changed.decode().splitlines(True),
+    if "source_sha256" in case and hashlib.sha256(raw).hexdigest() != case["source_sha256"]:
+        raise ValueError(f"Source changed since discovery: {name}")
+    encoding = source_encoding(name, raw)
+    before, after = case["before"].encode(encoding), case["after"].encode(encoding)
+    if before == after:
+        raise ValueError("The replacement must change the original snippet")
+    if "line" in case:
+        lines = raw.split(b"\n")
+        index = case["line"] - 1
+        if index >= len(lines) or lines[index].removesuffix(b"\r") != before:
+            raise ValueError("The original source line has changed")
+        lines[index] = after + lines[index][len(before):]
+        changed = b"\n".join(lines)
+    else:
+        if raw.count(before) != 1:
+            raise ValueError("The original snippet must match once")
+        changed = raw.replace(before, after, 1)
+    case["patch"] = "".join(difflib.unified_diff(raw.decode(encoding).splitlines(True), changed.decode(encoding).splitlines(True),
                                                fromfile="a/" + str(name), tofile="b/" + str(name)))
     equivalent = None
     if path.suffix == ".py":
@@ -147,7 +176,22 @@ def prepare(seed, case, protected):
     return name, changed, equivalent
 
 
-def trial(seed, root, tests, timeout, deadline, replacement=None):
+def execute(attempt, cwd, argv, env, seconds):
+    with open(os.devnull, "rb") as lease:
+        command = [sys.executable, str(HERE / "review_check_supervisor.py"), "supervise",
+                   str(attempt), str(lease.fileno()), str(seconds), *argv]
+        owner = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                 start_new_session=True, pass_fds=(lease.fileno(),))
+        try:
+            owner.wait()
+        except BaseException:
+            owner.send_signal(signal.SIGINT)
+            owner.wait()
+            raise
+    return json.loads((attempt / "supervisor.json").read_bytes())
+
+
+def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None):
     start = time.monotonic()
     with tempfile.TemporaryDirectory(dir=seed.parent) as tmp:
         attempt = Path(tmp)
@@ -171,27 +215,27 @@ def trial(seed, root, tests, timeout, deadline, replacement=None):
         env.pop("PYTEST_ADDOPTS", None)
         env.pop("PYTEST_PLUGINS", None)
         env.pop("PYTHONPATH", None)
-        env["PWD"] = str(tree)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        # The shared supervisor owns and reaps the check's whole process group.
-        with open(os.devnull, "rb") as lease:
-            seconds = min(timeout, remaining(deadline))
-            command = [sys.executable, str(HERE / "review_check_supervisor.py"), "supervise",
-                       str(attempt), str(lease.fileno()), str(seconds), *argv]
-            owner = subprocess.Popen(command, cwd=tree, env=env, stdin=subprocess.DEVNULL,
-                                     start_new_session=True, pass_fds=(lease.fileno(),))
-            try:
-                owner.wait()
-            except BaseException:
-                owner.send_signal(signal.SIGINT)
-                owner.wait()
-                raise
-        execution = json.loads((attempt / "supervisor.json").read_bytes())
+        cwd = tree
+        if go_locations is not None:
+            package, argv = go_command(tests)
+            cwd = tree / package
+            env.update(GOWORK="auto", GOFLAGS="", GOTOOLCHAIN="local", GO111MODULE="on",
+                       GOPROXY="off", GONOPROXY="none", GOVCS="*:off", GOSUMDB="off")
+        env.update(PWD=str(cwd), PYTHONDONTWRITEBYTECODE="1")
+        trial_deadline = min(deadline, time.monotonic() + timeout)
+        if go_locations is not None:
+            check_go_modules(tree, cwd, attempt, execute, env, remaining(trial_deadline))
+        execution = execute(attempt, cwd, argv, env, remaining(trial_deadline))
         result = {"argv": argv, "execution": execution["status"], "exit_code": execution.get("exit_code"),
                   "duration_seconds": round(time.monotonic() - start, 3)}
-        if execution["status"] == "success" and evidence.is_file():
-            result.update(json.loads(evidence.read_bytes()))
-            for filename in result["test_files"]:
+        if execution.get("message"):
+            result["message"] = execution["message"]
+        if execution["status"] == "success":
+            if go_locations is not None:
+                result.update(go_evidence(attempt / "stdout", go_locations))
+            elif evidence.is_file():
+                result.update(json.loads(evidence.read_bytes()))
+            for filename in result.get("test_files", []):
                 live = tree / filename
                 original = seed / filename
                 if not live.is_file() or not original.is_file() or live.read_bytes() != original.read_bytes():
@@ -219,7 +263,7 @@ def verdict(run, items):
     return "inconclusive"
 
 
-def measure(report, seed, root, limit, timeout, deadline, save):
+def measure(report, seed, root, go_locations, limit, timeout, deadline, save):
     tests = report["tests"]
     if not report["mutations"]:
         return "no_measurement"
@@ -227,7 +271,10 @@ def measure(report, seed, root, limit, timeout, deadline, save):
         selected = seed / relative(test.split("::", 1)[0])
         if not selected.is_file() or not selected.resolve().is_relative_to(seed):
             raise ValueError(f"Test file is missing from snapshot: {test}")
-    baseline = report["baseline"] = trial(seed, root, tests, timeout, deadline)
+    def run(replacement=None):
+        return trial(seed, root, tests, go_locations, timeout, deadline, replacement)
+
+    baseline = report["baseline"] = run()
     nodes = baseline.get("items", {}).keys()
     if verdict(baseline, nodes) != "passed":
         return "baseline_failed"
@@ -242,7 +289,7 @@ def measure(report, seed, root, limit, timeout, deadline, save):
             continue
         case["outcome"] = "inconclusive"
         save()  # Publish the exact patch before executing it.
-        runs = case["runs"] = [trial(seed, root, tests, timeout, deadline, (name, changed))]
+        runs = case["runs"] = [run((name, changed))]
         save()
         result = verdict(runs[0], nodes)
         if result == "passed":
@@ -251,10 +298,10 @@ def measure(report, seed, root, limit, timeout, deadline, save):
                 case["equivalence"] = equivalent
         elif result == "detected":
             # Replay clean and mutant with independent working copies before crediting the assertion.
-            clean = trial(seed, root, tests, timeout, deadline)
+            clean = run()
             runs.append(clean)
             save()
-            again = trial(seed, root, tests, timeout, deadline, (name, changed))
+            again = run((name, changed))
             runs.append(again)
             def witnesses(run):
                 return {(node, line) for node, line, _ in run.get("assertions", [])}
@@ -273,6 +320,16 @@ def measure(report, seed, root, limit, timeout, deadline, save):
     return "incomplete"
 
 
+def select_mutations(plan, candidate):
+    mutations = plan["mutations"]
+    if candidate is not None:
+        if not 1 <= candidate <= len(mutations):
+            raise ValueError(f"Candidate must be between 1 and {len(mutations)}")
+        mutations = [mutations[candidate - 1]]
+    fields = ("path", "before", "after", "effect", "line", "column", "source_sha256")
+    return [{**{k: m[k] for k in fields if k in m}, "outcome": "not_run"} for m in mutations]
+
+
 def check(args):
     root = Path.cwd().resolve()
     if Path(os.fsdecode(git(root, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != root:
@@ -288,19 +345,38 @@ def check(args):
                    and snapshot(root, deadline) == report["snapshot"])
         return {"current": current, "status": report["status"]}, 0 if current else 1
 
-    plan, plan_hash = load_plan(args.plan)
     folder = root / ".map" / "mutation-checks"
     if folder.resolve() != folder:
         raise ValueError("Mutation report directory must be inside the checkout")
     folder.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(dir=folder)) / "report.json"
-    report = {"root": str(root), "plan": str(args.plan.resolve()), "plan_sha256": plan_hash,
+    plan_path = args.plan or output.with_name("plan.json")
+    if args.discover:
+        base = git(root, "rev-parse", "--verify", "--end-of-options", args.discover + "^{commit}",
+                   timeout=remaining(deadline)).strip().decode()
+        plan = {"criterion": args.criterion, "tests": args.test, "runner": args.runner or "pytest",
+                "base": base, "mutations": []}
+        for test in args.test:
+            relative(test.split("::", 1)[0])
+        plan_hash = None
+    else:
+        plan, plan_hash = load_plan(plan_path)
+    runner = plan.get("runner", "pytest")
+    if runner == "go":
+        package, command = go_command(plan["tests"])
+    else:
+        package = Path(".")
+        command = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--", *plan["tests"]]
+    report = {"root": str(root), "plan": str(plan_path.resolve()), "plan_sha256": plan_hash,
               "report": str(output), "criterion": plan["criterion"], "tests": plan["tests"],
-              "command": [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--", *plan["tests"]],
+              "runner": runner, "command": command, "cwd": str(package),
               "limit": args.limit, "timeout": args.timeout, "total_timeout": args.total_timeout,
               "snapshot": None, "baseline": None, "status": "running",
-              "mutations": [{**{k: m[k] for k in ("path", "before", "after", "effect")}, "outcome": "not_run"}
-                            for m in plan["mutations"]]}
+              "mutations": select_mutations(plan, args.candidate)}
+    if "base" in plan:
+        report["base"] = plan["base"]
+    if args.candidate is not None:
+        report["candidate"] = args.candidate
 
     def save():
         counts = Counter(c["outcome"] for c in report["mutations"])
@@ -318,9 +394,25 @@ def check(args):
                 raise ValueError("The temporary directory must be outside the candidate checkout")
             seed.mkdir()
             report["snapshot"] = snapshot(root, deadline, seed)
-            report["status"] = measure(report, seed, root, args.limit, args.timeout, deadline, save)
+            def budget():
+                return remaining(deadline)
+
+            ranges = changed_ranges(root, seed, plan["base"], runner, plan["tests"], git, budget) if args.discover else {}
+            source = None
+            if runner == "go":
+                source = inspect_go(seed, ranges, plan["tests"], seed.parent, execute, git_env(),
+                                    remaining(deadline))
+            if args.discover:
+                plan["mutations"] = candidates(seed, ranges, source, budget)
+                atomic_write_text(plan_path, json.dumps(plan, indent=2) + "\n")
+                plan, plan_hash = load_plan(plan_path)
+                report["plan_sha256"] = plan_hash
+                report["mutations"] = select_mutations(plan, None)
+            save()
+            report["status"] = measure(report, seed, root, source["Assertions"] if source else None,
+                                       args.limit, args.timeout, deadline, save)
             if (snapshot(root, deadline) != report["snapshot"]
-                    or hashlib.sha256(args.plan.read_bytes()).hexdigest() != plan_hash):
+                    or hashlib.sha256(plan_path.read_bytes()).hexdigest() != plan_hash):
                 report["status"] = "stale"
     except KeyboardInterrupt:
         report["status"] = "interrupted"
@@ -334,12 +426,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", nargs="?", type=Path)
     parser.add_argument("--check-report", type=Path)
+    parser.add_argument("--discover", metavar="BASE")
+    parser.add_argument("--criterion")
+    parser.add_argument("--test", action="append")
+    parser.add_argument("--runner", choices=("pytest", "go"))
+    parser.add_argument("--candidate", type=int, metavar="N")
     parser.add_argument("--limit", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--total-timeout", type=float, default=180)
     args = parser.parse_args()
-    if bool(args.plan) == bool(args.check_report):
-        parser.error("Choose a plan or --check-report")
+    if sum(bool(mode) for mode in (args.plan, args.check_report, args.discover)) != 1:
+        parser.error("Choose a plan, --discover BASE or --check-report")
+    if args.discover and (not (args.criterion or "").strip() or not args.test):
+        parser.error("Discovery requires --criterion and at least one --test")
+    if not args.discover and any((args.criterion, args.test, args.runner)):
+        parser.error("--criterion, --test and --runner apply to --discover")
+    if args.candidate is not None and (not args.plan or args.candidate < 1):
+        parser.error("--candidate takes a positive number from a saved plan")
     if args.limit < 1 or not all(math.isfinite(v) and v > 0 for v in (args.timeout, args.total_timeout)):
         parser.error("Budgets must be finite and positive")
     try:

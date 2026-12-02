@@ -31,7 +31,7 @@ parallel_tool_policy: independent_checks_only
 - Do not decompose, research, or implement new subtasks from this skill.
 - Do not run extra audits after the requested quality gates and MAP completion checks have a clear pass/fail result.
 
-Mode selection: `--mutations PLAN.json` runs the [local mutation check](check-reference.md#mutation-checks) and reports the gaps detected for the selected criterion. Stop after the report. An argument starting with `--docs` always selects Mode 3 (docs drift). Otherwise Mode 1 or Mode 2 is chosen by whether `step_state.json` exists.
+For `--mutations`, pass the remaining arguments to the [local mutation check](check-reference.md#mutation-checks). Use a saved plan or `--discover BASE --criterion TEXT --test SELECTOR`. Report the criterion, the selected tests and their measured outcomes, then finish. An argument starting with `--docs` always selects Mode 3 (docs drift). Otherwise Mode 1 or Mode 2 is chosen by whether `step_state.json` exists.
 
 ## Mode 1: Standalone Quality Check (No MAP workflow)
 

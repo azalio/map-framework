@@ -34,13 +34,22 @@ cargo test
 
 ## Mutation checks
 
-With `/map-check --mutations PLAN.json`, run the following from the candidate Git root using the project's Python with pytest installed.
+Run `/map-check --mutations` from the candidate Git root. To find boundary comparisons on changed lines, supply a Git base, the behavior under review and a test selector. For example, these projects both grant a discount at ten items. The first uses pytest. The second uses Go's testing package.
+
+```sh
+python .map/scripts/mutation_check.py --discover HEAD --criterion 'Ten items qualify' --test tests/test_price.py::test_discount
+python .map/scripts/mutation_check.py --discover HEAD --criterion 'Ten items qualify' --runner go --test price_test.go::TestDiscount
+```
+
+Here `HEAD` compares the current working tree with its latest commit. For a committed feature, supply the commit the feature branched from. At `quantity >= 10`, replacing `>=` with `>` changes the answer for exactly ten. A test that checks only eleven can pass on both versions.
+
+To replay a saved plan, run
 
 ```sh
 python .map/scripts/mutation_check.py PLAN.json
 ```
 
-Use a plan supplied by the developer. Each replacement describes a plausible fault in the changed implementation and the selected tests exercise one public behavior. For example, given a function whose threshold is ten:
+You can also write a plan by hand. Each replacement describes a plausible fault in the changed implementation and the selected tests exercise one public behavior. For example, given a function whose threshold is ten:
 
 ```json
 {
@@ -53,13 +62,13 @@ Use a plan supplied by the developer. Each replacement describes a plausible fau
 }
 ```
 
-Select test files or pytest node IDs with repository-relative paths. Use enough context in `before` to match exactly once. `--limit` defaults to 3 changes, `--timeout` to 30 seconds per test invocation and `--total-timeout` to 180 seconds for the run. Cleanup of an owned process group can take additional time. The check uses a fresh copy of the tracked and non-ignored untracked working files for each trial. It omits Git metadata, ignored build products and `.map` state. Install dependencies in the Python environment first. Use local tests that run from a copy of the checkout. This is workspace isolation for trusted tests.
+For pytest, select test files or pytest node IDs with repository-relative paths. Install pytest and the project’s test dependencies in the Python environment that runs the check. For Go, select named tests from one package per run, such as `path/to/file_test.go::TestName`. The runner uses the installed toolchain and local dependencies without downloads. It records the line of a direct `t.Error`, `t.Errorf`, `t.Fatal` or `t.Fatalf` call in the selected test. Failures observed only in a helper or subtest remain `inconclusive`. Use enough context in `before` to match exactly once. `--limit` defaults to 3 changes, `--timeout` to 30 seconds per test invocation and `--total-timeout` to 180 seconds for the run. Cleanup of an owned process group can take additional time. The check uses a fresh copy of the tracked and non-ignored untracked working files for each trial. It omits Git metadata, ignored build products and `.map` state. Use local tests that run from a copy of the checkout. This is workspace isolation for trusted tests.
 
-The runner prints a short summary on stderr and the full report as JSON on stdout. Each report has a unique path under `.map/mutation-checks/`. To compare its recorded inputs with the current checkout, run `python .map/scripts/mutation_check.py --check-report PATH/TO/report.json`.
+The runner prints a short summary on stderr and the full report as JSON on stdout. Each report has a unique path under `.map/mutation-checks/`. Discovery writes a replayable plan alongside the report. To repeat only the second candidate, run `python .map/scripts/mutation_check.py PLAN.json --candidate 2` with the plan path from the report. To compare the recorded inputs with the current checkout, run `python .map/scripts/mutation_check.py --check-report PATH/TO/report.json`.
 
 - `detected` records the test and assertion line. A fresh clean run must pass and a second mutant run must fail at the same assertion. If the test calls a CLI, check its output after the command succeeds. A failed child process or an unverified exit makes the assertion inconclusive.
 - `survived` identifies the change the tests missed. Report it with the criterion and the selected test. When strengthening a frozen proof, use the existing `request_acceptance_revision` and independent TEST_WRITER flow, then rerun the same plan.
-- `invalid` covers an inapplicable replacement or invalid Python source. `inconclusive` covers timeout, collection/setup errors and failures that cannot be attributed to a selected test assertion. `not_run` identifies a candidate outside the budget or behind a failing baseline.
+- `invalid` covers an inapplicable replacement or invalid Python source. `inconclusive` covers timeout, collection or setup errors and failures that cannot be attributed to a selected test assertion. A Go build failure, missing tool or panic supplies no assertion evidence. Read the baseline or trial diagnostic for the cause. `not_run` identifies a candidate outside the budget or behind a failing baseline.
 - `equivalent` records identical compiled Python code on this interpreter and a passing trial. This comparison concerns executable code. Tests that inspect source text need separate evidence.
 
 A measurement exits with code 0 when the inputs are current, at least one mutation is detected and every other mutation is detected or equivalent. With `--check-report`, exit code 0 means the inputs still match, regardless of the recorded result. These measurements are separate from acceptance receipts.

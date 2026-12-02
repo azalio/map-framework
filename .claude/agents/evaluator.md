@@ -649,8 +649,8 @@ Not vacuous: `assert parse("a,b") == ["a", "b"]`; expected-exception tests
 under test, because a do-nothing implementation does not raise it; and, for code
 whose job is a side effect, assertions on that
 effect (written content, persisted row, a call with the expected arguments).
-This check catches tests that verify nothing; it does not prove a test checks the
-right thing (that needs mutation testing).
+When a current mutation report is supplied for a disputed test, cite the criterion, the exact source change and the selected test. Read the candidate condition in the revision under review. Use the PR diff to identify what the author changed. The mutation patch changes that condition in a temporary copy. Attribute the replacement only to the trial. For a detection, cite the assertion that failed on both mutant runs. For a survivor, name the source change the selected test did not detect. If the report is absent, stale or inconclusive, continue the review using the source, tests and available observations. A proposed change to a frozen proof goes through independent test review.
+
 
 Score vacuous tests as absent: they add nothing to test coverage or test
 quality, and code covered only by vacuous tests is scored as untested.
