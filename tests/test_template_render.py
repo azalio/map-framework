@@ -153,7 +153,7 @@ def test_installed_clean_retry_delivers_premise_check(tmp_path: Path, provider: 
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_installed_actor_receives_data_and_simplification_rules(tmp_path: Path, provider: str) -> None:
+def test_installed_roles_receive_shared_implementation_rules(tmp_path: Path, provider: str) -> None:
     import tomllib
 
     from typer.testing import CliRunner
@@ -167,6 +167,12 @@ def test_installed_actor_receives_data_and_simplification_rules(tmp_path: Path, 
         actor = tomllib.loads((project / ".codex/agents/actor.toml").read_text())["developer_instructions"]
     else:
         actor = (project / ".claude/agents/actor.md").read_text()
+    if provider == "codex":
+        monitor = tomllib.loads((project / ".codex/agents/monitor.toml").read_text())["developer_instructions"]
+    else:
+        monitor = (project / ".claude/agents/monitor.md").read_text()
+    for role in (actor, monitor):
+        assert "overlapping writers" in role and "shared invariant" in role
     partials = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates_src/_partials"
     for name in ("actor-data-model.md.jinja", "simplification-evidence.md.jinja"):
         rule = (partials / name).read_text().strip()

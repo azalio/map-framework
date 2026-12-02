@@ -284,6 +284,8 @@ temporary decisions tied to the current task? Checks:
 | L | Mechanism named after its first application (`certification_controls` for feature toggles); files grouped by task rather than responsibility |
 | M | File structure vs the local convention (M1 establish it from ≥2 neighbours, M2 find mixing, M3 language rule vs project rule, M4 the complete move with every reference) |
 
+For a change involving shared writes, trace the reachable callers to the same mutable object. Before choosing synchronization, identify any overlapping writers and the shared invariant their updates must preserve. If each worker owns an independent result, check that the reader receives both results in either completion order. If writers compete for one resource, identify the owner or atomic decision and check how many requests can succeed. Report a race only when the supported call path allows a conflicting interleaving. Trace separate invocations too: two branches can be mutually exclusive within one request while other requests still reach the same object.
+
 For B, C and H one site is not a finding: the finding is the number of sites and
 the point where they collapse. The maintainer makes four separate passes —
 correctness/completeness; setting propagation and decision sources; names and
