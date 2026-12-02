@@ -354,7 +354,7 @@ resolved value:
 spawn_agent(
   agent_type="monitor",
   task_name="monitor_<normalized_subtask>_<attempt>",
-  message="Review only <subtask_id> against its contract and actual gate results. Approved baseline gate evidence: <exact_user_approval_and_record_path_or_none>. Independently verify the approval and record; report the full gate as failed if the exception applies. Return the Monitor verdict."
+  message="Review only <subtask_id> against its contract and actual gate results. Approved baseline gate evidence: <exact_user_approval_and_record_path_or_none>. Independently verify the approval and record; report the full gate as failed if the exception applies. Actor's bulk example from its test report, if present: <inputs, expected and observed results, commands>. Repeat those commands in the candidate checkout and compare the consumer result with the input contract. Return the Monitor verdict."
 )
 ```
 

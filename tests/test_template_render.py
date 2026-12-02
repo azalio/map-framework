@@ -173,6 +173,26 @@ def test_installed_actor_receives_data_and_simplification_rules(tmp_path: Path, 
         assert rule and rule in actor, name
 
 
+@pytest.mark.parametrize(("provider", "skills"), [("claude", ".claude/skills"), ("codex", ".agents/skills")])
+def test_installed_bulk_example_reaches_monitor_dispatch(tmp_path: Path, provider: str, skills: str) -> None:
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(app, ["init", str(project), "--provider", provider, "--mcp", "none", "--no-git"])
+    assert result.exit_code == 0, result.output
+    if provider == "claude":
+        actor = (project / ".claude/agents/actor.md").read_text()
+    else:
+        actor = tomllib.loads((project / ".codex/agents/actor.toml").read_text())["developer_instructions"]
+    assert "Before bulk generation" in actor and "normal consumer" in actor
+    workflow = (project / skills / "map-efficient/SKILL.md").read_text()
+    dispatches = [block for block in re.findall(r"```text\n(.*?)\n```", workflow, re.DOTALL)
+                  if 'subagent_type="monitor"' in block or 'agent_type="monitor"' in block]
+    assert any("Actor's bulk example" in block and "candidate checkout" in block for block in dispatches)
+
+
 class TestGetEnvironment:
     def test_vc1_block_delimiters(self) -> None:
         env = get_environment()

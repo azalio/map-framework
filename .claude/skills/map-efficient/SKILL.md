@@ -323,7 +323,7 @@ Full recipe: [efficient-reference.md](efficient-reference.md). Optional research
 
 ### Phase: MONITOR (2.4) - Required
 
-For isolated Actors, forward `create_subtask_worktree.monitor_instruction` to Monitor for each candidate; use its explicit parent-metadata / Actor-diff gates. See [worktree protocol](efficient-reference.md#worktree-isolation).
+Include the inputs, expected and observed results, and commands from Actor's bulk example in `{test_output}` when present. For isolated Actors, forward `create_subtask_worktree.monitor_instruction` to Monitor for each candidate; use its explicit parent-metadata / Actor-diff gates. See [worktree protocol](efficient-reference.md#worktree-isolation).
 ```text
 Task(
   subagent_type="monitor",
@@ -337,7 +337,7 @@ Task(
 </documents>
 <task>
 Validate the implementation against the current subtask's AAG contract, validation_criteria, bracketed coverage_map tags, hard_constraints, and relevant soft_constraints/tradeoff_rationale.
-Treat a sidecar under `.map/<branch>/compacted/` as evidence of what was checked, never as sole proof of correctness — ground every verdict in live source and a current test run.
+If Actor's bulk example is present, repeat its commands in the candidate checkout and compare the consumer result with the input contract. Treat a sidecar under `.map/<branch>/compacted/` as evidence of what was checked, never as sole proof of correctness — ground every verdict in live source and a current test run.
 </task>
 <expected_output>
 Return JSON with valid, summary, issues, files_changed, tests_run, and escalation_required.
