@@ -193,6 +193,31 @@ def test_installed_bulk_example_reaches_monitor_dispatch(tmp_path: Path, provide
     assert any("Actor's bulk example" in block and "candidate checkout" in block for block in dispatches)
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_monitor_verifies_the_operation_effect_in_both_entry_points(tmp_path: Path, provider: str) -> None:
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(app, ["init", str(project), "--provider", provider, "--mcp", "none", "--no-git"])
+    assert result.exit_code == 0, result.output
+    if provider == "codex":
+        role = tomllib.loads((project / ".codex/agents/monitor.toml").read_text())["developer_instructions"]
+    else:
+        role = (project / ".claude/agents/monitor.md").read_text()
+    script = (
+        "import sys; sys.path.insert(0, '.map/scripts'); import map_step_runner as runner; "
+        "r = runner.build_review_prompts(branch='fixture', review_bundle_text='bundle', git_diff_text='diff'); "
+        "assert r['status'] == 'success', r; print(r['prompts']['monitor']['prompt'])"
+    )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    standalone = subprocess.run([sys.executable, "-B", "-c", script], cwd=project, text=True, capture_output=True, check=True)
+    for prompt in (role, standalone.stdout):
+        assert "read the result through its normal consumer" in prompt
+        assert "unverified" in prompt and "independent findings" in prompt
+
+
 class TestGetEnvironment:
     def test_vc1_block_delimiters(self) -> None:
         env = get_environment()

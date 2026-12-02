@@ -14871,6 +14871,8 @@ REVIEW_PROMPT_SPECS: dict[str, dict[str, str]] = {
 - Test coverage gaps: omission exposes missing work; a forbidden effect exposes a broken preservation guarantee. A bare call checks neither.
 - Performance issues
 
+For a reported operation fix, start from a known value that differs from the requested value, perform the operation and read the result through its normal consumer. Use runner-provided observations when the runner owns execution. If the operation permits a no-op on retry, also check the case where the requested value is already present. A zero exit code shows that the command reported success. A mock call count shows how often the code called the mock. Confirm the promised effect by reading from the receiving side and name the backend used. If a required backend is unavailable, state what was checked, mark the required effect unverified, and continue the other checks. Preserve independent findings. Report a product defect when the observed result or the source demonstrates the failure.
+
 For a simplification claim, identify which callers made the decision before the change and which still make it afterward. Trace the writers and all affected readers before and after the change. Compare each reader's observable behavior on the same inputs. A longer diff can remove independent decisions. A new helper leaves those decisions in place if callers still repeat the old branches. Keep a direct implementation when it already makes the decision once. Line and branch counts alone do not determine the verdict.
 """,
     },
