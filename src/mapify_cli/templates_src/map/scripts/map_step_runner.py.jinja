@@ -133,6 +133,9 @@ def _read_map_config_scalars(project_dir: Path) -> dict[str, str]:
         value = value.split("#", 1)[0].strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
             value = value[1:-1]
+        elif key == "minimality" and value in {"off", "Off", "OFF", "no", "No", "NO", "false", "False", "FALSE"}:
+            # The CLI decodes these unquoted YAML scalars as False, which opts out.
+            value = "off"
         values[key] = value
     return values
 

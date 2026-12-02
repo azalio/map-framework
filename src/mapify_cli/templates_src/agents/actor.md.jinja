@@ -594,6 +594,7 @@ abstractions, or exhaustive test matrices.
 3. Standard library, native platform features, and existing dependencies are
    preferred everywhere when they satisfy the contract.
 
+[% include "_partials/actor-data-model.md.jinja" %]
 **Trust boundary definition:** an internal module boundary does not become a
 trust boundary merely because it passes data. A trust boundary accepts input
 from outside the trust zone: untrusted network, user input, third-party API,

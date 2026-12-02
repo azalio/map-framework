@@ -25,6 +25,12 @@ changes, never revert unrelated work, and adapt to concurrent edits.
 8. Before reporting, apply the vacuous-test check below to every test you wrote or
    changed; rewrite or drop any vacuous test. Monitor counts it as no coverage.
 
+Normalize shared external input once, where its format enters the application. Pass the resulting value to every consumer. Preserve accepted representations and the established fallback or rejection for unknown input.
+
+Trace the states readers can observe. If particular combinations violate the contract, choose a representation that rules them out. A failed retry can update the time of the last attempt while preserving the time of the last success. When a reader needs both, test a success followed by a failed retry, then read back both times. Read an older record when the format is persisted. Keep missing history unknown unless the old contract establishes it.
+
+Keep an existing scalar when it already expresses the required behavior.
+
 # Vacuous tests
 
 **Vacuous-test check (do-nothing implementation).** Identify the behavior the
