@@ -1006,6 +1006,21 @@ Go: reflect package usage
 - Flag as "regeneration required" not "manual update required"
 - Add to recommendation: "Generated code will be affected; run code generation after source changes"
 
+### Module boundaries
+
+Compare import direction at base and head. An acyclic graph can still violate a
+project boundary. Cite the rule or build target that establishes the boundary,
+the import line, and the path from the importing module to its dependency.
+Trace what changes for an actual caller or build. For example, a domain package
+that ships on its own may now need a SQL adapter to compile.
+
+Follow the direction the project permits. Directory names alone do not establish
+a boundary. If the edge already existed, check whether this change makes it
+reachable from a new caller or build target. Attribute only the new effect to
+the PR. Show the dependency chain in text, for example domain → sql_adapter.
+An available coverage or mutation report can help inspect that path.
+
+
 ### Circular Dependencies
 
 **Detection checklist**:

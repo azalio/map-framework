@@ -239,6 +239,19 @@ Generated/derived code (files matching *.generated.*, *_pb2.py, *.g.dart, *_gen.
 headers "DO NOT EDIT"/"AUTO-GENERATED"): trace to the generator SOURCE file, analyze
 generator INPUT changes not output, flag "regeneration required" not "manual update".
 
+Compare import direction at base and head. An acyclic graph can still violate a
+project boundary. Cite the rule or build target that establishes the boundary,
+the import line, and the path from the importing module to its dependency.
+Trace what changes for an actual caller or build. For example, a domain package
+that ships on its own may now need a SQL adapter to compile.
+
+Follow the direction the project permits. Directory names alone do not establish
+a boundary. If the edge already existed, check whether this change makes it
+reachable from a new caller or build target. Attribute only the new effect to
+the PR. Show the dependency chain in text, for example domain → sql_adapter.
+An available coverage or mutation report can help inspect that path.
+
+
 Circular dependencies (A imports B imports A, or transitive A->B->C->A): flag explicitly
 in breaking_changes, escalate risk by one level, note deployment "chicken-and-egg" risk.
 

@@ -294,6 +294,19 @@ Use function-level cyclomatic complexity (CC) and available coverage to choose w
 
 To claim a regression in the score or coverage, compare base and head with the same tests, command, scope and coverage metric. For a behavioral regression, show the triggering input, the base and head outcomes and what the existing assertion checks. If coverage is missing or belongs to a different revision, continue reviewing the diff and tests without a score. A correct exhaustive switch can have a high score. A score alone warrants neither a finding nor a request to split the switch.
 
+Compare import direction at base and head. An acyclic graph can still violate a
+project boundary. Cite the rule or build target that establishes the boundary,
+the import line, and the path from the importing module to its dependency.
+Trace what changes for an actual caller or build. For example, a domain package
+that ships on its own may now need a SQL adapter to compile.
+
+Follow the direction the project permits. Directory names alone do not establish
+a boundary. If the edge already existed, check whether this change makes it
+reachable from a new caller or build target. Attribute only the new effect to
+the PR. Show the dependency chain in text, for example domain → sql_adapter.
+An available coverage or mutation report can help inspect that path.
+
+
 Follow the changed decision to its consumers, including entry points outside the diff.
 Look for similar decision logic despite renamed variables or different results. If a clone report
 is available, use its candidates to locate the code. Without one, follow callers

@@ -19432,6 +19432,15 @@ class TestRoleReviewers:
         assert "same input" in prompt
         assert "independent contracts" in prompt
 
+    def test_import_boundary_reaches_predictor_and_maintainer(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        prompts = map_step_runner.build_review_prompts(
+            branch="test-branch", review_bundle_text="Bundle", git_diff_text="diff"
+        )["prompts"]
+        for role in ("predictor", "maintainer"):
+            assert "import direction" in prompts[role]["prompt"]
+            assert "base and head" in prompts[role]["prompt"]
+
     def test_user_prompt_checks_the_defaults_overrides_priority_contract(
         self, tmp_path, monkeypatch
     ):

@@ -669,6 +669,8 @@ The result is binding: `write_stage_gate review <verdict>` is refused, and no ga
 
 When a fix promises to save a setting, Monitor checks what the next reader sees. A mock can show that the code called the adapter's interface. If the required backend is unavailable, the report records the unverified effect and the results of the other checks.
 
+The maintainer and Predictor check whether a PR introduces a dependency that the project forbids or exposes an existing one to a new caller or build target. A finding identifies the import, the project rule and the affected caller or build.
+
 The maintainer follows similar code across entry points to check whether their contracts require the same result. A clone report can point to the second site. The reviewer can also find it through callers.
 
 A claimed simplification can add lines. Reviewers check which decisions the callers stopped making and whether each caller still produces the same result.
