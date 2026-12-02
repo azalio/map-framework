@@ -10525,6 +10525,8 @@ class TestCreateReviewBundle:
         prompts = result["prompts"]
         assert ("complexity_lens" in prompts) == (level == "lite")
         roles = ["monitor", "maintainer"]
+        for role in roles:
+            assert "overlapping writers" in prompts[role]["prompt"] and "shared invariant" in prompts[role]["prompt"]
         if level == "lite":
             roles.append("complexity_lens")
         for role in roles:
