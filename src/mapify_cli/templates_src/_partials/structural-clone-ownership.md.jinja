@@ -1,0 +1,11 @@
+Follow the changed decision to its consumers, including entry points outside the diff.
+Look for similar decision logic despite renamed variables or different results. If a clone report
+is available, use its candidates to locate the code. Without one, follow callers
+and the contract in the available source.
+
+Before reporting duplicated policy, cite both decision sites and the contract that
+requires them to agree. For a divergence, give the same input and the result from
+each consumer. If they still agree, name a concrete rule change both would need.
+Keep independent contracts separate, even when their formatting matches or a tool
+gives them a high similarity score. If a source is unavailable, record what you
+could verify and continue the review.
