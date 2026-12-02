@@ -19417,6 +19417,21 @@ class TestRoleReviewers:
         ):
             assert marker in prompt, f"maintainer prompt lost class marker {marker!r}"
 
+    @pytest.mark.parametrize("with_report", [False, True])
+    def test_maintainer_traces_shared_rules_with_or_without_clone_report(
+        self, tmp_path, monkeypatch, with_report
+    ):
+        monkeypatch.chdir(tmp_path)
+        report = "Candidates: web.py and loader.py (similarity 0.96)" if with_report else ""
+        prompt = map_step_runner.build_review_prompts(
+            branch="test-branch", review_bundle_text=report, git_diff_text="diff"
+        )["prompts"]["maintainer"]["prompt"]
+        if with_report:
+            assert report in prompt
+        assert "renamed variables" in prompt
+        assert "same input" in prompt
+        assert "independent contracts" in prompt
+
     def test_user_prompt_checks_the_defaults_overrides_priority_contract(
         self, tmp_path, monkeypatch
     ):

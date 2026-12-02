@@ -300,8 +300,20 @@ Use function-level cyclomatic complexity (CC) and available coverage to choose w
 
 To claim a regression in the score or coverage, compare base and head with the same tests, command, scope and coverage metric. For a behavioral regression, show the triggering input, the base and head outcomes and what the existing assertion checks. If coverage is missing or belongs to a different revision, continue reviewing the diff and tests without a score. A correct exhaustive switch can have a high score. A score alone warrants neither a finding nor a request to split the switch.
 
-For B, C and H one site is not a finding: the finding is the number of sites and
-the point where they collapse. The maintainer makes four separate passes —
+Follow the changed decision to its consumers, including entry points outside the diff.
+Look for similar decision logic despite renamed variables or different results. If a clone report
+is available, use its candidates to locate the code. Without one, follow callers
+and the contract in the available source.
+
+Before reporting duplicated policy, cite both decision sites and the contract that
+requires them to agree. For a divergence, give the same input and the result from
+each consumer. If they still agree, name a concrete rule change both would need.
+Keep independent contracts separate, even when their formatting matches or a tool
+gives them a high similarity score. If a source is unavailable, record what you
+could verify and continue the review.
+
+
+The maintainer makes four separate passes —
 correctness/completeness; setting propagation and decision sources; names and
 boundaries (K, L); file structure (M) — and always records in
 `checks_performed` which modules served as the structure baseline and whether

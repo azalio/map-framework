@@ -669,6 +669,8 @@ The result is binding: `write_stage_gate review <verdict>` is refused, and no ga
 
 When a fix promises to save a setting, Monitor checks what the next reader sees. A mock can show that the code called the adapter's interface. If the required backend is unavailable, the report records the unverified effect and the results of the other checks.
 
+The maintainer follows similar code across entry points to check whether their contracts require the same result. A clone report can point to the second site. The reviewer can also find it through callers.
+
 A claimed simplification can add lines. Reviewers check which decisions the callers stopped making and whether each caller still produces the same result.
 
 If `.map/config.yaml` sets `minimality` to `lite`, `full`, or `ultra`, the same helper emits an advisory `complexity_lens` prompt. Its output is one line per possible cut using `delete:`, `stdlib:`, `native:`, `yagni:`, or `shrink:`, followed by `net: -N lines possible.`; if there is nothing to cut it returns `Lean already. Ship.`. This lens is complexity-only: correctness, security, performance, and the minimum smoke/self-check test stay in the normal review pass, and the lens output is never a gate.
