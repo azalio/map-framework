@@ -454,22 +454,24 @@ Severity Mapping:
 ## 7. MAINTAINABILITY
 
 What to Check:
-- Complexity reasonable (cyclomatic <10, nesting <4)
+[% include "_partials/complexity-and-coverage.md.jinja" %]
+
+- Trace nested conditions that affect the changed behavior.
 - Logging appropriate (key points, correct levels)
 - Documentation updated (README, architecture docs)
 - Error messages actionable (user can fix issue)
 
 Pass Criteria:
-- Cyclomatic complexity <10
+- Each maintainability finding identifies a change and its consequence.
 - Logging uses appropriate levels
 - Documentation current
 - Error messages explain how to fix
 
 Severity Mapping:
 - Critical: N/A (maintainability rarely critical)
-- High: Extremely complex code, missing critical logs
+- High: A changed decision can produce a serious failure, or critical logs are missing
 - Medium: Documentation outdated, poor logging
-- Low: Minor complexity, verbose logs
+- Low: Confusing control flow with a concrete maintenance cost, verbose logs
 
 ## 8. EXTERNAL DEPENDENCIES (Documentation Review)
 
