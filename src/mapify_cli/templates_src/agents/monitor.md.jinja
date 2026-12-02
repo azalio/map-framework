@@ -1214,6 +1214,7 @@ for user in users:
 4. Validate test assertions are specific
 5. Apply the vacuous-test check below to every new or changed test
 
+[% include "_partials/monitor-operation-effect.md.jinja" %]
 [% include "_partials/vacuous-test-check.md.jinja" %]
 A vacuous test does not count as coverage: a `VCn` or requirement covered only
 by vacuous tests has `test_coverage != PASS` and falls under the contract

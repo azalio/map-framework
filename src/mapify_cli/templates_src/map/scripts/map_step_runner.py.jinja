@@ -14845,6 +14845,7 @@ REVIEW_PROMPT_SPECS: dict[str, dict[str, str]] = {
 - Test coverage gaps: omission exposes missing work; a forbidden effect exposes a broken preservation guarantee. A bare call checks neither.
 - Performance issues
 
+[% include "_partials/monitor-operation-effect.md.jinja" %]
 [% include "_partials/simplification-evidence.md.jinja" %]""",
     },
     "predictor": {

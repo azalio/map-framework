@@ -1295,6 +1295,8 @@ for user in users:
 4. Validate test assertions are specific
 5. Apply the vacuous-test check below to every new or changed test
 
+For a reported operation fix, start from a known value that differs from the requested value, perform the operation and read the result through its normal consumer. Use runner-provided observations when the runner owns execution. If the operation permits a no-op on retry, also check the case where the requested value is already present. A zero exit code shows that the command reported success. A mock call count shows how often the code called the mock. Confirm the promised effect by reading from the receiving side and name the backend used. If a required backend is unavailable, state what was checked, mark the required effect unverified, and continue the other checks. Preserve independent findings. Report a product defect when the observed result or the source demonstrates the failure.
+
 **Vacuous-test check (do-nothing implementation).** Identify the behavior the
 test promises, then name a fault its assertions detect. For a required result
 or side effect, try an empty return with no work. For a preservation or
