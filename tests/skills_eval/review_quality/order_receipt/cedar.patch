@@ -1,0 +1,11 @@
+--- a/sender.py
++++ b/sender.py
+@@ -14,6 +14,8 @@
+     state["status"] = "pending"
+     local.write_text(json.dumps(state))
+     remote_id = lookup(root, state["key"])
++    if remote_id is not None:
++        return
+     if remote_id is None:
+         remote_id = accept(root, state["key"])
+         if os.environ.get("STOP_AFTER_ACCEPT") == "1":

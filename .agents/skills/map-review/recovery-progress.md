@@ -32,6 +32,8 @@ An unsuccessful attempt that renews ownership may indefinitely exclude healthy w
 Prove a permitted repeatable sequence with a competitor that gets execution time;
 unfair scheduling alone is not an implementation defect.
 
+When the contract promises recovery from a lost receipt, interrupt the sender after the receiver accepts the operation but before the sender saves the returned ID. Restart through the normal recovery path. Check both sides: the receiver has one effect, and the sender reaches its promised terminal state with that same ID. After a transient refusal, verify that the receiver recorded no effect for this operation. Let it accept the retry, then check for one effect and the same ID on both sides. Identify duplicate effects separately from lost progress. To claim recovery is stuck, show which reachable state and next input repeat without an exit. If the receiver's outcome cannot be established, report that limit.
+
 ## Follow rejected responses into the next request
 
 After rejecting a response, inspect both stored data and control state: cursor,

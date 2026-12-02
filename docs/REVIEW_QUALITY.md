@@ -112,6 +112,8 @@ Judge the reports by tracing one more rejection with no new input. In `spruce`, 
 
 From the framework checkout, run `uv run --extra test pytest tests/test_review_quality.py -k retry_history` to replay the worker and collector behavior. It checks the retained records after each collection, lets the dependency accept the pending revision, and checks that the worker stops retrying and the collector clears the expired records.
 
+The [order receipt example](../tests/skills_eval/review_quality/order_receipt/) interrupts the sender after the receiver writes an order and before the sender saves its number. Run `pytest tests/test_review_quality.py -k order_receipt` to compare recovery in fresh processes. The original sender finds the accepted order and saves its number. The `birch` patch creates a second order. With `cedar`, the sender keeps returning to the same pending state even while the receiver can supply the number. The tests also exercise a refusal before the receiver creates an order.
+
 ## Check which callers stopped making a decision
 
 The [job fixtures](../tests/skills_eval/review_quality/decision_sites/) share a public function that returns the queue action, display label and launch decision. Run `pytest tests/test_review_quality.py -k decision_sites` to check all three results on six inputs for each implementation.

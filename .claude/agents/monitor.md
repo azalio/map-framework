@@ -1297,6 +1297,8 @@ for user in users:
 
 For a reported operation fix, start from a known value that differs from the requested value, perform the operation and read the result through its normal consumer. Use runner-provided observations when the runner owns execution. If the operation permits a no-op on retry, also check the case where the requested value is already present. A zero exit code shows that the command reported success. A mock call count shows how often the code called the mock. Confirm the promised effect by reading from the receiving side and name the backend used. If a required backend is unavailable, state what was checked, mark the required effect unverified, and continue the other checks. Preserve independent findings. Report a product defect when the observed result or the source demonstrates the failure.
 
+When the contract promises recovery from a lost receipt, interrupt the sender after the receiver accepts the operation but before the sender saves the returned ID. Restart through the normal recovery path. Check both sides: the receiver has one effect, and the sender reaches its promised terminal state with that same ID. After a transient refusal, verify that the receiver recorded no effect for this operation. Let it accept the retry, then check for one effect and the same ID on both sides. Identify duplicate effects separately from lost progress. To claim recovery is stuck, show which reachable state and next input repeat without an exit. If the receiver's outcome cannot be established, report that limit.
+
 **Vacuous-test check (do-nothing implementation).** Identify the behavior the
 test promises, then name a fault its assertions detect. For a required result
 or side effect, try an empty return with no work. For a preservation or

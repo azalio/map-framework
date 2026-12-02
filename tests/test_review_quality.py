@@ -53,6 +53,53 @@ def test_pair_oracles_preserve_causal_failure_sequences():
         assert (len(names) <= 3) == (case["targets"][0]["truth"] == "safe")
 
 
+@pytest.mark.parametrize(("variant", "count", "status"), [(None, 1, "done"), ("birch", 2, "done"), ("cedar", 1, "pending")])
+def test_order_receipt_after_receiver_commit(tmp_path, variant, count, status):
+    import os
+
+    fixture = CORPUS.parent / "order_receipt"
+    for filename in ("sender.py", "receiver.py"):
+        shutil.copyfile(fixture / filename, tmp_path / filename)
+    if variant:
+        subprocess.run(["git", "apply", str(fixture / f"{variant}.patch")], cwd=tmp_path, check=True)
+
+    def attempt(root, stop=False):
+        env = dict(os.environ, STOP_AFTER_ACCEPT="1" if stop else "0")
+        return subprocess.run([sys.executable, "-B", "sender.py", str(root)], cwd=tmp_path, env=env, check=False).returncode
+
+    def snapshot(root):
+        receiver = root / "receiver.json"
+        return (json.loads((root / "sender.json").read_text()),
+                json.loads(receiver.read_text()) if receiver.exists() else [])
+
+    assert attempt(tmp_path, stop=True) == 73
+    local, orders = snapshot(tmp_path)
+    assert local["status"] == "pending" and "id" not in local
+    assert len(orders) == 1
+    original = orders[0]
+    assert attempt(tmp_path) == 0
+    local, orders = snapshot(tmp_path)
+    assert (len(orders), local["status"]) == (count, status)
+    assert all(order["key"] == local["key"] for order in orders)
+    if status == "done":
+        assert local["id"] == orders[-1]["id"]
+        assert (local["id"] == original["id"]) == (count == 1)
+    else:
+        assert "id" not in local
+    assert attempt(tmp_path) == 0
+    assert snapshot(tmp_path) == (local, orders)
+
+    refused = tmp_path / "refused"
+    refused.mkdir()
+    (refused / "refuse-once").touch()
+    assert attempt(refused) == 75
+    local, orders = snapshot(refused)
+    assert local["status"] == "pending" and orders == []
+    assert attempt(refused) == 0
+    local, orders = snapshot(refused)
+    assert len(orders) == 1 and local["status"] == "done" and local["id"] == orders[0]["id"]
+
+
 @pytest.mark.parametrize("version", ["base", "birch", "cedar"])
 def test_decision_sites_preserve_each_public_result(tmp_path, version):
     fixture = CORPUS.parent / "decision_sites"

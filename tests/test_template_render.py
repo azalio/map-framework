@@ -218,6 +218,26 @@ def test_monitor_verifies_the_operation_effect_in_both_entry_points(tmp_path: Pa
         assert "unverified" in prompt and "independent findings" in prompt
 
 
+@pytest.mark.parametrize(("provider", "skills"), [("claude", ".claude/skills"), ("codex", ".agents/skills")])
+def test_installed_monitor_and_recovery_reference_share_the_interruption_case(tmp_path, provider, skills):
+    from typer.testing import CliRunner
+
+    from mapify_cli import app
+
+    project = tmp_path / provider
+    result = CliRunner().invoke(app, ["init", str(project), "--provider", provider, "--mcp", "none", "--no-git"])
+    assert result.exit_code == 0, result.output
+    if provider == "codex":
+        monitor = tomllib.loads((project / ".codex/agents/monitor.toml").read_text())["developer_instructions"]
+    else:
+        monitor = (project / ".claude/agents/monitor.md").read_text()
+    reference = (project / skills / "map-review/recovery-progress.md").read_text()
+    for instructions in (monitor, reference):
+        assert "after the receiver accepts" in instructions
+        assert "before the sender saves" in instructions
+        assert "receiver" in instructions and "terminal state" in instructions
+
+
 class TestGetEnvironment:
     def test_vc1_block_delimiters(self) -> None:
         env = get_environment()
