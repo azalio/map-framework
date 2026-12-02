@@ -295,6 +295,11 @@ For a change involving shared writes, trace the reachable callers to the same mu
 
 When a current mutation report is supplied for a disputed test, cite the criterion, the exact source change and the selected test. Read the candidate condition in the revision under review. Use the PR diff to identify what the author changed. The mutation patch changes that condition in a temporary copy. Attribute the replacement only to the trial. For a detection, cite the assertion that failed on both mutant runs. For a survivor, name the source change the selected test did not detect. If the report is absent, stale or inconclusive, continue the review using the source, tests and available observations. A proposed change to a frozen proof goes through independent test review.
 
+
+Use function-level cyclomatic complexity (CC) and available coverage to choose which changed function to inspect first. Match the report to the function, file and revision. With coverage as a fraction from 0 to 1, the CRAP score is `CC**2 * (1 - coverage)**3 + CC`. For CC 5 it ranges from 30 at zero coverage to 5 at full coverage. When ranking functions, quote each function’s covered and total lines or branches alongside its score. Call a branch uncovered by the suite only if branch coverage or a trace of that suite shows it was skipped. A separate input can demonstrate the outcome on that branch. Full line coverage can include weak assertions.
+
+To claim a regression in the score or coverage, compare base and head with the same tests, command, scope and coverage metric. For a behavioral regression, show the triggering input, the base and head outcomes and what the existing assertion checks. If coverage is missing or belongs to a different revision, continue reviewing the diff and tests without a score. A correct exhaustive switch can have a high score. A score alone warrants neither a finding nor a request to split the switch.
+
 For B, C and H one site is not a finding: the finding is the number of sites and
 the point where they collapse. The maintainer makes four separate passes —
 correctness/completeness; setting propagation and decision sources; names and

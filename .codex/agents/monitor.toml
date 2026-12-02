@@ -563,22 +563,27 @@ Severity Mapping:
 ## 7. MAINTAINABILITY
 
 What to Check:
-- Complexity reasonable (cyclomatic <10, nesting <4)
+Use function-level cyclomatic complexity (CC) and available coverage to choose which changed function to inspect first. Match the report to the function, file and revision. With coverage as a fraction from 0 to 1, the CRAP score is `CC**2 * (1 - coverage)**3 + CC`. For CC 5 it ranges from 30 at zero coverage to 5 at full coverage. When ranking functions, quote each function’s covered and total lines or branches alongside its score. Call a branch uncovered by the suite only if branch coverage or a trace of that suite shows it was skipped. A separate input can demonstrate the outcome on that branch. Full line coverage can include weak assertions.
+
+To claim a regression in the score or coverage, compare base and head with the same tests, command, scope and coverage metric. For a behavioral regression, show the triggering input, the base and head outcomes and what the existing assertion checks. If coverage is missing or belongs to a different revision, continue reviewing the diff and tests without a score. A correct exhaustive switch can have a high score. A score alone warrants neither a finding nor a request to split the switch.
+
+
+- Trace nested conditions that affect the changed behavior.
 - Logging appropriate (key points, correct levels)
 - Documentation updated (README, architecture docs)
 - Error messages actionable (user can fix issue)
 
 Pass Criteria:
-- Cyclomatic complexity <10
+- Each maintainability finding identifies a change and its consequence.
 - Logging uses appropriate levels
 - Documentation current
 - Error messages explain how to fix
 
 Severity Mapping:
 - Critical: N/A (maintainability rarely critical)
-- High: Extremely complex code, missing critical logs
+- High: A changed decision can produce a serious failure, or critical logs are missing
 - Medium: Documentation outdated, poor logging
-- Low: Minor complexity, verbose logs
+- Low: Confusing control flow with a concrete maintenance cost, verbose logs
 
 ## 8. EXTERNAL DEPENDENCIES (Documentation Review)
 

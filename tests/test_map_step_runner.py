@@ -10545,6 +10545,20 @@ class TestCreateReviewBundle:
         assert "mutation patch changes that condition in a temporary copy" in prompt
         assert "continue the review using the source" in prompt
 
+    @pytest.mark.parametrize("coverage", ["", "classify: 0/8 branches executed"])
+    def test_monitor_prioritizes_changed_functions_with_optional_coverage(self, branch_workspace, coverage):
+        result = map_step_runner.build_review_prompts(
+            review_bundle_text="# Review Bundle\n" + coverage,
+            git_diff_text="diff --git a/tiers.py b/tiers.py\n",
+        )
+        assert result["status"] == "success"
+        prompt = result["prompts"]["monitor"]["prompt"]
+        if coverage:
+            assert coverage in prompt
+        assert "CC**2 * (1 - coverage)**3 + CC" in prompt
+        assert "same tests, command, scope and coverage metric" in prompt
+        assert "continue reviewing" in prompt
+
     def test_record_token_budget_decision_reports_nonfatal_write_error(
         self, branch_workspace, monkeypatch
     ):

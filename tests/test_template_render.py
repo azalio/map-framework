@@ -171,6 +171,8 @@ def test_installed_roles_receive_shared_implementation_rules(tmp_path: Path, pro
         monitor = tomllib.loads((project / ".codex/agents/monitor.toml").read_text())["developer_instructions"]
     else:
         monitor = (project / ".claude/agents/monitor.md").read_text()
+    assert "CC**2 * (1 - coverage)**3 + CC" in monitor
+    assert "Cyclomatic complexity <10" not in monitor
     for role in (actor, monitor):
         assert "overlapping writers" in role and "shared invariant" in role
     partials = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates_src/_partials"
