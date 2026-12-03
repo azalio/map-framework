@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-03
+
 ### Added
 
 - `/map-check --mutations --discover BASE --criterion TEXT --test SELECTOR` tests boundary changes in edited Python comparisons. Add `--runner go` for Go tests. You can replay an individual candidate from the saved plan. (#761)
