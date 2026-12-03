@@ -47,6 +47,7 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path, PurePosixPath
@@ -8877,6 +8878,22 @@ class _ReviewTargetInputs(TypedDict):
     changed: set[bytes]
 
 
+_REVIEW_PROMPT_POLICY: ContextVar[dict[str, Any] | None] = ContextVar("review_prompt_policy", default=None)
+
+
+def _with_admitted_prompt_policy(build: Callable[..., dict]) -> Callable[..., dict]:
+    """Render every role with the policy revision already in its bundle."""
+    @wraps(build)
+    def pinned(branch: str | None = None, *args: Any, **kwargs: Any) -> dict:
+        policy = _review_admitted_row(branch).get("target", {}).get("trusted_policy")
+        token = _REVIEW_PROMPT_POLICY.set(policy)
+        try:
+            return build(branch, *args, **kwargs)
+        finally:
+            _REVIEW_PROMPT_POLICY.reset(token)
+    return pinned
+
+
 def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict[str, Any]:
     """Read additive area guidance from default-ref Git objects, never head files.
 
@@ -8884,6 +8901,8 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
     Local refs are trusted repository metadata, not a hostile-same-user boundary.
     Optional inputs belong only to the enclosing target calculation, never a cache.
     """
+    if inputs is None and (pinned := _REVIEW_PROMPT_POLICY.get()) is not None:
+        return pinned
     result: dict[str, Any] = {"status": "unverified", "revision": "", "ref": "", "files": []}
     try:
         def resolve(args: list[str]) -> str:
@@ -9062,7 +9081,7 @@ def _review_explicit_base(ref: str) -> tuple[str, str]:
 _REVIEW_BASE_DRIFT = "Admitted review base changed; abandon and re-admit the round"
 
 
-def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
+def _review_admitted_row(branch: str | None = None) -> dict[str, Any]:
     """Read ledger-owned scope; torn publication requires admission replay.
 
     Transaction callers already hold the non-reentrant ledger lock. Other
@@ -9093,7 +9112,7 @@ def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
         # Keep its unverifiable scope only while the current observation agrees.
         if _review_target(binding) != target:
             raise ValueError("Admitted unverified review target changed; abandon and re-admit the round")
-        return binding
+        return row
     if (not isinstance(target, dict)
             or any(key not in target or not isinstance(target[key], str)
                    for key in ("base", "base_ref", "base_tip"))):
@@ -9104,12 +9123,19 @@ def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
                    for key in ("ref", "revision"))):
         raise ValueError("Admitted trusted policy target is incomplete or invalid")
     base, ref, tip = _resolve_review_scope(_review_git_optional, binding)
-    if (base, ref, tip) != tuple(target.get(key, "") for key in ("base", "base_ref", "base_tip")):
+    if (base, ref) != (target["base"], target["base_ref"]):
         raise ValueError(_REVIEW_BASE_DRIFT)
-    _, policy_ref, policy_tip = _resolve_review_scope(_review_git_optional, {})
-    if (policy_ref, policy_tip) != (policy.get("ref", ""), policy.get("revision", "")):
-        raise ValueError("Admitted trusted policy revision changed; abandon and re-admit the round")
-    return binding
+    policy_ref, policy_tip = ref, tip
+    if "base_ref" in binding:
+        _, policy_ref, policy_tip = _resolve_review_scope(_review_git_optional, {})
+    tips_moved = (tip, policy_tip) != (target["base_tip"], policy["revision"])
+    if policy_ref != policy["ref"] or ((tips_moved or row.get("observed_ref_tips")) and not _review_binding_current(row)):
+        raise ValueError("Cannot verify the same review inputs and trusted policy; abandon and re-admit the round")
+    return row
+
+
+def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
+    return _review_admitted_row(branch).get("binding", {})
 
 
 REVIEW_TARGET_CACHE_SCHEMA = "review_target_cache.v1"
@@ -9328,8 +9354,11 @@ def review_round_scope(branch: str | None = None) -> dict[str, Any]:
         ledger = _read_review_ledger(_review_branch_dir(branch))
         rounds = ledger.get("convergence", {}).get("rounds", [])
         completed = [row for row in rounds if "completed_at" in row]
-        binding = _review_admitted_binding(branch)
+        admitted = _review_admitted_row(branch)
+        binding = admitted.get("binding", {})
         target = _review_target(binding)
+        if admitted and not _review_round_terminal(admitted) and target != admitted["target"] and _review_binding_current(admitted, target=target):
+            target = admitted["target"]
         if _review_requires_consent(target) and _review_gates_strict(target):
             return {"kind": "full", "reason": "Sensitive/unknown changes require full security review"}
         if not completed or not target.get("reusable"):
@@ -9778,15 +9807,81 @@ def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _review_ref_tips(target: dict[str, Any]) -> dict[str, str]:
+    return {"base_tip": target["base_tip"], "policy_revision": target["trusted_policy"]["revision"]}
+
+
+def _review_project_ref_advance(row: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
+    """Compare the live inputs using the authority revision that signed the round's receipts."""
+    admitted = row["target"]
+    policy, original = target["trusted_policy"], admitted["trusted_policy"]
+    if (not target["base"] or target["base"] != admitted["base"] or target["base_ref"] != admitted["base_ref"]
+            or policy["status"] != "verified" or original["status"] != "verified" or policy["ref"] != original["ref"]):
+        raise ValueError(_REVIEW_BASE_DRIFT)
+    observed = _review_ref_tips(target)
+    history = row.get("observed_ref_tips", [])
+    if not isinstance(history, list):
+        raise ValueError("Invalid review ref observations")
+    initial = _review_ref_tips(admitted)
+    previous = history[-1] if history else initial
+    if previous != observed and _review_round_terminal(row):
+        raise ValueError(_REVIEW_BASE_DRIFT)
+    for key, new in observed.items():
+        for old in {initial[key], previous[key]} - {new}:
+            _review_git("merge-base", "--is-ancestor", old, new)
+    pinned_policy = {**policy, "revision": original["revision"]}
+    del pinned_policy["hash"]
+    pinned_policy["hash"] = hashlib.sha256(json.dumps(pinned_policy, sort_keys=True).encode()).hexdigest()
+    if pinned_policy != original:
+        raise ValueError(_REVIEW_BASE_DRIFT)
+    gate, old_gate = target["security_gate_policy"], admitted["security_gate_policy"]
+    pinned_gate = {**gate, "revision": original["revision"]}
+    if "error" in gate or "error" in old_gate:
+        raise ValueError(_REVIEW_BASE_DRIFT)
+    if gate.get("sha256") != old_gate.get("sha256"):
+        # YAML types affect coverage: exclude_generated requires a literal true.
+        import yaml
+        try:
+            current_config = yaml.safe_dump(_review_trusted_config(target, strict=True))
+            original_config = yaml.safe_dump(_review_trusted_config(admitted, strict=True))
+        except yaml.YAMLError as exc:
+            raise ValueError("Cannot compare trusted review configuration") from exc
+        if current_config != original_config:
+            raise ValueError(_REVIEW_BASE_DRIFT)
+        pinned_gate.pop("sha256", None)
+        if "sha256" in old_gate:
+            pinned_gate["sha256"] = old_gate["sha256"]
+    if (policy["revision"] != original["revision"]
+            and _review_git_bytes("ls-tree", "-z", policy["revision"], "--", ".gitattributes")
+            != _review_git_bytes("ls-tree", "-z", original["revision"], "--", ".gitattributes")):
+        skips = _review_generated_skips(target, _review_trusted_config(target, strict=True), target["required_files"],
+                                        strict_attributes=True)
+        if skips != row.get("coverage_skips", []):
+            raise ValueError(_REVIEW_BASE_DRIFT)
+    return {**target, "base_tip": admitted["base_tip"], "trusted_policy": pinned_policy,
+            "security_gate_policy": pinned_gate, "policy_hash": _review_policy(trusted_policy=pinned_policy)}
+
+
+def _review_note_ref_observation(row: dict[str, Any], tips: dict[str, str] | None) -> None:
+    if tips and tips not in row.setdefault("observed_ref_tips", []):
+        row["observed_ref_tips"].append(tips)
+
+
 def _review_binding_current(row: dict[str, Any], *, target: dict[str, Any] | None = None) -> bool:
     """Compare live review inputs while retaining the identity used by existing receipts."""
     try:
         binding = row["binding"]
         if target is None:
             target = _review_target(binding)
-        policy = target["trusted_policy"]
         admitted = row["target"]
+        observed_tips = None
+        if ("base_tip" in target and "base_tip" in admitted and
+                (_review_ref_tips(target) != _review_ref_tips(admitted) or row.get("observed_ref_tips"))):
+            observed_tips = _review_ref_tips(target)
+            target = _review_project_ref_advance(row, target)
+        policy = target["trusted_policy"]
         if admitted == target and row["policy_hash"] == _review_policy(binding, trusted_policy=policy):
+            _review_note_ref_observation(row, observed_tips)
             return True
         observed = dict(target)
         if "policy_hash" in target and "policy_hash" in admitted:
@@ -9820,8 +9915,11 @@ def _review_binding_current(row: dict[str, Any], *, target: dict[str, Any] | Non
                 return False
         if "policy_hash" in admitted and admitted["policy_hash"] != _review_policy(trusted_policy=policy, legacy_scripts=scripts):
             return False
-        return digest == _review_policy(binding, trusted_policy=policy, legacy_scripts=scripts)
-    except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.TimeoutExpired):
+        if digest != _review_policy(binding, trusted_policy=policy, legacy_scripts=scripts):
+            return False
+        _review_note_ref_observation(row, observed_tips)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, ImportError, subprocess.TimeoutExpired):
         return False
 
 
@@ -9947,7 +10045,7 @@ def begin_review_run(
         if "aborted_at" in existing:
             return {"status": "error", "message": "Round was abandoned; use a new round ID within the remaining budget"}
         if not resuming:
-            return {"status": "error", "message": "Round identity already bound to different review inputs"}
+            return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
     if awaiting_human:
         return {"status": "success", "resumed": True, "completed": True, "round_id": round_id,
                 **dict(payload), "human_consent": consent, "stop_reason": "human_consent_pending"}
@@ -17082,6 +17180,7 @@ def _review_prompt_size_error(
             "max_prompt_bytes": REVIEW_PROMPT_MAX_BYTES}
 
 
+@_with_admitted_prompt_policy
 def build_review_prompts(
     branch: str | None = None,
     review_preferences: str = "",
@@ -17580,6 +17679,7 @@ def _role_prompt_entry(
     }
 
 
+@_with_admitted_prompt_policy
 def build_role_review_prompts(
     branch: str | None = None,
     roles: list[str] | None = None,
@@ -17639,6 +17739,7 @@ def build_role_review_prompts(
     }
 
 
+@_with_admitted_prompt_policy
 def build_adversarial_review_prompts(
     branch: str | None = None,
     reviewers: list[str] | None = None,
@@ -26540,7 +26641,7 @@ def _review_security_policy(policy: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _review_trusted_config(target: dict[str, Any]) -> dict[str, Any]:
+def _review_trusted_config(target: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
     """Return the ``review`` section of .map/config.yaml at the trusted default revision.
 
     Like the security gate policy this never reads the PR head or working tree.
@@ -26559,6 +26660,8 @@ def _review_trusted_config(target: dict[str, Any]) -> dict[str, Any]:
         import yaml
         config = yaml.safe_load(_review_git_bytes("cat-file", "blob", metadata[2].decode("ascii")).decode("utf-8")) or {}
     except Exception:  # noqa: BLE001 -- unreadable or malformed trusted config degrades to full coverage
+        if strict:
+            raise ValueError("Cannot verify trusted review configuration")
         return {}
     review = config.get("review") if isinstance(config, dict) else None
     return review if isinstance(review, dict) else {}
@@ -27230,11 +27333,13 @@ def _review_gitattr_regex(pattern: str) -> re.Pattern[str]:
     return re.compile(("" if anchored else "(?:.*/)?") + "".join(out))
 
 
-def _review_linguist_generated_rules(revision: str) -> list[tuple[re.Pattern[str], bool, str]]:
+def _review_linguist_generated_rules(revision: str, *, strict: bool = False) -> list[tuple[re.Pattern[str], bool, str]]:
     """Read root .gitattributes from the trusted revision: (regex, generated?, source line)."""
     try:
         text = _review_git_bytes("show", f"{revision}:.gitattributes").decode("utf-8")
     except (OSError, ValueError, UnicodeDecodeError, subprocess.TimeoutExpired):
+        if strict and _review_git_bytes("ls-tree", "-z", revision, "--", ".gitattributes"):
+            raise ValueError("Cannot verify trusted .gitattributes")
         return []
     rules: list[tuple[re.Pattern[str], bool, str]] = []
     for line in text.splitlines():
@@ -27372,7 +27477,7 @@ def _review_mapify_managed(name: str) -> bool:
 
 
 def _review_generated_skips(
-    target: dict[str, Any], review_config: dict[str, Any], paths: list[str],
+    target: dict[str, Any], review_config: dict[str, Any], paths: list[str], *, strict_attributes: bool = False,
 ) -> list[dict[str, str]]:
     """Name changed generated sources that need no reviewer coverage (#625).
 
@@ -27385,7 +27490,7 @@ def _review_generated_skips(
         return []
     configured = review_config.get("generated_patterns", [])
     configured = [item for item in configured if isinstance(item, str) and item] if isinstance(configured, list) else []
-    attributes = _review_linguist_generated_rules(target["trusted_policy"]["revision"])
+    attributes = _review_linguist_generated_rules(target["trusted_policy"]["revision"], strict=strict_attributes)
     managed_enabled = review_config.get("exclude_mapify_managed", True) is True
     skips = []
     for path in paths:

@@ -984,12 +984,14 @@ def test_unverified_advisory_lens_does_not_block_required_reviewers(repo, monkey
     assert row["advisory_results"]["default:complexity_lens"] == {"status": expected, "reason": "advisory reader unavailable"}
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "upgrade"])
-def test_transport_patch_reuses_report_check_and_session(repo, monkeypatch, legacy):
+@pytest.mark.parametrize("change", ["current-transport", "upgraded-transport", "fetch"])
+def test_pending_round_reuses_report_check_and_session(repo, monkeypatch, change):
     import hashlib
 
     from mapify_cli.delivery.file_copier import _copy_map_path
 
+    if change == "fetch":
+        scope_tests.git("update-ref", "refs/remotes/origin/main", "main")
     scripts = Path(".map/scripts")
     scripts.mkdir(parents=True)
     transport = scripts / "local.py"
@@ -1012,7 +1014,7 @@ def test_transport_patch_reuses_report_check_and_session(repo, monkeypatch, lega
         def probe(self, context_id):
             return {**super().probe(context_id), "thread_id": self.thread}
 
-    with review_writer(monkeypatch, ledger_path, legacy=legacy) as old:
+    with review_writer(monkeypatch, ledger_path, legacy=change == "upgraded-transport") as old:
         admitted = runner.begin_review_run(**options)
         assert admitted["status"] == "success", admitted
         check = runner.run_test_gate(check_id="smoke", branch="feature")
@@ -1040,16 +1042,28 @@ def test_transport_patch_reuses_report_check_and_session(repo, monkeypatch, lega
     pending = row["context_active"][f"default:monitor#{second}"]
     assert row["context_sessions"][pending]["offsets"]
 
-    replacement = repo.parent / (repo.name + "-scripts")
-    replacement.mkdir()
-    (replacement / transport.name).write_text("# fixed transport\n")
-    _copy_map_path(replacement, scripts, "next")
-    assert "fixed transport" in transport.read_text()
-    transport.write_text("# another compatible local fix\n")
+    if change == "fetch":
+        upstream = repo.parent / "upstream"
+        scope_tests.git("worktree", "add", "-q", str(upstream), "main")
+        (upstream / "unrelated.txt").write_text("outside the review\n")
+        scope_tests.git("-C", str(upstream), "add", "unrelated.txt")
+        scope_tests.git("-C", str(upstream), "commit", "-qm", "unrelated change")
+        scope_tests.git("fetch", str(upstream), "main:refs/remotes/origin/main")
+    else:
+        replacement = repo.parent / (repo.name + "-scripts")
+        replacement.mkdir()
+        (replacement / transport.name).write_text("# fixed transport\n")
+        _copy_map_path(replacement, scripts, "next")
+        assert "fixed transport" in transport.read_text()
+        transport.write_text("# another compatible local fix\n")
     resumed = runner.begin_review_run(**options)
     assert resumed.get("resumed") and resumed["target"] == admitted["target"], resumed
     assert resumed["reusable_checks"] == ["smoke"]
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    session = runner.review_context_status(pending, "transport", branch="feature")
+    assert session["session_id"] == pending
+    persisted = json.loads(ledger_path.read_text())["convergence"]["rounds"][-1]
+    assert persisted["context_sessions"][pending]["offsets"] == row["context_sessions"][pending]["offsets"]
     monkeypatch.setattr(driver, "CodexReviewHost", ShardHost)
     ShardHost.resumed = []
     result = driver.run("feature")

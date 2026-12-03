@@ -23,6 +23,8 @@ def mutate_scope(change):
             Path("REVIEW.md").write_text("MAIN_POLICY: new independent authority.\n")
         git("commit", "-am", "advance authority", "--allow-empty")
         git("checkout", "product")
+        if change == "dirty-source":
+            Path("product.py").write_text("PRODUCT = 9999\n")
 
 
 def fresh_consumer(consumer, *, supplied=False):
@@ -48,7 +50,7 @@ print(json.dumps(result))
     return json.loads(proc.stdout)
 
 
-@pytest.mark.parametrize("change", ["same-merge-base", "changed-merge-base", "deleted", "policy"])
+@pytest.mark.parametrize("change", ["dirty-source", "changed-merge-base", "deleted", "policy"])
 @pytest.mark.parametrize("consumer,supplied", [
     ("snapshot_code_state", False),
     ("build_review_prompts", False),
@@ -65,7 +67,7 @@ def test_fresh_public_readers_reject_stale_admitted_scope(stack, change, consume
     mode = Path(".map/product/review-mode.json")
     before = (ledger.read_bytes(), mode.read_bytes())
     mutate_scope(change)
-    if change == "same-merge-base":
+    if change == "dirty-source":
         assert git("merge-base", "runtime", "HEAD") == stack["runtime"]
         assert git("rev-parse", "runtime") != stack["runtime"]
     elif change == "changed-merge-base":
@@ -75,7 +77,7 @@ def test_fresh_public_readers_reject_stale_admitted_scope(stack, change, consume
     assert (ledger.read_bytes(), mode.read_bytes()) == before
 
 
-@pytest.mark.parametrize("change", ["same-merge-base", "changed-merge-base", "deleted", "policy"])
+@pytest.mark.parametrize("change", ["dirty-source", "changed-merge-base", "deleted", "policy"])
 def test_supplied_diff_does_not_bypass_scope_resolution(stack, change):
     del stack
     admit(base_ref="runtime")

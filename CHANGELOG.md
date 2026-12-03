@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When a fetch advances the target branch during `map-review`, the current round keeps its checks, reviewer reports and reading progress if the reviewed inputs and applicable rules still match. (#734)
+
 ## [4.2.0] - 2026-12-03
 
 ### Added

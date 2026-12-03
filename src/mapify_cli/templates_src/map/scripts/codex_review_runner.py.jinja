@@ -500,7 +500,9 @@ if __name__ == "__main__":
     try:
         result = run(args.branch, timeout=args.timeout, review_preferences=args.review_preferences, recheck_candidates=args.recheck_candidate)
     except (HostError, OSError, ValueError) as exc:
-        print(json.dumps({"status": "error", "message": str(exc), "recovery": "Resume the same admitted round and rerun this command. Capability and incomplete gates remain enforced."}))
+        print(json.dumps({"status": "error", "message": str(exc),
+                          "recovery": "After an interruption, rerun this command with the same review inputs. "
+                                      "If the review inputs changed or cannot be verified, abandon and re-admit the round."}))
         raise SystemExit(1) from exc
     print(json.dumps(result, ensure_ascii=True))
     if result["status"] == "incomplete":
