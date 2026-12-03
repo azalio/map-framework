@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/map-check --mutations --discover BASE --criterion TEXT --test SELECTOR` tests boundary changes in edited Python comparisons. Add `--runner go` for Go tests. You can replay an individual candidate from the saved plan. (#761)
+- In `map-tdd`, Actor can refactor after the tests pass. Actor repeats the same public inputs before and after the edit so Monitor can compare the results. (#751)
+- Before a batch conversion, Actor passes one representative result through the application that will read it. Monitor can repeat that check with the same input and expected value. (#757)
+- The review-quality suite includes a discount threshold case where the plan, code and tests agree on the wrong price. The published tariff supplies the expected result. (#752)
+
+### Changed
+
+- When a change promises to preserve existing data, reviewers check whether the test detects an overwrite. (#750)
+- When Monitor repeats a specific rejection and another retry is available, Actor tests a possible shared assumption before editing. (#754)
+- Actor normalizes shared external input once and preserves distinctions that callers rely on, such as the times of the last attempt and the last success. (#755)
+- Reviewers assess a simplification by identifying which decisions callers no longer make and checking that each caller still produces the expected result. (#756)
+- When a fix promises to save a setting, Monitor checks what the next reader sees. If the backend is unavailable, the report records which effect still needs verification. (#758)
+- When a sender must recover a lost receipt, Monitor checks that the receiver records one effect and the sender finishes with the same ID after a restart. (#759)
+- Before suggesting a lock, reviewers trace which writers can run together and whether they share a limit or update independent state. (#760)
+- Monitor uses comparable coverage and complexity data to prioritize changed functions, then checks whether the tests would detect a wrong result. (#762)
+- The maintainer reviewer follows similar code across entry points and checks whether their contracts require the same result for a given input. (#763)
+- The maintainer reviewer and Predictor trace imports against project boundaries, including dependencies that point the wrong way without forming a cycle. Findings identify the affected caller or build. (#764)
+
+### Fixed
+
+- A bare YAML `false` or `no` now disables `minimality` consistently in the CLI and standalone runner. (#755)
+- The review ledger records Monitor’s verdict and finding severities separately from Evaluator’s recommendation for the whole change. The coordinator checks disputed impact against the cited code after both assessments arrive. (#765)
+
 ## [4.1.0] - 2026-12-01
 
 ### Added
