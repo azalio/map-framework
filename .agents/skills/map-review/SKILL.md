@@ -117,13 +117,7 @@ Evaluator:
 - evidence: array of {file_path, line_range, quote, relevance}; populate this before scores.
 - `scores.functionality`, `code_quality`, `performance`, `security`, `testability`, `completeness`.
 - `overall_score` and `recommendation`.
-- **`monitor_severity_audit`** (required): for every Monitor issue,
-  Evaluator returns `{monitor_issue_index, agreed_severity,
-  rationale}`. If Evaluator's `recommendation=proceed` but Monitor's
-  highest severity is HIGH, Evaluator must explicitly justify why each
-  HIGH Monitor finding is overstated (single source of truth — closes
-  the "Monitor says 8.15/10 needs_revision, Evaluator says 8.15/10
-  proceed" disagreement).
+- Evaluator scores the change from its own evidence. Its recommendation applies to the whole change.
 
 ## Review Section Protocol
 
@@ -411,12 +405,11 @@ Apply the following compatibility checks without discarding unresolved claims; f
    { return }`-style guard branches usually exist by convention and
    their absence of tests is not a "missing test" finding unless the
    surrounding logic actually depends on the guard for correctness.
-6. **Cross-agent challenge** (full mode only). If Monitor's verdict
-   disagrees with Evaluator's `recommendation` by more than one tier
-   (e.g., `needs_revision` vs `proceed @ 8.15/10`), force a second
-   pass: re-invoke Monitor with Evaluator's audit attached, asking
-   "Evaluator scored 8.15 proceed — defend why your verdict still
-   stands, or downgrade." Record the resolution in the bundle.
+6. **Compare recommendations** after collection. Read Monitor’s verdict and
+   reported severities alongside Evaluator’s overall recommendation in the ledger.
+   If the overall assessments differ, report both. Cite any Monitor finding
+   whose impact the coordinator checked against the code. Keep each reviewer’s original
+   assessment. If a response is missing, continue with the evidence received.
 
 ### Hard Stop Check
 
@@ -519,7 +512,7 @@ FINAL_VERDICT=$(printf '%s' "$LEDGER" | python3 -c 'import json,sys; print(json.
 
 `REVIEW_MODE_LABEL` comes from the phase: `normal`, `adversarial` or
 `compare_orderings` (`cross_ai` is reserved; no phase sets it). Every phase feeds the ledger; none assigns a verdict.
-The stage gate reads `computed_verdict` from `review-verdict-ledger.json`; never retype your own verdict. Report `not_verified` and any `escalation_reasons` from `.map/<branch>/review-verdict-ledger.md` in the walkthrough.
+The stage gate reads `computed_verdict` from `review-verdict-ledger.json`; never retype your own verdict. Present any disagreement in the overall assessments alongside the relevant findings. Report `not_verified` and any `escalation_reasons` from `.map/<branch>/review-verdict-ledger.md` in the walkthrough.
 Before presentation, select revisions for the stable destination (a PR URL or `local:<branch>` for the operator walkthrough).
 
 ```bash

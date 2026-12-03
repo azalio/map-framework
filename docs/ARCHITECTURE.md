@@ -1553,7 +1553,7 @@ agent is classified `independent | relay`:
 | Actor | `map-efficient:282`, `map-fast:99`, `map-tdd:129/280`, `map-debug:124/148` | code diff + change manifest | **Independent** (producer — does the work, not a relay) |
 | Monitor | `map-efficient:325`, `map-fast:124`, `map-debug:181`, `map-plan:169` | pass/fail review verdict | **Independent** (adversarial) |
 | Predictor | `map-debug:226` | impact / regression risk | **Independent** (adversarial) |
-| Evaluator | `map-debug:252` | quality scores + Monitor-severity audit | **Independent** (adversarial) |
+| Evaluator | `map-debug:252` | independent quality scores and recommendation | **Independent** (adversarial) |
 | FinalVerifier | `map-efficient:470`, `map-check:147` | whole-task PASS / REVISE / BLOCK | **Independent** (adversarial) |
 | Reflector | `map-learn:119` | extracted lessons / rules | **Independent** |
 | ReviewReader | Claude `map-review` fan-out; optional unverified native Codex profile (supported Codex collection uses `codex_review_runner.py`) | independent role-specific findings and reading receipts | **Independent** (adversarial; receives the role protocol in its prompt) |

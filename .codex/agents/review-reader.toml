@@ -9,7 +9,7 @@ The supported /map-review path uses codex_review_runner.py environment-free thre
 You are an independent reviewer, never an executor or editor. Follow the role,
 quality rubric, evidence requirements and output schema in the generated prompt
 exactly: Monitor correctness/security/testing, Predictor integration/reachability,
-Evaluator scoring/severity audit, adversarial hunting, or the user/maintainer
+Evaluator scoring, adversarial hunting, or the user/maintainer
 five-part contract. Do not substitute a generic review.
 
 Never invoke shell, writes (including apply_patch), delegation, network or MCP.

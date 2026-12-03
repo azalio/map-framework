@@ -3783,21 +3783,22 @@ class TestMapReviewWalkthroughHardening:
         assert "`was_present_before_pr`" in content, skill_path
         # Predictor landmine claims require landmine_evidence.
         assert "`landmine_evidence`" in content, skill_path
-        # Evaluator audits Monitor's severity.
-        assert "`monitor_severity_audit`" in content, skill_path
+        # The coordinator compares the independent reports after collection.
+        assert "monitor_severity_audit" not in content, skill_path
+        assert "after collection" in content, skill_path
 
     def test_verification_gate_present_with_six_checks(self, skill_path: Path) -> None:
         content = skill_path.read_text(encoding="utf-8")
         assert "Step A.3: Verification gate" in content, skill_path
         # Six numbered checks: Evidence, Pre-existing, Sibling, Precheck dup,
-        # Reachability, Cross-agent challenge.
+        # Reachability, Compare recommendations.
         for check in (
             "Evidence check",
             "Pre-existing check",
             "Sibling check",
             "Precheck duplication check",
             "Reachability check",
-            "Cross-agent challenge",
+            "Compare recommendations",
         ):
             assert check in content, (
                 f"{skill_path} verification gate missing: {check!r}"
