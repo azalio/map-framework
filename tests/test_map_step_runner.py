@@ -7173,7 +7173,8 @@ class TestDetectTruncatedAgentOutput:
         )
         assert report["truncated"] is False, report
 
-    def test_evaluator_full_output_not_truncated(self):
+    @pytest.mark.parametrize("legacy_audit", [None, []])
+    def test_evaluator_full_output_not_truncated(self, legacy_audit):
         """POSITIVE: full valid evaluator JSON is not flagged as truncated."""
         text = json.dumps(with_paraphrase({
             "evidence": [],
@@ -7186,7 +7187,7 @@ class TestDetectTruncatedAgentOutput:
             "strengths": ["clear tests"],
             "weaknesses": [],
             "next_steps": [],
-            "monitor_severity_audit": [],
+            **({"monitor_severity_audit": legacy_audit} if legacy_audit is not None else {}),
         }))
         report = map_step_runner.detect_truncated_agent_output(
             text, agent_kind="evaluator"
@@ -7195,13 +7196,12 @@ class TestDetectTruncatedAgentOutput:
 
     def test_evaluator_missing_required_key_is_truncated(self):
         """NEGATIVE: evaluator output missing a required key is truncated."""
-        # omit "monitor_severity_audit"
+        # omit "recommendation"
         text = json.dumps({
             "evidence": [],
             "scores": {"functionality": 8, "code_quality": 7, "performance": 7,
                        "security": 9, "testability": 8, "completeness": 8},
             "overall_score": 7.8,
-            "recommendation": "proceed",
             "strengths": [],
             "weaknesses": [],
             "next_steps": [],
@@ -7210,7 +7210,7 @@ class TestDetectTruncatedAgentOutput:
             text, agent_kind="evaluator"
         )
         assert report["truncated"] is True
-        assert any("missing required key: monitor_severity_audit" in r for r in report["reasons"])
+        assert any("missing required key: recommendation" in r for r in report["reasons"])
 
     def test_monitor_missing_conditional_sibling_comparison_not_truncated(self):
         """CONDITIONAL: monitor output missing sibling_comparison (per-issue
@@ -10649,7 +10649,7 @@ class TestCreateReviewBundle:
                 "risk_assessment",
             ],
             "evaluator": [
-                "monitor_severity_audit",
+                "recommendation",
                 "overall_score",
             ],
         }

@@ -2039,6 +2039,7 @@ REVIEW_VERDICT_LEDGER_SCHEMA: dict[str, Any] = {
                         "type": "string",
                         "enum": ["critical", "important", "minor", "needs_investigation"],
                     },
+                    "reported_severity": {"type": "string"},
                     "claim": {"type": "string"},
                     "evidence": {
                         "type": "array",
@@ -2132,6 +2133,14 @@ REVIEW_VERDICT_LEDGER_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "description": "Concerns that could not be verified against source evidence.",
+        },
+        "monitor_assessment": {
+            "type": ["object", "null"],
+            "properties": {
+                "verdict": {"type": ["string", "null"]},
+                "issue_count": {"type": ["integer", "null"], "minimum": 0},
+            },
+            "required": ["verdict", "issue_count"],
         },
         "evaluator_scores": {
             "type": ["object", "null"],

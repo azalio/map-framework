@@ -358,6 +358,58 @@ def test_only_minor_findings_yield_proceed():
     assert ledger["computed_verdict"] == "PROCEED"
 
 
+@pytest.mark.parametrize(
+    ("monitor", "evaluator", "monitor_summary", "recommendation"),
+    [
+        (_monitor_with_critical(), _evaluator_high_score(), "rejected (1 issue)", "proceed"),
+        (_monitor_no_issues(), {**_evaluator_low_score(), "recommendation": "improve"}, "approved (0 issues)", "improve"),
+        (_monitor_no_issues(), None, "approved (0 issues)", "unavailable"),
+        (None, _evaluator_high_score(), "unavailable", "proceed"),
+    ],
+)
+def test_ledger_reports_independent_assessments(
+    branch_workspace, monitor, evaluator, monitor_summary, recommendation
+):
+    map_step_runner.write_review_verdict_ledger(
+        monitor_json=json.dumps(monitor) if monitor else "",
+        evaluator_json=json.dumps(evaluator) if evaluator else "",
+        predictor_json=json.dumps(_predictor_low_risk()),
+    )
+    report = (branch_workspace / "review-verdict-ledger.md").read_text()
+    ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
+    assert f"Monitor verdict: {monitor_summary}" in report
+    assert f"Evaluator recommendation: {recommendation}" in report
+    if monitor and monitor["issues"]:
+        finding, = [f for f in ledger["findings_registry"] if f["source_agent"] == "monitor"]
+        assert finding["reported_severity"] == "CRITICAL"
+        assert finding["claim"] in report and "Monitor reported CRITICAL" in report
+        assert ledger["computed_verdict"] == "BLOCK"
+    if monitor and evaluator:
+        assert any("Evaluator recommendation=" in note for note in ledger["not_verified"])
+    assert ledger["monitor_assessment"] == (
+        {"verdict": monitor["verdict"], "issue_count": len(monitor["issues"])} if monitor else None
+    )
+
+
+def test_legacy_audit_cannot_change_reported_monitor_severity(branch_workspace):
+    evaluator = {
+        **_evaluator_high_score(),
+        "monitor_severity_audit": [
+            {"monitor_issue_index": 0, "agreed_severity": "LOW", "rationale": "Historical response"}
+        ],
+    }
+    monitor = _monitor_with_critical()
+    monitor["issues"][0]["was_present_before_pr"] = True
+    result = map_step_runner.write_review_verdict_ledger(
+        monitor_json=json.dumps(monitor), evaluator_json=json.dumps(evaluator),
+    )
+    ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
+    finding, = ledger["findings_registry"]
+    assert (finding["reported_severity"], finding["severity"]) == ("CRITICAL", "needs_investigation")
+    assert result["computed_verdict"] != "PROCEED"
+    assert "Monitor reported CRITICAL" in (branch_workspace / "review-verdict-ledger.md").read_text()
+
+
 def test_evaluator_proceed_vs_monitor_rejected_logs_not_verified():
     ledger = map_step_runner.normalize_review_verdict(
         monitor_result={
