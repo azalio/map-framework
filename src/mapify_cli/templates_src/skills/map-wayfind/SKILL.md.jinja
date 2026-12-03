@@ -46,7 +46,7 @@ WAYFIND_SESSION="$(date -u +%Y%m%dT%H%M%SZ)"
 
 Start a new map. Six steps, mirroring the way a good architect opens a foggy problem.
 
-1. **Name the destination.** Interview the user briefly for where this is headed (1–2 sentences). If it turns out the scope is already crisp, stop and recommend `<% cmd %>map-plan`.
+1. **Name the destination.** Interview the user briefly for where this is headed (1–2 sentences). If the goal has more than one plausible meaning, ask the user what should happen in one concrete case where the outcomes differ. Include their answer in the destination. If it turns out the scope is already crisp, stop and recommend `<% cmd %>map-plan`.
 2. **Breadth-first interview.** Walk the surface of the problem to surface the open decisions. If nothing genuinely uncertain appears, there is no frontier to chart — STOP and route to `<% cmd %>map-plan`.
 3. **Create the map.** Pick a short slug (`[a-z0-9-]`, ≤50 chars). Pass genuinely-unsharp concerns as fog:
 
