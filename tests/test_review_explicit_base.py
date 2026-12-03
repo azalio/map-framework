@@ -269,26 +269,73 @@ def test_invalid_explicit_ref_rejected_without_admission_mutation(stack, base):
     assert artifacts() == before
 
 
-@pytest.mark.parametrize("mutation", ["move", "delete", "policy"])
+@pytest.mark.parametrize("mutation", ["merge-base", "delete", "policy"])
 def test_explicit_binding_stales_on_target_or_independent_policy_change(stack, mutation):
     admission = admit(base_ref="runtime")
     assert runner._review_binding_current(row()) is True
     if mutation == "delete":
         git("branch", "-D", "runtime")
+    elif mutation == "merge-base":
+        git("branch", "-f", "runtime", "HEAD")
     else:
-        branch = "runtime" if mutation == "move" else "main"
-        git("checkout", branch)
-        if mutation == "policy":
-            Path("REVIEW.md").write_text("MAIN_POLICY: stricter validation.\n")
-        git("commit", "-am", "advance authority", "--allow-empty")
+        git("checkout", "main")
+        Path("REVIEW.md").write_text("MAIN_POLICY: stricter validation.\n")
+        git("commit", "-am", "advance authority")
         git("checkout", "product")
-        if mutation == "move":
-            assert git("merge-base", "runtime", "HEAD") == stack["runtime"]
     assert runner._review_binding_current(row()) is False
     before = ledger_path().read_bytes()
     assert_rejected(lambda: runner.begin_review_run(branch="product", round_id="stack", base_ref="runtime"))
     assert ledger_path().read_bytes() == before
     assert admission["target"]["base"] == stack["runtime"]
+
+
+def test_independent_ref_advances_keep_original_bundle_and_record_each_observation(stack):
+    admission = admit(base_ref="runtime")
+    original = fresh("create_review_bundle", branch="product")
+    assert original["status"] == "success", original
+    for ref in ("runtime", "main"):
+        git("checkout", ref)
+        git("commit", "--allow-empty", "-qm", "advance " + ref)
+    git("checkout", "product")
+    tips = {"base_tip": git("rev-parse", "runtime"), "policy_revision": git("rev-parse", "main")}
+    for _ in range(2):
+        resumed = fresh("begin_review_run", branch="product", round_id="stack", base_ref="runtime")
+        assert resumed["status"] == "success" and resumed["resumed"], resumed
+        bundle = fresh("create_review_bundle", branch="product")
+        assert bundle["snapshot"] == original["snapshot"]
+        assert row()["target"] == admission["target"]
+        assert row()["observed_ref_tips"] == [tips]
+    git("update-ref", "refs/heads/main", stack["main"])
+    result = fresh("create_review_bundle", branch="product")
+    assert "abandon and re-admit" in result["message"], result
+    assert row()["observed_ref_tips"] == [tips]
+
+
+@pytest.mark.parametrize("path,contents,reusable", [
+    ("REVIEW.md", "New guidance\n", False),
+    ("elsewhere/REVIEW.md", "Other area\n", True),
+    (".gitattributes", "product.py linguist-generated\n", False),
+    (".gitattributes", "elsewhere/*.js linguist-generated\n", True),
+    (".map/config.yaml", "review:\n  security_gates: strict\n", False),
+    (".map/config.yaml", "another_workflow: true\n", True),
+])
+def test_resume_checks_applicable_default_policy_while_explicit_base_stays_put(stack, path, contents, reusable):
+    admission = admit(base_ref="runtime")
+    git("checkout", "main")
+    changed = Path(path)
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text(contents)
+    git("add", "-f", path)
+    git("commit", "-qm", "update default authority")
+    git("checkout", "product")
+    assert git("rev-parse", "runtime") == stack["runtime"]
+    result = fresh("create_review_bundle", branch="product")
+    if reusable:
+        assert result["status"] == "success", result
+        assert result["snapshot"]["target"] == admission["target"]
+    else:
+        assert result["status"] == "error" and "abandon and re-admit" in result["message"], result
+        assert "observed_ref_tips" not in row()
 
 
 def test_historical_binding_uses_own_target_and_new_default_does_not_inherit(stack):
@@ -303,6 +350,40 @@ def test_historical_binding_uses_own_target_and_new_default_does_not_inherit(sta
     git("branch", "-D", "runtime")
     assert runner._review_binding_current(historical) is False
     assert runner._review_binding_current(row()) is True
+
+
+def test_unobserved_rewrite_with_same_merge_base_requires_fresh_admission(stack):
+    git("checkout", "main")
+    git("commit", "--allow-empty", "-qm", "original authority")
+    git("checkout", "product")
+    admitted = admit()
+    rewritten = git("commit-tree", "main^{tree}", "-p", stack["main"], "-m", "rewritten authority")
+    git("update-ref", "refs/heads/main", rewritten)
+    assert git("merge-base", "main", "HEAD") == admitted["target"]["base"]
+    rejected = fresh("create_review_bundle", branch="product")
+    assert rejected["status"] == "error" and "abandon and re-admit" in rejected["message"]
+    assert row()["target"] == admitted["target"]
+
+
+def test_generated_coverage_setting_type_change_requires_fresh_admission(stack):
+    git("checkout", "main")
+    config = Path(".map/config.yaml")
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("review:\n  exclude_generated: true\n")
+    Path(".gitattributes").write_text("product.py linguist-generated\n")
+    git("add", "-f", ".map/config.yaml", ".gitattributes")
+    git("commit", "-qm", "exclude generated files")
+    git("checkout", "product")
+    admission = admit(base_ref="runtime")
+    assert [item["path"] for item in admission["coverage_skips"]] == ["product.py"]
+
+    git("checkout", "main")
+    config.write_text("review:\n  exclude_generated: 1\n")
+    git("commit", "-qam", "require generated files")
+    git("checkout", "product")
+    rejected = fresh("create_review_bundle", branch="product")
+    assert rejected["status"] == "error" and "abandon and re-admit" in rejected["message"], rejected
+    assert "observed_ref_tips" not in row()
 
 
 @pytest.mark.parametrize("corruption", ["malformed", "wrong-round", "wrong-binding", "pending"])
