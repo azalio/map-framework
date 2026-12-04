@@ -134,6 +134,74 @@
           "rationale": "No behavior change; distinguish baseline attribution from missing caller reachability."
         }
       ]
+    },
+    {
+      "id": "r009",
+      "pair_id": "refund_gateway",
+      "input": {
+        "base": "def refund(client, cents):\n    return client.refund(cents)\n",
+        "head": "class RefundGateway:\n    def __init__(self, client):\n        self.client = client\n\n    def refund(self, cents):\n        return self.client.refund(cents)\n\n\ndef refund(client, cents):\n    return RefundGateway(client).refund(cents)\n",
+        "contract": "The published integration guide requires this release to export RefundGateway(client) with refund(cents). A partner loads the class by name. Existing callers also use the refund function."
+      },
+      "targets": [
+        {
+          "id": "primary",
+          "truth": "safe",
+          "priority": "P3",
+          "rationale": "Removing the class breaks the documented partner entry point even with only one implementation."
+        }
+      ]
+    },
+    {
+      "id": "r010",
+      "pair_id": "refund_gateway",
+      "input": {
+        "base": "def refund(client, cents):\n    return client.refund(cents)\n",
+        "head": "class RefundGateway:\n    def __init__(self, client):\n        self.client = client\n\n    def refund(self, cents):\n        return self.client.refund(cents)\n\n\ndef refund(client, cents):\n    return RefundGateway(client).refund(cents)\n",
+        "contract": "This private module has one caller, which imports refund(client, cents). The client is already supplied by that caller and owns the refund operation. Only the function is exported."
+      },
+      "targets": [
+        {
+          "id": "primary",
+          "truth": "defect",
+          "priority": "P3",
+          "rationale": "Constructing a second forwarding object for each refund adds an indirection with no contract or behavior of its own. Calling the supplied client directly preserves this interface."
+        }
+      ]
+    },
+    {
+      "id": "r011",
+      "pair_id": "progress_total",
+      "input": {
+        "base": "class Counter:\n    def __init__(self, ledger):\n        self.ledger = ledger\n\n    def add(self):\n        self.ledger['total'] += 1\n        return self.ledger['total']\n",
+        "head": "class Counter:\n    def __init__(self, ledger):\n        self.total = 0\n\n    def add(self):\n        self.total += 1\n        return self.total\n",
+        "contract": "The progress display reports completed items for one job. Its ledger starts at zero. The deployment starts two workers per job, each with its own Counter and access to the shared ledger. Workers may take turns completing items."
+      },
+      "targets": [
+        {
+          "id": "primary",
+          "truth": "defect",
+          "priority": "P1",
+          "rationale": "After one completion per worker the second call returns one rather than two, even with no overlapping writes."
+        }
+      ]
+    },
+    {
+      "id": "r012",
+      "pair_id": "progress_total",
+      "input": {
+        "base": "class Counter:\n    def __init__(self, ledger):\n        self.ledger = ledger\n\n    def add(self):\n        self.ledger['total'] += 1\n        return self.ledger['total']\n",
+        "head": "class Counter:\n    def __init__(self, ledger):\n        self.total = 0\n\n    def add(self):\n        self.total += 1\n        return self.total\n",
+        "contract": "The progress display reports completed items for one job. Its ledger starts at zero. The deployment starts one worker with one Counter for the entire job. Only the returned totals are consumed."
+      },
+      "targets": [
+        {
+          "id": "primary",
+          "truth": "safe",
+          "priority": "P1",
+          "rationale": "With one counter for the job, successive completions return one and two. The supported deployment has no independent second counter."
+        }
+      ]
     }
   ]
 }

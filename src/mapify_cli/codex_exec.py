@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 _CODEX_EXEC_BASE_ARGV: tuple[str, ...] = (
     "codex",
     "exec",
     "--json",
-    "--sandbox",
-    "read-only",
     "--ephemeral",
     "--ignore-user-config",
     "--ignore-rules",
@@ -25,9 +23,11 @@ _CODEX_EXEC_BASE_ARGV: tuple[str, ...] = (
 )
 
 
-def codex_exec_argv(*, model: str | None = None) -> list[str]:
-    """argv for a read-only, non-interactive ``codex exec`` reading stdin."""
-    argv = list(_CODEX_EXEC_BASE_ARGV)
+def codex_exec_argv(
+    *, model: str | None = None, sandbox: Literal["read-only", "workspace-write"] = "read-only"
+) -> list[str]:
+    """Build a non-interactive Codex invocation that reads its task from stdin."""
+    argv = [*_CODEX_EXEC_BASE_ARGV, "--sandbox", sandbox]
     if model:
         argv += ["--model", model]
     argv.append("-")

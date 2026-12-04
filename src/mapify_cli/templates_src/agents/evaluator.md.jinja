@@ -557,6 +557,8 @@ Performance is often overlooked until it's a problem. Premature optimization is 
 - [ ] Caching used where appropriate?
 - [ ] Scales to expected load?
 
+[% include "_partials/review-workload.md.jinja" %]
+
 <example type="score_9">
 **Code**: Bulk database query with connection pooling, result caching for 5 minutes, O(n) algorithm with early termination.
 **Justification**: "Excellent: uses bulk operations (not N+1), caches expensive query, optimal algorithm. Will scale to 10k+ requests/sec."

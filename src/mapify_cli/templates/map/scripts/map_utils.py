@@ -25,6 +25,37 @@ _BRANCH_TRANSACTION_DESCRIPTOR: int | None = None
 _BRANCH_TRANSACTION_PATH: Path | None = None
 
 
+def minimality_doctrine_block(level: str) -> str:
+    """Return the runtime-only Actor doctrine block for non-off minimality."""
+    if level == "off":
+        return ""
+    intensity = {
+        "lite": "Build what was asked, then name the lazier safe alternative in one line; do not silently drop work.",
+        "full": "Apply the ladder actively before adding code; choose the smaller safe path unless a real blocker requires expansion.",
+        "ultra": "Apply the ladder aggressively and surface YAGNI/defer decisions, but never prune explicit, safety, data, or contract work silently.",
+    }.get(level, "Build what was asked and prefer the fewest safe moving parts.")
+    return "\n".join(
+        [
+            "<MAP_Minimality_Doctrine>",
+            f"Level: {level}",
+            f"Intensity: {intensity}",
+            "Production-grade means the smallest sufficient safe change, not maximal code.",
+            "Decision ladder, stop at the first rung that satisfies the contract:",
+            "1. Does this need to exist at all? If no, mark it YAGNI and explain; do not silently omit explicit requirements.",
+            "2. Standard library does it? Use that.",
+            "3. Native platform feature covers it? Use that.",
+            "4. Already-installed project dependency solves it? Use that; do not add a dependency for a few lines.",
+            "5. Can it be one clear line? Prefer one clear line.",
+            "6. Otherwise write the minimum maintainable code that works.",
+            "Shell/Core rule: shell code at trust boundaries stays defensive; core private helpers stay small.",
+            "Hard exceptions: security, accessibility, data integrity, real error handling that prevents data loss, and explicitly requested behavior always win over minimality.",
+            "When choosing a deliberate simplification, include `map:simplification:` with the ceiling and upgrade path. For a removed decision, name its old sites and the behavior each caller keeps.",
+            "If retry feedback asks for expansion, re-add code only for named BLOCKER items.",
+            "</MAP_Minimality_Doctrine>",
+        ]
+    )
+
+
 def _lock_branch_descriptor(descriptor: int) -> None:
     """Acquire a blocking cross-process lock for an open lock file."""
     if os.name == "nt":

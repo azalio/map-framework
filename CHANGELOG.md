@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compare Codex Actor runs with minimality off and lite on the same Git ignore-rule task. Git checks both results before the report compares their diffs, time and token usage.
+
 ### Fixed
+
+- The offline minimality eval checks the URL encoder on a slash inside a path segment. Both arms must encode it as `%2F`. (#768)
 
 - When a fetch advances the target branch during `map-review`, the current round keeps its checks, reviewer reports and reading progress if the reviewed inputs and applicable rules still match. (#734)
 

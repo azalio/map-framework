@@ -381,6 +381,16 @@ minimality: lite
 
 Allowed values are `off`, `lite`, `full`, and `ultra`. The global default is conservative `lite` (Phase 3 flip, #183) for ALL projects, including keyless configs that previously fell back to `off`; set `minimality: off` to opt out. Bare YAML `false` and `no` also select `off`. The string `"false"` is an unknown mode and falls back to `lite`. `lite` injects Actor guidance to build the smallest sufficient safe change, asks Monitor to block over-engineering only when it changes required behavior or creates risk, adds Evaluator `simplicity` scoring with `completeness` still highest-weight, and filters Actor retry feedback so non-blocking style/docs/volume comments do not cause scope growth. When minimality is not `off`, `/map-review` also runs an advisory what-to-delete lens that reports over-engineering cuts and a `net: -N` estimate without affecting Actor retries or PROCEED/REVISE/BLOCK. In `full`/`ultra`, the decomposer can emit a visible `blueprint.deferred_yagni` parking lot for speculative work; `validate_blueprint_contract` rejects that field under `off`/`lite`, and REVIEW_PLAN must show every deferred item plus its restore hint before approval. To restore one item before approval, run `python3 .map/scripts/map_orchestrator.py restore_deferred_yagni YG-NNN` (optionally `--subtask-id ST-NNN`); this moves it into active subtasks, updates the task plan, and clears prior plan approval. For Phase 3 rollout decisions, `mapify minimality-report --json` reads `.map/*/run_health_report.json` and blueprint data, compares complete `off` and opt-in cohorts, and returns `candidate`, `hold`, or `insufficient_data`; new run-health reports include their historical `minimality` level so old samples are not misattributed to the current config. The JSON summary also includes `sample_gaps`, `cohort_branches`, `next_actions`, and a candidate-only `manual_review_gate`, so maintainers can see exactly how many baseline/opt-in runs are still needed, which old complete branches need historical minimality regeneration, which regression must be investigated, and which opt-in branches need clarity/underscope review before the default flip.
 
+### Compare Actor runs
+
+With a signed-in Codex CLI, run `python -m mapify_cli.minimality_actor_eval --model MODEL`
+from a MAP development environment. Both fresh Actor sessions use that model. Each edits Git ignore
+rules for the same task. Git checks the delivered rules in a separate repository.
+The JSON report includes each diff, elapsed time, token usage when available, and
+any failed examples. It compares the two runs only when both deliver the requested
+behavior. One pair measures one task. The offline fixture check is available with
+`python -m mapify_cli.minimality_eval --show`.
+
 ### Context statusline
 
 `mapify init` installs `map-statusline.py`, a Claude Code [`statusLine`](https://code.claude.com/docs/en/statusline) command that renders a live context-budget row, for example:

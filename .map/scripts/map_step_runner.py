@@ -15005,6 +15005,9 @@ REVIEW_PROMPT_SPECS: dict[str, dict[str, str]] = {
 - Test coverage gaps: omission exposes missing work; a forbidden effect exposes a broken preservation guarantee. A bare call checks neither.
 - Performance issues
 
+For a finding that depends on load, cite the supported workload in the deployment configuration, caller contract, or measurement. Trace the smallest supported sequence that produces the wrong result. If the workload is unknown, name the assumption and continue the review. A workload assumption alone cannot justify blocking the change.
+
+
 For a change involving shared writes, trace the reachable callers to the same mutable object. Before choosing synchronization, identify any overlapping writers and the shared invariant their updates must preserve. If each worker owns an independent result, check that the reader receives both results in either completion order. If writers compete for one resource, identify the owner or atomic decision and check how many requests can succeed. Report a race only when the supported call path allows a conflicting interleaving. Trace separate invocations too: two branches can be mutually exclusive within one request while other requests still reach the same object.
 
 For a reported operation fix, start from a known value that differs from the requested value, perform the operation and read the result through its normal consumer. Use runner-provided observations when the runner owns execution. If the operation permits a no-op on retry, also check the case where the requested value is already present. A zero exit code shows that the command reported success. A mock call count shows how often the code called the mock. Confirm the promised effect by reading from the receiving side and name the backend used. If a required backend is unavailable, state what was checked, mark the required effect unverified, and continue the other checks. Preserve independent findings. Report a product defect when the observed result or the source demonstrates the failure.
@@ -15041,6 +15044,8 @@ For a simplification claim, identify which callers made the decision before the 
 - Code quality score (1-10)
 - Testability score (1-10)
 - Performance score (1-10)
+For a finding that depends on load, cite the supported workload in the deployment configuration, caller contract, or measurement. Trace the smallest supported sequence that produces the wrong result. If the workload is unknown, name the assumption and continue the review. A workload assumption alone cannot justify blocking the change.
+
 - Simplicity score (1-10)""",
     },
 }
@@ -15603,7 +15608,7 @@ def _render_complexity_lens_prompt(
             "- delete: dead code, unused flexibility, speculative feature; replacement is nothing.\n"
             "- stdlib: hand-rolled behavior the standard library ships; name the function.\n"
             "- native: dependency or code doing what the platform already does; name the feature.\n"
-            "- yagni: abstraction with one implementation, config nobody sets, or layer with one caller.\n"
+            "- yagni: unused flexibility or a forwarding layer. Check the published interface and actual consumers before proposing removal. One implementation can fulfill a required extension point.\n"
             "- shrink: same logic in fewer clear lines; show the shorter form.\n"
             "Boundaries: complexity only. Correctness bugs, security holes, and performance issues belong "
             "to normal review, not this lens. A single smoke test or assert-based self-check is the minimum; "
@@ -19242,6 +19247,9 @@ from map_utils import (  # type: ignore[import-not-found]
     get_branch_name,
     legacy_review_scripts,
     review_rules_digest,
+)
+from map_utils import (  # type: ignore[import-not-found]
+    minimality_doctrine_block as _minimality_doctrine_block,
 )
 from map_utils import (  # type: ignore[import-not-found]
     review_file_entry as _review_file_entry,
@@ -26572,37 +26580,6 @@ def _load_prompt_layering(project_dir: Path) -> str:
     if mode not in VALID_PROMPT_LAYERING:
         return DEFAULT_PROMPT_LAYERING
     return mode
-
-
-def _minimality_doctrine_block(level: str) -> str:
-    """Return the runtime-only Actor doctrine block for non-off minimality."""
-    if level == "off":
-        return ""
-    intensity = {
-        "lite": "Build what was asked, then name the lazier safe alternative in one line; do not silently drop work.",
-        "full": "Apply the ladder actively before adding code; choose the smaller safe path unless a real blocker requires expansion.",
-        "ultra": "Apply the ladder aggressively and surface YAGNI/defer decisions, but never prune explicit, safety, data, or contract work silently.",
-    }.get(level, "Build what was asked and prefer the fewest safe moving parts.")
-    return "\n".join(
-        [
-            "<MAP_Minimality_Doctrine>",
-            f"Level: {level}",
-            f"Intensity: {intensity}",
-            "Production-grade means the smallest sufficient safe change, not maximal code.",
-            "Decision ladder, stop at the first rung that satisfies the contract:",
-            "1. Does this need to exist at all? If no, mark it YAGNI and explain; do not silently omit explicit requirements.",
-            "2. Standard library does it? Use that.",
-            "3. Native platform feature covers it? Use that.",
-            "4. Already-installed project dependency solves it? Use that; do not add a dependency for a few lines.",
-            "5. Can it be one clear line? Prefer one clear line.",
-            "6. Otherwise write the minimum maintainable code that works.",
-            "Shell/Core rule: shell code at trust boundaries stays defensive; core private helpers stay small.",
-            "Hard exceptions: security, accessibility, data integrity, real error handling that prevents data loss, and explicitly requested behavior always win over minimality.",
-            "When choosing a deliberate simplification, include `map:simplification:` with the ceiling and upgrade path. For a removed decision, name its old sites and the behavior each caller keeps.",
-            "If retry feedback asks for expansion, re-add code only for named BLOCKER items.",
-            "</MAP_Minimality_Doctrine>",
-        ]
-    )
 
 
 def prepare_detached_review(

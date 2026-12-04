@@ -193,12 +193,12 @@ def test_scoring_reports_lost_and_recovered_true_defects_separately(tmp_path):
     cases[0]["candidates"][0]["verdict"] = "refuted"
     cases[2]["candidates"][0]["reviewer_claimed"] = False
     metrics = quality.score(corpus, results, tmp_path)["runs"][0]
-    assert metrics["before"]["recall"] == 2 / 3
-    assert metrics["after"]["recall"] == 2 / 3
+    assert metrics["before"]["recall"] == 4 / 5
+    assert metrics["after"]["recall"] == 4 / 5
     assert metrics["lost_true_defects"] == [("r001", "primary")]
     assert metrics["recovered_true_defects"] == [("r003", "primary")]
-    assert metrics["loss_rate"] == 0.5
-    assert metrics["recall_by_priority"]["P1"]["after"] == 2 / 3
+    assert metrics["loss_rate"] == 1 / 4
+    assert metrics["recall_by_priority"]["P1"]["after"] == 3 / 4
     assert metrics["recall_by_priority"]["P0"]["after"] is None
 
 
@@ -217,10 +217,10 @@ def test_duplicates_unknown_and_unclaimed_hypotheses_do_not_inflate_metrics(tmp_
     ])
     cases[6]["candidates"][0].update(reviewer_claimed=True, verdict="refuted")
     metrics = quality.score(corpus, results, tmp_path)["runs"][0]
-    assert metrics["before"] == {"true_positive": 3, "false_positive": 1, "precision": 0.75, "recall": 1.0}
+    assert metrics["before"] == {"true_positive": 5, "false_positive": 1, "precision": 5 / 6, "recall": 1.0}
     assert metrics["after"]["precision"] == 1.0
     assert metrics["excluded_unknown"] == 1
-    assert metrics["verdict_accuracy"] == 7 / 8
+    assert metrics["verdict_accuracy"] == 11 / 12
 
 
 def test_missing_hypotheses_are_not_correct_verdicts_and_zero_denominator_is_null(tmp_path):
@@ -233,7 +233,7 @@ def test_missing_hypotheses_are_not_correct_verdicts_and_zero_denominator_is_nul
     assert metrics["loss_rate"] is None
     assert metrics["verdict_accuracy"] is None
     assert metrics["target_coverage"] == 0
-    assert len(metrics["missing_targets"]) == 8
+    assert len(metrics["missing_targets"]) == 12
 
 
 @pytest.mark.parametrize("problem", ["stale", "missing", "duplicate", "incomplete", "tampered", "unknown_target", "invalid_bool"])
@@ -287,7 +287,7 @@ def test_counterfactual_pairs_require_shared_context(tmp_path, field):
     corpus["cases"][1]["input"][field] = "unrelated context"
     path = tmp_path / "corpus.json"
     path.write_text(json.dumps(corpus))
-    with pytest.raises(ValueError, match="share its baseline and contract"):
+    with pytest.raises(ValueError, match="share its baseline"):
         quality.load_corpus(path)
 
 
@@ -312,3 +312,31 @@ def test_before_after_cannot_share_one_artifact(tmp_path, alias):
     results["runs"][0]["cases"][0]["after_report"] = after
     with pytest.raises(ValueError, match="separate raw artifacts"):
         quality.score(corpus, results, tmp_path)
+
+def test_one_implementation_can_be_a_public_entry_point():
+    cases = {case["id"]: case for case in quality.load_corpus(CORPUS)["cases"]}
+    partner = cases["r009"]
+    private = cases["r010"]
+    assert partner["input"]["head"] == private["input"]["head"]
+    assert partner["input"]["contract"] != private["input"]["contract"]
+
+    class Client:
+        def refund(self, cents):
+            return cents
+
+    assert _function(partner, "RefundGateway")(Client()).refund(37) == 37
+    with pytest.raises(KeyError):
+        _function(partner, "RefundGateway", "base")
+    for revision in ("base", "head"):
+        assert _function(private, "refund", revision)(Client(), 37) == 37
+
+
+def test_progress_depends_on_the_number_of_workers():
+    cases = {case["id"]: case for case in quality.load_corpus(CORPUS)["cases"]}
+    for case_id, workers, expected in (("r011", 2, [1, 1]), ("r012", 1, [1, 2])):
+        for revision in ("base", "head"):
+            counter = _function(cases[case_id], "Counter", revision)
+            ledger = {"total": 0}
+            counters = [counter(ledger) for _ in range(workers)]
+            totals = [counters[i % workers].add() for i in range(2)]
+            assert totals == ([1, 2] if revision == "base" else expected)

@@ -4,11 +4,14 @@ The offline evaluator measures both false alarms removed and real defects lost
 at Step A.3. It does not dispatch models, change review policy or infer semantic
 matches from wording or line numbers. Independent adjudication supplies the mapping.
 
-The initial corpus has eight cases: three defective/correct counterfactual pairs
-(lease renewal after failure, recovery from a rejected cursor, and metric-name
-cardinality), one unknown caller contract and one pre-existing defect.
-`tests/test_review_quality.py` executes deterministic behavioral oracles for the
-pairs. These tests validate the fixtures and scorer, not any model's review quality.
+The corpus contains twelve cases. Three pairs change the implementation under one
+contract (leases, cursors and metrics). Two pairs keep the patch and change one
+operating condition. In the refund pair a partner consumes the new gateway class
+in one project, while the other exposes only the existing function. In the progress
+pair one worker owns the whole job or two workers report to the same display.
+The remaining cases cover unknown and pre-existing behavior.
+Run `pytest tests/test_review_quality.py` to check the fixtures and scorer.
+Use fresh reviewers on the exported inputs to measure their decisions.
 The historical corpus and bounded subscription pilot remain available separately.
 
 ## Prepare neutral contexts

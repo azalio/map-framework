@@ -237,7 +237,7 @@ Allowed tags:
 - `delete:` dead code, unused flexibility, or speculative feature; replacement is nothing.
 - `stdlib:` hand-rolled behavior the standard library already ships; name the function.
 - `native:` dependency or code doing what the platform already does; name the feature.
-- `yagni:` abstraction with one implementation, config nobody sets, or a layer with one caller.
+- `yagni:` unused flexibility or a forwarding layer. Check the published interface and its consumers before proposing removal. A single implementation may satisfy a required extension point.
 - `shrink:` same logic in fewer clear lines; show the shorter form.
 
 If nothing should be cut, the entire output is:
