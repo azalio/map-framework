@@ -557,6 +557,9 @@ Performance is often overlooked until it's a problem. Premature optimization is 
 - [ ] Caching used where appropriate?
 - [ ] Scales to expected load?
 
+For a finding that depends on load, cite the supported workload in the deployment configuration, caller contract, or measurement. Trace the smallest supported sequence that produces the wrong result. If the workload is unknown, name the assumption and continue the review. A workload assumption alone cannot justify blocking the change.
+
+
 <example type="score_9">
 **Code**: Bulk database query with connection pooling, result caching for 5 minutes, O(n) algorithm with early termination.
 **Justification**: "Excellent: uses bulk operations (not N+1), caches expensive query, optimal algorithm. Will scale to 10k+ requests/sec."

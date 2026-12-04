@@ -52,8 +52,10 @@ def load_corpus(path: Path) -> dict[str, Any]:
     for members in pairs.values():
         if sorted(case["targets"][0]["truth"] for case in members) != ["defect", "safe"]:
             raise ValueError("each pair requires exactly one defective and one safe case")
-        if any(members[0]["input"][key] != members[1]["input"][key] for key in ("base", "contract")):
-            raise ValueError("counterfactual pair must share its baseline and contract")
+        first, second = (case["input"] for case in members)
+        changed = {key for key in first if first[key] != second[key]}
+        if changed not in ({"head"}, {"contract"}):
+            raise ValueError("counterfactual pair must share its baseline and vary only the head or contract")
     return data
 
 

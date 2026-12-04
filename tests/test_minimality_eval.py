@@ -4,6 +4,9 @@ All tests are fixture-based (no live model calls, no external services).
 """
 
 import json
+from dataclasses import replace
+
+import pytest
 
 from mapify_cli.minimality_eval import (
     _DOCTRINE_TAG_CLOSE,
@@ -338,3 +341,12 @@ def test_vc14_as_dict_is_json_serializable():
     raw = json.dumps(report.as_dict())
     parsed = json.loads(raw)
     assert parsed["summary"]["task_count"] == len(DEFAULT_CORPUS)
+
+@pytest.mark.parametrize("arm", ["baseline_code", "treatment_code"])
+def test_url_segment_wrong_behavior_fails_the_responsible_arm(arm):
+    task = next(case for case in DEFAULT_CORPUS if case.task_id == "OVER_BUILD_TRAP")
+    faulty = replace(task, **{arm: "from urllib.parse import quote as percent_encode"})
+    result = run_minimality_eval(corpus=(faulty,)).tasks[0]
+    assert not result.passed
+    expected_arm = "baseline" if arm == "baseline_code" else "treatment_lite"
+    assert any(expected_arm in error and "a/b" in error for error in result.failures)

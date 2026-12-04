@@ -93,6 +93,8 @@ Score vacuous tests as absent: they add nothing to test coverage or test
 quality, and code covered only by vacuous tests is scored as untested.
 
 ## 6. Performance (0-10)
+
+[% include "_partials/review-workload.md.jinja" %]
 10: efficient algorithms, appropriate data structures, handles scale.
 8-9: reasonable complexity, minor optimizations possible.
 6-7: works at current scale, may have inefficiencies.
@@ -180,8 +182,7 @@ net: -<N> lines possible.
 Allowed tags: `delete:` dead code, unused flexibility, or speculative feature, with
 replacement "nothing"; `stdlib:` hand-rolled behavior the standard library already
 ships, name the function; `native:` dependency or code duplicating a platform feature,
-name the feature; `yagni:` abstraction with one implementation, config nobody sets, or a
-layer with one caller; `shrink:` same logic expressible in fewer clear lines, show the
+name the feature; `yagni:` unused flexibility or a forwarding layer. Check public interfaces and consumers before removal. `shrink:` same logic expressible in fewer clear lines, show the
 shorter form.
 
 [% include "_partials/simplification-evidence.md.jinja" %]

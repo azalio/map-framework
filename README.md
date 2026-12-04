@@ -310,6 +310,8 @@ minimality: lite   # default for ALL projects; set 'off' to opt out
 
 Allowed values: `off`, `lite`, `full`, `ultra`. The global default is `lite`. `lite` is conservative: Actor prefers the fewest moving parts, Monitor blocks scope drift only when it affects required behavior, and Evaluator scores simplicity without letting it hide missing required work. `/map-review` also adds an advisory what-to-delete lens when minimality is not `off`; its `net: -N` estimate is informational, not a gate. In `full`/`ultra`, the decomposer may place speculative omissions in `blueprint.deferred_yagni`; those items must be shown during plan approval and can be restored with `python3 .map/scripts/map_orchestrator.py restore_deferred_yagni YG-NNN`. Maintainers can inspect local rollout telemetry with `mapify minimality-report --json`.
 
+To compare actual Actor runs on the same task, see [Compare Actor runs](docs/USAGE.md#compare-actor-runs).
+
 **Context-compression policy** (controls the `/compact` nudge; default `never` — opt-in):
 
 ```bash

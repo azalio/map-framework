@@ -10500,6 +10500,9 @@ class TestCreateReviewBundle:
         lens = result["prompts"]["complexity_lens"]
         assert lens["subagent_type"] == "evaluator"
         assert lens["truncated"] is False
+        for role in ("monitor", "evaluator"):
+            assert "cite the supported workload" in result["prompts"][role]["prompt"]
+        assert "published interface and actual consumers" in lens["prompt"]
         prompt = lens["prompt"]
         for token in (
             "complexity-only what-to-delete lens",
