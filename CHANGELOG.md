@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-04
+
 ### Added
 
 - Compare Codex Actor runs with minimality off and lite on the same Git ignore-rule task. Git checks both results before the report compares their diffs, time and token usage.
