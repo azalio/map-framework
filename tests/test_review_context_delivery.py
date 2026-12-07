@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -94,7 +95,10 @@ def cli(*args, payload=None):
 
 def test_chunk_pair_fingerprints_once_per_publication(repository, monkeypatch):
     """Serve and ACK each re-check cheap signals without recomputing the target or trusted policy."""
-    del repository
+    # A source timestamp ahead of the Git index makes optional status refreshes repeatable.
+    source = repository / "code.py"
+    stamp = source.stat().st_mtime_ns + 3_600_000_000_000
+    os.utime(source, ns=(stamp, stamp))
     # Intent: a file crossing the shipped 10 s racy window between bind and serve changes its signature token
     # (under load that happens); treating every file as recently touched keeps the signature age-independent.
     monkeypatch.setattr(runner, "_REVIEW_RACY_NS", 10**18)

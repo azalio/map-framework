@@ -8855,7 +8855,7 @@ def _review_source_pathspec(paths: list[str]) -> list[str]:
 def _review_source_status(paths: list[str]) -> bytes:
     """Drop only untracked out-of-inventory controls; retain whole rename records."""
     selected = {os.fsencode(name) for name in paths}
-    records = _review_git_bytes("status", "--porcelain=v1", "-z", "--untracked-files=all",
+    records = _review_git_bytes("--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
                               "--", *_review_source_pathspec(paths)).split(b"\0")
     kept: list[bytes] = []
     index = 0
