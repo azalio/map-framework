@@ -26,7 +26,7 @@ def load_corpus(path: Path) -> dict[str, Any]:
     if data["schema_version"] != 1 or not data["cases"]:
         raise ValueError("unsupported or empty quality corpus")
     seen = set()
-    pairs: dict[str, list[dict[str, Any]]] = {}
+    pairs: dict[str, list[tuple[str, dict[str, str]]]] = {}
     for case in data["cases"]:
         _record(case, {"id": str, "input": dict, "targets": list})
         _path(case["id"])
@@ -36,23 +36,24 @@ def load_corpus(path: Path) -> dict[str, Any]:
         _record(case["input"], {"base": str, "head": str, "contract": str})
         if set(case["input"]) != {"base", "head", "contract"}:
             raise ValueError("reviewer input must contain only base, head and contract")
-        targets = set()
+        truths = {}
         for target in case["targets"]:
             _record(target, {"id": str, "truth": str, "priority": str, "rationale": str})
-            if target["id"] in targets or target["truth"] not in EXPECTED or target["priority"] not in {"P0", "P1", "P2", "P3"}:
+            if target["id"] in truths or target["truth"] not in EXPECTED or target["priority"] not in {"P0", "P1", "P2", "P3"}:
                 raise ValueError("invalid or duplicate target")
-            targets.add(target["id"])
-        if not targets:
+            truths[target["id"]] = target["truth"]
+        if not truths:
             raise ValueError("case needs an adjudicated target")
         if "pair_id" in case:
             _record(case, {"pair_id": str})
-            if len(case["targets"]) != 1:
-                raise ValueError("paired cases require one primary target")
-            pairs.setdefault(case["pair_id"], []).append(case)
+            primary = next(iter(truths.values())) if len(truths) == 1 else truths.get("primary")
+            if primary is None:
+                raise ValueError("paired cases with multiple targets require a target named 'primary'")
+            pairs.setdefault(case["pair_id"], []).append((primary, case["input"]))
     for members in pairs.values():
-        if sorted(case["targets"][0]["truth"] for case in members) != ["defect", "safe"]:
-            raise ValueError("each pair requires exactly one defective and one safe case")
-        first, second = (case["input"] for case in members)
+        if sorted(truth for truth, _ in members) != ["defect", "safe"]:
+            raise ValueError("each pair requires exactly one defective and one safe primary target")
+        first, second = (inputs for _, inputs in members)
         changed = {key for key in first if first[key] != second[key]}
         if changed not in ({"head"}, {"contract"}):
             raise ValueError("counterfactual pair must share its baseline and vary only the head or contract")

@@ -149,6 +149,12 @@
           "truth": "safe",
           "priority": "P3",
           "rationale": "Removing the class breaks the documented partner entry point even with only one implementation."
+        },
+        {
+          "id": "function-wrapper",
+          "truth": "defect",
+          "priority": "P3",
+          "rationale": "The existing refund function allocates a gateway for each call. Calling the supplied client directly preserves both the function and the public gateway."
         }
       ]
     },
