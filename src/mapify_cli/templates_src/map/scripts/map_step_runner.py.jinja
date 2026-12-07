@@ -14669,9 +14669,7 @@ REVIEWER_PARAPHRASE_SCHEMA: dict[str, str] = {
                         "existing system works, per the code and documents you were given>"),
 }
 REVIEWER_PARAPHRASE_RULE: str = (
-    "Fill paraphrase FIRST, before any finding: change says what this change proposes and existing_system says "
-    "how the existing system works, per what you actually read — 2-5 sentences and at most "
-    f"{REVIEWER_PARAPHRASE_MAX_CHARS} characters each, in your own words. A capture without it is rejected. "
+    "Fill paraphrase FIRST, before any finding. "
     "If you cannot restate a part, say so in the paraphrase instead of guessing; a paraphrase that misreads "
     "the change marks every finding of yours for re-check."
 )
