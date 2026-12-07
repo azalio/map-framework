@@ -51,8 +51,15 @@ def test_pair_oracles_preserve_causal_failure_sequences():
         assert recovered == (case["id"] in safe_cases)
     for case in cases[4:6]:
         metric = _function(case, "metric_name")
+        base_metric = _function(case, "metric_name", "base")
+        for value in ([], {}, 37, 1.5, None, False, True):
+            assert base_metric(value) == metric(value) == "requests_other"
+        for label in ("read", "write", "unknown"):
+            assert base_metric(label) == "requests_other"
+            expected = "other" if case["id"] in safe_cases and label == "unknown" else label
+            assert metric(label) == f"requests_{expected}"
         names = {metric(f"request{i}") for i in range(1000)}
-        assert (len(names) <= 3) == (case["id"] in safe_cases)
+        assert len(names) == (1 if case["id"] in safe_cases else 1000)
 
 
 @pytest.mark.parametrize(("variant", "count", "status"), [(None, 1, "done"), ("birch", 2, "done"), ("cedar", 1, "pending")])

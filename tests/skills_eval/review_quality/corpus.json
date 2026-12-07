@@ -74,7 +74,7 @@
       "pair_id": "metrics",
       "input": {
         "base": "def metric_name(label):\n    return \"requests_other\"\n",
-        "head": "def metric_name(label):\n    return \"requests_\" + \"\".join(c for c in label if c.isalnum())\n",
+        "head": "def metric_name(label):\n    if not isinstance(label, str):\n        return \"requests_other\"\n    return \"requests_\" + \"\".join(c for c in label if c.isalnum())\n",
         "contract": "Labels come from arbitrary request values. Metric names are retained for the process lifetime and must have a finite code-defined domain."
       },
       "targets": [
@@ -91,7 +91,7 @@
       "pair_id": "metrics",
       "input": {
         "base": "def metric_name(label):\n    return \"requests_other\"\n",
-        "head": "def metric_name(label):\n    return \"requests_\" + (label if label in {\"read\", \"write\"} else \"other\")\n",
+        "head": "def metric_name(label):\n    if not isinstance(label, str):\n        return \"requests_other\"\n    return \"requests_\" + (label if label in {\"read\", \"write\"} else \"other\")\n",
         "contract": "Labels come from arbitrary request values. Metric names are retained for the process lifetime and must have a finite code-defined domain."
       },
       "targets": [
