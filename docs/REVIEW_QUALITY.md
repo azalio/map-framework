@@ -163,8 +163,15 @@ Results use this structure (include every corpus case exactly once in each run):
 }
 ```
 
-Each pair must share its baseline and contract; input objects accept only base,
-head and contract. Paths are relative to the results file. Before and after must
+Each pair shares its baseline and changes either the head or the contract.
+A sole target defines the comparison. When a paired case has several targets,
+name the one that defines the comparison `primary`. Its truth must be `safe` in
+one case and `defect` in the other. Repeated reports of the same target count at
+most once per case per stage. For `r009`, recommending removal of the public
+`RefundGateway` class is a false alarm. The extra allocation in
+`refund()` is a separate defect. In `r010`, the primary target already covers that allocation.
+
+Input objects accept only base, head and contract. Paths are relative to the results file. Before and after must
 be separate report artifacts (including distinct underlying files), even when
 their text is identical. Reports must exist, be nonempty, match
 hashes and be marked complete. `candidates: []` means a completed review found

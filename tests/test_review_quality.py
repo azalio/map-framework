@@ -26,6 +26,8 @@ def _function(case, name, revision="head"):
 
 def test_pair_oracles_preserve_causal_failure_sequences():
     cases = quality.load_corpus(CORPUS)["cases"]
+    safe_cases = {case["id"] for case in cases for target in case["targets"]
+                  if target["id"] == "primary" and target["truth"] == "safe"}
     for case in cases[:2]:
         renewal = _function(case, "renew")
         base = _function(case, "renew", "base")
@@ -37,7 +39,7 @@ def test_pair_oracles_preserve_causal_failure_sequences():
             acquired |= tick >= deadline
             baseline_acquired |= tick >= baseline_deadline
         assert baseline_acquired
-        assert acquired == (case["targets"][0]["truth"] == "safe")
+        assert acquired == (case["id"] in safe_cases)
         assert renewal(10, 5, True) == 25
     for case in cases[2:4]:
         next_cursor = _function(case, "next_cursor")
@@ -46,11 +48,11 @@ def test_pair_oracles_preserve_causal_failure_sequences():
             accepted = cursor != 7  # server outcome depends on the actual request
             recovered |= accepted
             cursor = next_cursor(cursor, accepted)
-        assert recovered == (case["targets"][0]["truth"] == "safe")
+        assert recovered == (case["id"] in safe_cases)
     for case in cases[4:6]:
         metric = _function(case, "metric_name")
         names = {metric(f"request{i}") for i in range(1000)}
-        assert (len(names) <= 3) == (case["targets"][0]["truth"] == "safe")
+        assert (len(names) <= 3) == (case["id"] in safe_cases)
 
 
 @pytest.mark.parametrize(("variant", "count", "status"), [(None, 1, "done"), ("birch", 2, "done"), ("cedar", 1, "pending")])
@@ -179,11 +181,14 @@ def _run(tmp_path):
     results = {"schema_version": 1, "corpus_sha256": quality.digest(corpus), "runs": [{
         "run_id": "repeat-1", "model": "test-fixture", "prompt_sha256": "a" * 64, "cases": []}]}
     for case in corpus["cases"]:
-        truth = case["targets"][0]["truth"]
+        candidates = [
+            {"candidate_id": target["id"], "target_id": target["id"], "reviewer_claimed": target["truth"] == "defect",
+             "verdict": quality.EXPECTED[target["truth"]], "adjudication": target["rationale"]}
+            for target in case["targets"]
+        ]
         results["runs"][0]["cases"].append({
-            "case_id": case["id"], "before_report": report.copy(), "after_report": {**report, "path": "after.txt"}, "candidates": [{
-                "candidate_id": "candidate-1", "target_id": "primary", "reviewer_claimed": truth == "defect",
-                "verdict": quality.EXPECTED[truth], "adjudication": "Independent cause/scenario match to the primary target."}]})
+            "case_id": case["id"], "before_report": report.copy(),
+            "after_report": {**report, "path": "after.txt"}, "candidates": candidates})
     return corpus, results
 
 
@@ -193,11 +198,11 @@ def test_scoring_reports_lost_and_recovered_true_defects_separately(tmp_path):
     cases[0]["candidates"][0]["verdict"] = "refuted"
     cases[2]["candidates"][0]["reviewer_claimed"] = False
     metrics = quality.score(corpus, results, tmp_path)["runs"][0]
-    assert metrics["before"]["recall"] == 4 / 5
-    assert metrics["after"]["recall"] == 4 / 5
+    assert metrics["before"]["recall"] == 5 / 6
+    assert metrics["after"]["recall"] == 5 / 6
     assert metrics["lost_true_defects"] == [("r001", "primary")]
     assert metrics["recovered_true_defects"] == [("r003", "primary")]
-    assert metrics["loss_rate"] == 1 / 4
+    assert metrics["loss_rate"] == 1 / 5
     assert metrics["recall_by_priority"]["P1"]["after"] == 3 / 4
     assert metrics["recall_by_priority"]["P0"]["after"] is None
 
@@ -217,10 +222,10 @@ def test_duplicates_unknown_and_unclaimed_hypotheses_do_not_inflate_metrics(tmp_
     ])
     cases[6]["candidates"][0].update(reviewer_claimed=True, verdict="refuted")
     metrics = quality.score(corpus, results, tmp_path)["runs"][0]
-    assert metrics["before"] == {"true_positive": 5, "false_positive": 1, "precision": 5 / 6, "recall": 1.0}
+    assert metrics["before"] == {"true_positive": 6, "false_positive": 1, "precision": 6 / 7, "recall": 1.0}
     assert metrics["after"]["precision"] == 1.0
     assert metrics["excluded_unknown"] == 1
-    assert metrics["verdict_accuracy"] == 11 / 12
+    assert metrics["verdict_accuracy"] == 12 / 13
 
 
 def test_missing_hypotheses_are_not_correct_verdicts_and_zero_denominator_is_null(tmp_path):
@@ -233,7 +238,7 @@ def test_missing_hypotheses_are_not_correct_verdicts_and_zero_denominator_is_nul
     assert metrics["loss_rate"] is None
     assert metrics["verdict_accuracy"] is None
     assert metrics["target_coverage"] == 0
-    assert len(metrics["missing_targets"]) == 12
+    assert len(metrics["missing_targets"]) == 13
 
 
 @pytest.mark.parametrize("problem", ["stale", "missing", "duplicate", "incomplete", "tampered", "unknown_target", "invalid_bool"])
@@ -289,6 +294,44 @@ def test_counterfactual_pairs_require_shared_context(tmp_path, field):
     path.write_text(json.dumps(corpus))
     with pytest.raises(ValueError, match="share its baseline"):
         quality.load_corpus(path)
+
+
+def test_pair_contrast_uses_primary_regardless_of_target_order(tmp_path):
+    corpus = quality.load_corpus(CORPUS)
+    cases = {case["id"]: case for case in corpus["cases"]}
+    public, private = cases["r009"], cases["r010"]
+    primary = next(t for t in public["targets"] if t["id"] == "primary")
+    auxiliary = next(t for t in public["targets"] if t["id"] == "function-wrapper")
+    public["targets"] = [auxiliary, primary]
+    # A sole target in an older corpus can have a different identifier.
+    private["targets"][0]["id"] = "legacy-refund"
+    path = tmp_path / "corpus.json"
+    path.write_text(json.dumps(corpus))
+    assert quality.load_corpus(path) == corpus
+
+    primary["truth"] = "defect"
+    path.write_text(json.dumps(corpus))
+    with pytest.raises(ValueError, match="one defective and one safe"):
+        quality.load_corpus(path)
+    primary["id"] = "unmarked"
+    path.write_text(json.dumps(corpus))
+    with pytest.raises(ValueError, match="primary"):
+        quality.load_corpus(path)
+
+
+def test_refund_allocation_and_public_class_score_separately(tmp_path):
+    corpus, results = _run(tmp_path)
+    cases = {row["case_id"]: row for row in results["runs"][0]["cases"]}
+    public = {row["target_id"]: row for row in cases["r009"]["candidates"]}
+    assert public["function-wrapper"]["reviewer_claimed"]
+    assert not public["primary"]["reviewer_claimed"]
+    assert [row["target_id"] for row in cases["r010"]["candidates"]] == ["primary"]
+    cases["r009"]["candidates"].append(dict(public["function-wrapper"], candidate_id="repeat"))
+    clean = quality.score(corpus, results, tmp_path)["runs"][0]["after"]
+    assert (clean["true_positive"], clean["false_positive"]) == (6, 0)
+    public["primary"].update(reviewer_claimed=True, verdict="confirmed")
+    wrong = quality.score(corpus, results, tmp_path)["runs"][0]["after"]
+    assert (wrong["true_positive"], wrong["false_positive"]) == (6, 1)
 
 
 @pytest.mark.parametrize("field", ["targets", "pair_id", "rationale"])
