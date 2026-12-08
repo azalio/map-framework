@@ -12165,6 +12165,27 @@ def _review_check_observation_valid(directory: Path, check_id: str, row: dict[st
                 and hashlib.sha256(path.read_bytes()).hexdigest() == check.get("output_sha256"))
 
 
+def _review_consumer_result(directory: Path, check_id: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Compare the values emitted by the admitted project adapter for the pinned client."""
+    if not _review_check_observation_valid(directory, check_id, row):
+        return {"status": "not_verified", "reason": "No current execution receipt"}
+    check = _read_review_ledger(directory)["execution_checks"][check_id]
+    if check["exit_code"] != 0:
+        return {"status": "not_verified", "reason": f"Consumer probe exited {check['exit_code']}"}
+    try:
+        observation = json.loads((directory / check["output_artifact"]).read_bytes())
+        revision = observation["revision"]
+        if not isinstance(revision, str) or not revision.strip():
+            raise ValueError("Missing consumer revision")
+        expected, observed = observation["expected"], observation["observed"]
+        matches = (json.dumps(expected, sort_keys=True, allow_nan=False)
+                   == json.dumps(observed, sort_keys=True, allow_nan=False))
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        return {"status": "not_verified", "reason": "Expected JSON with revision, expected and observed"}
+    return {"status": "compatible" if matches else "incompatible", "revision": revision,
+            "expected": expected, "observed": observed}
+
+
 def _review_check_valid(directory: Path, check_id: str, row: dict[str, Any]) -> bool:
     """Strict passing predicate: baseline attribution never turns a failed command green."""
     check = _read_review_ledger(directory).get("execution_checks", {}).get(check_id, {})
@@ -12253,8 +12274,14 @@ def _complete_review_round(
             evidence = receipt.get("check_evidence") if isinstance(receipt, dict) else None
             if isinstance(evidence, list):
                 check_ids.update(name for name in evidence if isinstance(name, str))
+    consumer_checks = {name: _review_consumer_result(directory, name, row)
+                       for name in sorted(row["binding"].get("check_specs", {})) if name.startswith("consumer:")}
+    if consumer_checks:
+        ledger["consumer_checks"] = consumer_checks
     check_reasons = [f"Execution check {name!r} failed without verified baseline-only attribution"
                      for name in sorted(check_ids) if not _review_check_approval(directory, name, row)]
+    check_reasons.extend(f"{name}: {result['status']}" for name, result in consumer_checks.items()
+                         if result["status"] != "compatible")
     approved = (ledger["findings_verdict"] == "PROCEED" and completeness["status"] == "COMPLETE"
                 and not security_blocked and not check_reasons)
     ledger["execution_check_approval"] = {"approved": not check_reasons, "reasons": check_reasons,
@@ -12905,6 +12932,11 @@ def write_review_verdict_ledger(
             f"- Monitor verdict: {monitor_summary}",
             f"- Evaluator recommendation: {evaluator_scores.get('recommendation') or 'unavailable'}", "",
         ]
+    if ledger.get("consumer_checks"):
+        md_lines += ["## Consumer compatibility", ""]
+        for name, observed in ledger["consumer_checks"].items():
+            md_lines.append(f"- {name}: {json.dumps(observed, ensure_ascii=True)}")
+        md_lines.append("")
     md_lines += _review_paraphrase_markdown(ledger["reviewer_paraphrases"])
     if ledger.get("discarded_candidates"):
         md_lines += ["## Discarded hypotheses", ""]
@@ -15025,7 +15057,7 @@ For a simplification claim, identify which callers made the decision before the 
         "task": "Analyze the impact and risk of the change.",
         "instructions": """Analyze:
 - Affected components and modules
-- Breaking changes (API, schema, behavior)
+- Breaking changes (API, schema, behavior). Identify the old consumer, field and expected value. Use the coordinator's consumer check result when present; record unavailable evidence and continue the review.
 - Dependencies that need updates
 - Risk assessment (low/medium/high/critical)
 - Integration points affected
@@ -15346,6 +15378,7 @@ def _review_check_prompt_entry(name: str, check: dict[str, Any], output_chars: i
             "duration_seconds": round(duration, 1) if isinstance(duration, (int, float)) else None,
             "output_sha256": check.get("output_sha256"), "output_chars": output_chars,
             "output_resource": f"check:{name}",
+            **({"consumer_status": "not_verified"} if name.startswith("consumer:") else {}),
             **({"baseline_resource": f"check:{name}:baseline"} if check.get("baseline_receipt") else {})}
 
 
@@ -15400,6 +15433,8 @@ def _review_compact_bundle(branch: str) -> str:
             continue
         output = (directory / check["output_artifact"]).read_text()
         checks[name] = _review_check_prompt_entry(name, check, len(output))
+        if name.startswith("consumer:"):
+            checks[name]["consumer_status"] = _review_consumer_result(directory, name, row)["status"]
     frozen = _review_freeze_check_summaries({name: {
         "attempt_id": ledger["execution_checks"][name]["attempt_id"],
         "output_sha256": ledger["execution_checks"][name]["output_sha256"]} for name in checks}, branch=branch)

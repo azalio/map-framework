@@ -3362,3 +3362,56 @@ def test_resolved_objection_stays_superseded_on_omission_but_observation_reopens
     row = next(row for row in ledger["findings_registry"] if row["id"] == "RVF-001")
     assert row["status"] == ("downgraded" if reported_again else "tombstoned")
     assert ("resolved_by" in row) is not reported_again
+
+
+@pytest.mark.parametrize(("payload", "outcome"), [
+    ({"total": 17, "currency": "EUR"}, "compatible"),
+    ({"amount": 17}, "incompatible"),
+    (None, "not_verified"),
+])
+def test_consumer_value_in_published_review(review_git_workspace, tmp_path_factory, payload, outcome):
+    workspace = review_git_workspace
+    runner = cast(Any, map_step_runner)
+    client = tmp_path_factory.mktemp("old-client")
+    subprocess.run(["git", "init", "-q", str(client)], check=True)
+    (client / "read.py").write_text(
+        "import json, sys\nprint(json.load(sys.stdin).get('total', 0))\n"
+    )
+    subprocess.run(["git", "add", "read.py"], cwd=client, check=True)
+    subprocess.run(["git", "-c", "user.name=Old", "-c", "user.email=old@example.org",
+                    "commit", "-qm", "client"], cwd=client, check=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=client, text=True).strip()
+    producer = Path("message.json")
+    producer.write_text(json.dumps(payload))
+    # The project's adapter runs the pinned client on the producer's actual output.
+    adapter = """import json, subprocess, sys
+from pathlib import Path
+client, revision = sys.argv[1:]
+if not Path(client).exists():
+    sys.exit(3)
+source = subprocess.check_output(["git", "-C", client, "show", revision + ":read.py"], text=True)
+observed = subprocess.check_output([sys.executable, "-c", source], input=Path("message.json").read_text(), text=True)
+print(json.dumps({"revision": revision, "expected": 17, "observed": json.loads(observed)}))
+"""
+    command = [sys.executable, "-c", adapter, str(client if payload else client / "missing"), revision]
+    check_id = "consumer:order.total"
+    admission = _admit_receipt_review(runner, required_checks=[check_id], check_specs={check_id: command})
+    gate = runner.run_test_gate(check_id=check_id)
+    assert gate["observation_valid"], gate
+    summary = runner._review_compact_bundle("test-branch")
+    assert f'"consumer_status": "{outcome}"' in summary
+    _capture_complete_monitor(runner, admission, "receipt",
+                              _monitor_with_critical() if payload is None else _monitor_no_issues())
+    runner.write_review_verdict_ledger(current_run=True)
+    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    md = (workspace / "review-verdict-ledger.md").read_text()
+    observation = ledger.get("consumer_checks", {}).get(check_id, {})
+    assert observation.get("status") == outcome
+    assert "order.total" in md
+    if payload is None:
+        assert "Data loss on rollback" in md
+        assert "not_verified" in md
+    else:
+        assert observation["revision"] == revision and revision in md
+        assert observation["expected"] == 17 and observation["observed"] == payload.get("total", 0)
+        assert ledger["code_approval"]["approved"] is (outcome == "compatible")
