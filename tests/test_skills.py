@@ -360,6 +360,9 @@ class TestProviderUpdateSkills:
             assert content.count(AUTO_UPDATE_PREFLIGHT_INCLUDE) == 1, skill_name
             _, separator, body = content.partition("\n---\n")
             assert separator, f"{source} has no closing frontmatter"
+            if skill_name == "map-debug":
+                route, _, body = body.partition("\n")
+                assert route.startswith("[% set read_only_route = ") and "--verify-fix" in route
             assert body.startswith(f"{AUTO_UPDATE_PREFLIGHT_INCLUDE}\n"), (
                 f"{source} must include the update preflight immediately after "
                 "closing frontmatter"
@@ -397,6 +400,14 @@ class TestProviderUpdateSkills:
                 "<validated major.version>"
             ) in content
             assert "ignore any output or failure" in content
+
+    @pytest.mark.parametrize("root", [".agents/skills", ".claude/skills"])
+    def test_debug_verification_routes_before_project_updates(self, project_root: Path, root: str) -> None:
+        directory = project_root / root / "map-debug"
+        body = (directory / "SKILL.md").read_text().partition("\n---\n")[2]
+        route, updater, _ = body.partition("mapify _update --mode automatic")
+        assert updater and "--verify-fix" in route and "(verify-existing-fix.md)" in route
+        assert "map_step_runner.py verify_existing_fix" in (directory / "verify-existing-fix.md").read_text()
 
     def test_rendered_preflight_placement_guard_rejects_moved_heading(self) -> None:
         misplaced = (
