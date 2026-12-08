@@ -7,9 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `map-debug --verify-fix` runs the same test and input on the original and fixed revisions. It confirms the fix when the original reproduces the reported symptom and the fix returns the expected result. The report includes each available observation and explains any missing result. (#784)
+- Actor can submit benchmark samples with `--benchmark`. At the Monitor step, the orchestrator confirms a speedup when both versions produce the expected results without errors on the same workloads and every candidate sample is faster than every baseline sample. (#783)
+- `map-review` can run a project check with an older client and compare the value it reads with the expected value. If the client is unavailable, the report identifies the missing check and keeps the other findings. (#782)
+
+### Changed
+
+- The review-quality evaluator scores independent defects in paired cases and counts repeated reports of the same defect once per case per stage. (#773)
+- Reviewers still summarize the proposed change and the existing behavior before reporting findings. The shared prompt now states that instruction once. (#775)
+
 ### Fixed
 
-- An empty `[Unreleased]` section now stops `map-release` with the message `section is empty`, even when the previous release has entries.
+- Checking the status of reviewed source files preserves the Git index. (#773)
+- The metric-name fixtures return `requests_other` for non-string JSON values. (#774)
+- An empty `[Unreleased]` section now stops `map-release` with the message `section is empty`, even when the previous release has entries. (#786)
 
 ## [4.3.0] - 2026-12-04
 
