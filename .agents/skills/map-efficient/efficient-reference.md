@@ -463,3 +463,27 @@ operator: existing APIs provide no general lossless rebase-attribution migration
   repair or resume. Do not edit the JSON manually.
 - Final closeout lacks `.map/<branch>/run_health_report.json`: rerun
   `write_run_health_report` with an explicit status.
+
+
+## Measuring a speedup
+
+Choose the workload and the expected result at the consumer before measuring. Alternate the baseline and candidate on identical inputs under the same conditions. Record each duration in milliseconds, the observed result (or a digest of its canonical bytes), and the number of operation errors. A reduced request count can explain a speedup.
+
+Actor returns this object as `benchmark` in its normal handoff when the task claims a speedup. The example uses a quantity read by the consumer.
+
+```json
+{"expected": 17,
+ "baseline": {"workload": "read order 42", "samples": [
+   {"elapsed_ms": 90, "result": 17, "errors": 0}, {"elapsed_ms": 92, "result": 17, "errors": 0}]},
+ "candidate": {"workload": "read order 42", "samples": [
+   {"elapsed_ms": 60, "result": 17, "errors": 0}, {"elapsed_ms": 59, "result": 17, "errors": 0}]}}
+```
+
+At Actor close, pass that object to the parent orchestrator on stdin. For a speedup claim with missing measurements, pass `{}`. Use the command for the active execution mode.
+
+```bash
+printf '%s' "$ACTOR_OUTPUT" | jq '.benchmark // {}' | python3 .map/scripts/map_orchestrator.py validate_step 2.3 --benchmark
+printf '%s' "$ACTOR_OUTPUT" | jq '.benchmark // {}' | python3 .map/scripts/map_orchestrator.py validate_wave_step "$SUBTASK_ID" 2.3 --benchmark
+```
+
+Forward the returned `benchmark` to Monitor. Check that the workload, expected result and observations match the project benchmark. At step 2.4 the orchestrator confirms a speedup when both versions return the expected result without errors and every candidate sample is faster than every baseline sample. The report retains the original measurements on a mismatch, a stale attempt or overlapping times. Step 2.4 stays open until the speedup is confirmed. Other Monitor checks still apply.

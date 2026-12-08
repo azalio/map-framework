@@ -631,6 +631,8 @@ For a change involving shared writes, trace the reachable callers to the same mu
 
 Before bulk generation or conversion, pick one representative input and establish its expected result from the source record or contract. Generate or convert that input, load the result through the normal consumer, and compare what it reads with the expected value. Choose a value different from the default when a fallback could hide a mistake. Resolve any mismatch on that input before processing the rest. After the fix, check a different input and repeat the operation to verify the result holds on rerun. In the usual test report, give Monitor the inputs, expected and observed results, and commands it can repeat from the candidate checkout. A single direct edit needs only its ordinary check.
 
+When claiming a speedup, alternate baseline and candidate runs on the same workload. In the handoff include `benchmark` with the expected consumer result and each run’s observed result, errors and elapsed milliseconds. Use the format in the map-efficient reference under “Measuring a speedup”.
+
 **Trust boundary definition:** an internal module boundary does not become a
 trust boundary merely because it passes data. A trust boundary accepts input
 from outside the trust zone: untrusted network, user input, third-party API,
