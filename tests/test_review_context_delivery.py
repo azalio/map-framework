@@ -32,9 +32,9 @@ def repository(tmp_path, monkeypatch):
     return tmp_path
 
 
-def prepare(mode="normal"):
+def prepare(mode="normal", *, base_ref=None):
     """Admit one snapshot and build its role-scoped immutable resources."""
-    admitted = runner.begin_review_run(review_mode=mode, arguments="--adversarial --compare-orderings" if mode == "compare_orderings" else "", round_id="delivery-round", provider="codex", branch="feature")
+    admitted = runner.begin_review_run(review_mode=mode, arguments="--adversarial --compare-orderings" if mode == "compare_orderings" else "", round_id="delivery-round", provider="codex", branch="feature", base_ref=base_ref)
     assert admitted["status"] == "success", admitted
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     builder = runner.build_adversarial_review_prompts if mode != "normal" else runner.build_review_prompts

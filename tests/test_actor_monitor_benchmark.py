@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,7 +25,7 @@ __all__ = ["repository"]
 
 def measure_delivery(root, monkeypatch, *, batch, mode):
     monkeypatch.chdir(root)
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(base_ref="main")["monitor"])
     ledger = json.loads((root / ".map/feature/review-verdict-ledger.json").read_text())
     session = ledger["convergence"]["rounds"][-1]["context_sessions"][state["session_id"]]
     required = sorted(session["required"])
@@ -74,7 +73,7 @@ def workflow_step(repo, *args, data=None):
 ])
 def test_monitor_speedup_from_delivery(repository, tmp_path_factory, monkeypatch, mode, status, reason):
     candidate = tmp_path_factory.mktemp("candidate") / "repo"
-    shutil.copytree(repository, candidate)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(candidate), "HEAD"], cwd=repository, check=True)
     expected, old_result, old_errors, old_requests = measure_delivery(
         repository, monkeypatch, batch=False, mode="complete")
     required, new_result, new_errors, new_requests = measure_delivery(
