@@ -1376,6 +1376,8 @@ Include validation, error handling, and tests.
 
 ### Bug Fixing
 
+To check a fix that already exists, give `/map-debug --verify-fix` the PR or commit, the original symptom and the expected result. MAP runs the same probe and input in two temporary checkouts. It reports each available commit ID and observation, with the reason for any missing result. A different wrong result leaves the comparison inconclusive. The [verification guide](../.agents/skills/map-debug/verify-existing-fix.md) includes the runner command and exit codes.
+
 ```bash
 /map-debug debug why payment processing fails for amounts over $1000
 ```

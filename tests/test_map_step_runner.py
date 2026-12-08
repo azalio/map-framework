@@ -14538,6 +14538,80 @@ def _run_repro_cli(args: list[str], cwd: Path) -> "subprocess.CompletedProcess[s
     )
 
 
+@pytest.mark.parametrize(("before", "after", "status", "codes"), [
+    ("0", "17", "confirmed", [42, 0]),
+    ("0", "0", "still_reproduces", [42, 42]),
+    ("17", "17", "baseline_not_reproduced", [0, 0]),
+    ("0", "7", "inconclusive", [42, 3]),
+    ("missing_service()", "17", "inconclusive", [1, 0]),
+    ("0", "missing_service()", "inconclusive", [42, 1]),
+    ("0", None, "inconclusive", [42, None]),
+])
+def test_verify_existing_fix_observes_both_revisions(tmp_path, before, after, status, codes, monkeypatch):
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    service = repo / "invoice.py"
+    service.write_text(f"def total(qty): return {before}\n")
+    git("add", "invoice.py")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    git("switch", "-qc", "candidate")
+    service.write_text(f"def total(qty): return {after or before}\n")
+    git("add", "invoice.py")
+    git("commit", "--allow-empty", "-qm", "candidate")
+    candidate_sha = git("rev-parse", "HEAD")
+    service.write_text("uncommitted edit\n")
+    (repo / "notes").write_text("private draft")
+    (repo / "probe.py").write_text("raise SystemExit(0)\n")
+    before_status = git("status", "--porcelain")
+    before_worktrees = git("worktree", "list", "--porcelain")
+    before_refs = git("show-ref")
+    sample = tmp_path / "quantity"
+    sample.write_text("1")
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "#!/usr/bin/env python3\nimport os, pathlib, runpy, sys\n"
+        "sample = pathlib.Path(sys.argv[1])\n"
+        "qty = int(sample.read_text())\nassert qty == 1\nsample.write_text('consumed')\n"
+        "assert pathlib.Path(os.environ['CLAUDE_PROJECT_DIR']).resolve() == pathlib.Path.cwd()\n"
+        "assert not pathlib.Path('probe-output').exists()\n"
+        "pathlib.Path('probe-output').write_text('temporary output')\n"
+        "value = runpy.run_path('invoice.py')['total'](qty)\n"
+        "print('invoice total=', value, sep='')\n"
+        "sys.exit(0 if value == 17 else 42 if value == 0 else 3)\n"
+    )
+    proc = _run_repro_cli(["verify_existing_fix", str(probe), "--input", str(sample), "--base", "main", "--fixed",
+                           "candidate" if after is not None else "unknown-revision"], repo)
+    assert proc.stdout.startswith("{"), proc.stdout + proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["status"] == status, report
+    assert proc.returncode == (0 if status == "confirmed" else 1)
+    assert report["base"]["sha"] == base_sha
+    assert report["fixed"]["sha"] == (candidate_sha if after is not None else None)
+    for side, expected, code in zip(("base", "fixed"), (before, after), codes, strict=True):
+        observation = report[side]
+        assert observation["exit_code"] == code
+        if expected is None:
+            assert "unknown-revision" in observation["reason"]
+        elif expected.isdigit():
+            assert f"invoice total={expected}" in observation["output"]
+        else:
+            assert "NameError" in observation["output"]
+    assert git("status", "--porcelain") == before_status
+    assert git("worktree", "list", "--porcelain") == before_worktrees
+    assert git("show-ref") == before_refs and git("symbolic-ref", "--short", "HEAD") == "candidate"
+    assert service.read_text() == "uncommitted edit\n" and (repo / "notes").read_text() == "private draft"
+    assert sample.read_text() == "1" and not (repo / ".map").exists()
+
+
 def test_cli_record_repro_probe_exits_zero_when_reproduced(tmp_path):
     repro = tmp_path / ".map" / "clitest" / "repro"
     repro.mkdir(parents=True)

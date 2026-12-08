@@ -8064,6 +8064,15 @@ def _run_one_probe(
     return execution["exit_code"], streams[0], streams[1] or output.decode(errors="replace"), execution["status"] == "timeout"
 
 
+def _repro_outcome(exit_codes: list[int | None], timed_out: bool) -> str:
+    if exit_codes and not timed_out:
+        if all(code == REPRO_REPRODUCED_EXIT for code in exit_codes):
+            return "reproduced"
+        if all(code == REPRO_RESOLVED_EXIT for code in exit_codes):
+            return "resolved"
+    return "inconclusive"
+
+
 def _run_repro_snapshot(snapshot: Path, timeout: int, runs: int) -> dict[str, object]:
     """Execute the frozen probe ``runs`` times and classify against the sentinel.
 
@@ -8094,21 +8103,98 @@ def _run_repro_snapshot(snapshot: Path, timeout: int, runs: int) -> dict[str, ob
         if run_timed_out:
             timed_out = True
             break
-    if timed_out or any(code is None for code in exit_codes):
-        outcome = "inconclusive"
-    elif all(code == REPRO_REPRODUCED_EXIT for code in exit_codes):
-        outcome = "reproduced"
-    elif all(code == REPRO_RESOLVED_EXIT for code in exit_codes):
-        outcome = "resolved"
-    else:
-        outcome = "inconclusive"
     return {
-        "outcome": outcome,
+        "outcome": _repro_outcome(exit_codes, timed_out),
         "exit_codes": exit_codes,
         "timed_out": timed_out,
         "stdout_tail": stdout_tail,
         "stderr_tail": stderr_tail,
     }
+
+
+def _observe_fix_revision(repo: Path, sha: str, script: bytes, input_bytes: bytes | None, timeout: int) -> dict[str, Any]:
+    import fcntl
+    import shutil
+
+    workspace = Path(tempfile.mkdtemp(prefix="map-verify-fix-")).resolve()
+    checkout = workspace / "checkout"
+    env = os.environ.copy()
+    # An inherited Git index or work tree would redirect a probe to the caller.
+    local_vars = _wt_git(["rev-parse", "--local-env-vars"], cwd=repo)
+    retain = False
+    try:
+        if local_vars.returncode:
+            raise ValueError(local_vars.stderr.strip())
+        for key in local_vars.stdout.splitlines():
+            env.pop(key, None)
+        env.update(CLAUDE_PROJECT_DIR=str(checkout), PWD=str(checkout))
+        git = ["git", "-c", "core.hooksPath=" + os.devnull]
+        for args in (["clone", "-q", "--local", "--shared", "--no-checkout", "--template=", "--",
+                      str(repo), str(checkout)],
+                     ["-C", str(checkout), "-c", "submodule.recurse=false", "checkout", "-q", "--detach", sha]):
+            result = subprocess.run([*git, *args], cwd=workspace, env=env, capture_output=True,
+                                    text=True, timeout=WORKTREE_GIT_TIMEOUT, check=False)
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or "Cannot prepare revision")
+        snapshot = workspace / "probe"
+        snapshot.write_bytes(script)
+        snapshot.chmod(0o700)
+        command = [str(snapshot)]
+        if input_bytes is not None:
+            sample = workspace / "input"
+            sample.write_bytes(input_bytes)
+            command.append(str(sample))
+        with (workspace / "lease").open("xb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            execution, raw = _execute_owned_check(command, workspace / "execution",
+                                                  lease.fileno(), timeout, cwd=str(checkout), env=env)
+        rc = execution.get("exit_code")
+        status = execution["status"]
+        retain = status == "cleanup_blocked" or (status == "error" and not (workspace / "execution/supervisor.json").exists())
+        outcome = _repro_outcome([rc], False) if status == "success" else "inconclusive"
+        result = {"outcome": outcome, "exit_code": rc, "output": _clip_probe_output(raw.decode(errors="replace"))}
+        if outcome == "inconclusive":
+            result["reason"] = execution.get("message") or ("Probe timed out" if status == "timeout" else f"Probe exited with {rc}")
+        if retain:
+            result["workspace"] = str(workspace)
+        return result
+    finally:
+        if not retain:
+            shutil.rmtree(workspace)
+
+
+def verify_existing_fix(probe: str, base: str, fixed: str, timeout: int = REPRO_PROBE_DEFAULT_TIMEOUT,
+                        input_file: str | None = None) -> dict[str, Any]:
+    """Run one frozen user scenario on two pinned revisions without touching the caller's checkout."""
+    sides = {label: {"ref": ref, "sha": None, "outcome": "inconclusive", "exit_code": None, "output": ""}
+             for label, ref in (("base", base), ("fixed", fixed))}
+    try:
+        repo = Path(_review_git("rev-parse", "--show-toplevel"))
+        if not 1 <= timeout <= REPRO_PROBE_MAX_TIMEOUT:
+            raise ValueError(f"timeout must be between 1 and {REPRO_PROBE_MAX_TIMEOUT} seconds")
+        # Pin both revisions before running either side, including when a branch moves mid-check.
+        for side in sides.values():
+            ref = str(side["ref"])
+            rev = _wt_git(["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], cwd=repo)
+            if rev.returncode:
+                side["reason"] = f"Cannot resolve Git revision {ref!r}"
+            else:
+                side["sha"] = rev.stdout.strip()
+        script = Path(probe).read_bytes()
+        input_bytes = Path(input_file).read_bytes() if input_file is not None else None
+        for side in sides.values():
+            if side["sha"]:
+                try:
+                    side.update(_observe_fix_revision(repo, str(side["sha"]), script, input_bytes, timeout))
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    side["reason"] = str(exc)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        for side in sides.values():
+            side.setdefault("reason", str(exc))
+    verdicts = {("reproduced", "resolved"): "confirmed", ("reproduced", "reproduced"): "still_reproduces",
+                ("resolved", "resolved"): "baseline_not_reproduced"}
+    status = verdicts.get((sides["base"]["outcome"], sides["fixed"]["outcome"]), "inconclusive")
+    return {"status": status, **sides}
 
 
 @_owned_repro_operation
@@ -19670,7 +19756,7 @@ def get_current_phase(branch: str | None = None) -> str | None:
 
 
 def _execute_owned_check(command: list[str], attempt_dir: Path, lease_fd: int,
-                         timeout: float, cwd: str = ".") -> tuple[dict[str, Any], bytes]:
+                         timeout: float, cwd: str = ".", *, env: dict[str, str] | None = None) -> tuple[dict[str, Any], bytes]:
     """Shared supervised execution; callers own admission and durable receipts."""
     output = b""
     try:
@@ -19679,7 +19765,7 @@ def _execute_owned_check(command: list[str], attempt_dir: Path, lease_fd: int,
         supervisor = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve().with_name("review_check_supervisor.py")),
              "supervise", str(attempt_dir), str(lease_fd), str(timeout), *command],
-            cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, pass_fds=(lease_fd,),
         )
         result_path = attempt_dir / "supervisor.json"
@@ -33575,6 +33661,20 @@ if __name__ == "__main__":
         print(json.dumps(laf_result, indent=2))
         if laf_result.get("status") == "error":
             sys.exit(1)
+
+    elif func_name == "verify_existing_fix":
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="map_step_runner.py verify_existing_fix")
+        parser.add_argument("probe", help="Trusted standalone executable probe")
+        parser.add_argument("--base", required=True, help="Local revision before the fix")
+        parser.add_argument("--fixed", required=True, help="Local revision containing the fix")
+        parser.add_argument("--input", help="Snapshot this input file and pass its private copy to each probe")
+        parser.add_argument("--timeout", type=int, default=REPRO_PROBE_DEFAULT_TIMEOUT)
+        options = parser.parse_args(sys.argv[2:])
+        comparison = verify_existing_fix(options.probe, options.base, options.fixed, options.timeout, options.input)
+        print(json.dumps(comparison, indent=2))
+        sys.exit(0 if comparison["status"] == "confirmed" else 1)
 
     elif func_name == "record_repro_probe":
         # CLI: record_repro_probe <probe_path> [--root-cause <text>]
