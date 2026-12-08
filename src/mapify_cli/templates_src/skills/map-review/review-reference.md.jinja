@@ -46,6 +46,10 @@ rerun, rebuild current evidence rather than reusing an old check log. This is a
 review-only approval rule: release clean-check requirements, ordinary gate exit
 semantics and map-efficient's explicit human-consent baseline rules are unchanged.
 
+## Consumer compatibility
+
+Include the documented project adapter in `CHECK_SPECS_JSON` as `consumer:<property>`. Run it against the current producer output and the pinned client revision. On a successful read it exits zero and prints one JSON object containing `revision`, `expected` and `observed`, including when the values differ. When the client cannot run, use a nonzero exit. The runner compares the values and publishes the outcome alongside other findings.
+
 ## Sensitive and Unknown Review Gates
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.

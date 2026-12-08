@@ -427,6 +427,8 @@ checks each refutation, including all-clear reviews. The parent reads the assign
 candidate ID and snapshot/content binding, writes an audit file, and calls
 `write_review_verdict_ledger --current-run --candidate-audit-file <path>`.
 Every reviewer must declare `discarded_candidates`, using `[]` when none.
+For a cross-repository compatibility review, the coordinator can admit the project's existing decoder check as `consumer:<property>`. For example, a check of `consumer:order.total` runs the pinned client against the current producer's message and prints `{"revision":"<client commit>","expected":17,"observed":0}` on exit zero. The review ledger reports the value mismatch even when decoding succeeds. A nonzero exit or missing evidence leaves the property unverified alongside the other findings.
+
 The generated `map-review/review-reference.md` documents the full JSON contract.
 For a candidate that needs another reader pass in the pending Codex round, run
 `python3 .map/scripts/codex_review_runner.py --recheck-candidate RVC-<id>`.

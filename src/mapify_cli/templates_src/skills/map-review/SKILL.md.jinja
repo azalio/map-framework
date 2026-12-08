@@ -204,14 +204,8 @@ fi
 
 ### Step A.0: Lint / test precheck (MANDATORY first step)
 
-Prepare the project's existing automation BEFORE any reviewer agent. Admit the snapshot in Step A.0b first, then invoke the runner-owned check below; no separate
-precheck executor or reviewer-run checks. Findings already caught by automation must not become duplicate walkthrough items.
-
-**Treat precheck output as primary signal.** Reviewer findings that
-duplicate a precheck error must NOT be raised as separate walkthrough
-items; cite the precheck line instead. Reviewer findings that
-contradict a clean precheck require evidence stronger than narrative
-("the linter would have caught this — provide grep showing it didn't").
+Admit the snapshot in Step A.0b and run existing project checks through the runner before dispatch. Cite a precheck error once. A finding that contradicts a clean check needs source evidence.
+When wire compatibility depends on a pinned client, admit its documented [consumer check](review-reference.md#consumer-compatibility). Record any missing observation and continue the review.
 
 ### Step A.0b: Detect review mode
 
@@ -270,6 +264,10 @@ for check_id in pending_checks:
     gate = subprocess.run(runner + ["run_test_gate", "--check-id", check_id], capture_output=True, text=True)
     try: receipt = json.loads(gate.stdout)
     except (ValueError, TypeError): raise SystemExit(f"Check {check_id}: malformed runner observation; STOP")
+    if (check_id.startswith("consumer:") and isinstance(receipt, dict)
+            and receipt.get("state") == "finished" and receipt.get("observation_valid") is not True):
+        print("NOT VERIFIED", check_id, receipt.get("message", receipt.get("status")))
+        continue
     if not isinstance(receipt, dict) or receipt.get("observation_valid") is not True:
         raise SystemExit(f"Check {check_id}: invalid/stale/infrastructure observation; STOP")
     print("CHECK", check_id, *(f"{k}={receipt.get(k)}" for k in ("passed", "full_gate_status", "baseline_attribution", "exit_code", "output_artifact")))
