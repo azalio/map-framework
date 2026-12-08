@@ -311,7 +311,7 @@ ACTOR_TASK_NAME="actor_<normalized_subtask>_<attempt>"
 spawn_agent(
   agent_type="actor",
   task_name=ACTOR_TASK_NAME,
-  message="Implement only <subtask_id>. Owned files: <files>. Consume the supplied MAP context and research. Approved baseline gate evidence: <exact_user_approval_and_record_path_or_none>. You are not alone in the codebase; preserve others' edits and return the Actor change-summary contract."
+  message="Implement only <subtask_id>. Owned files: <files>. Consume the supplied MAP context and research. Approved baseline gate evidence: <exact_user_approval_and_record_path_or_none>. You are not alone in the codebase; preserve others' edits and return the Actor change-summary contract. For a speedup claim include the benchmark measurements."
 )
 ```
 
@@ -336,7 +336,7 @@ after high-confidence research without blocking normal work.
 
 ### MONITOR
 
-For an isolated Actor, include `monitor_instruction` from
+For a speedup claim, pass Actor’s measurements at step 2.3 with `--benchmark` and give Monitor the returned report. See [Measuring a speedup](efficient-reference.md#measuring-a-speedup). For an isolated Actor, include `monitor_instruction` from
 `create_subtask_worktree` in the Monitor message (or rebuild `build_context_block`
 after creation). Use its absolute parent-runner commands with both
 `--metadata-root` and `--worktree`. Inspect/test product code in the candidate;

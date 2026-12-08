@@ -295,7 +295,7 @@ Do not edit unrelated files, add or upgrade dependencies, or refactor neighborin
 Before re-running broad discovery (re-grep, re-read a large file, re-run the full test suite), check `.map/<branch>/compacted/MANIFEST.md` and `Read` the cited sidecar to recover the earlier output — re-run the tool only when recent edits, a new test run, an updated schema, or the task itself indicates the target has changed since capture.
 </task>
 <expected_output>
-Return ONLY a JSON object (no markdown fences, no prose before/after) with files_changed (array of written paths), tests_run (array of "command — pass/fail"), validation_notes (string), and blocker (string or null). Write and run code via tools FIRST — this JSON is a post-work manifest; never put code, diffs, or logs inside it. Detail: [efficient-reference.md](efficient-reference.md).
+Return ONLY a JSON object (no markdown fences, no prose before/after) with files_changed (array of written paths), tests_run (array of "command — pass/fail"), validation_notes (string), and blocker (string or null). For a claimed speedup include `benchmark` from the measurements described in the reference. Write and run code via tools FIRST — this JSON is a post-work manifest; never put code, diffs, or logs inside it. Detail: [efficient-reference.md](efficient-reference.md).
 </expected_output>
 """
 )
@@ -323,7 +323,7 @@ Full recipe: [efficient-reference.md](efficient-reference.md). Optional research
 
 ### Phase: MONITOR (2.4) - Required
 
-Include the inputs, expected and observed results, and commands from Actor's bulk example in `{test_output}` when present. For isolated Actors, forward `create_subtask_worktree.monitor_instruction` to Monitor for each candidate; use its explicit parent-metadata / Actor-diff gates. See [worktree protocol](efficient-reference.md#worktree-isolation).
+For a speedup claim, pass Actor’s measurements at step 2.3 with `--benchmark` and give Monitor the returned report. See [Measuring a speedup](efficient-reference.md#measuring-a-speedup). Include the inputs, expected and observed results, and commands from Actor's bulk example in `{test_output}` when present. For isolated Actors, forward `create_subtask_worktree.monitor_instruction` to Monitor for each candidate; use its explicit parent-metadata / Actor-diff gates. See [worktree protocol](efficient-reference.md#worktree-isolation).
 ```text
 Task(
   subagent_type="monitor",

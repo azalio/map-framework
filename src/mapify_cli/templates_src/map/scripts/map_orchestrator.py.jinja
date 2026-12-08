@@ -873,6 +873,7 @@ class StepState:
     guard_rework_counts: dict[str, int] = field(default_factory=dict)
     constraints: dict | None = None
     subtask_results: dict[str, dict] = field(default_factory=dict)
+    benchmarks: dict[str, dict] = field(default_factory=dict)
     active_interruption: "ActiveInterruption | None" = None
     completed_repair_operations: dict[str, dict] = field(default_factory=dict)
     subtask_diff_bases: dict[str, str] = field(default_factory=dict)
@@ -960,6 +961,7 @@ class StepState:
             "guard_rework_counts": self.guard_rework_counts,
             "constraints": self.constraints,
             "subtask_results": self.subtask_results,
+            "benchmarks": self.benchmarks,
             "active_interruption": self.active_interruption,
             "completed_repair_operations": self.completed_repair_operations,
             "subtask_diff_bases": self.subtask_diff_bases,
@@ -1013,6 +1015,7 @@ class StepState:
             guard_rework_counts=data.get("guard_rework_counts", {}),
             constraints=data.get("constraints"),
             subtask_results=data.get("subtask_results", {}),
+            benchmarks=data.get("benchmarks", {}),
             active_interruption=data.get("active_interruption"),
             completed_repair_operations=data.get("completed_repair_operations", {}),
             subtask_diff_bases=data.get("subtask_diff_bases", {}),
@@ -1809,6 +1812,71 @@ def get_next_step(branch: str) -> dict:
     return response
 
 
+def _judge_benchmark(measurements: dict) -> tuple[str, str]:
+    baseline = measurements.get("baseline")
+    candidate = measurements.get("candidate")
+    if "expected" not in measurements or not isinstance(baseline, dict) or not isinstance(candidate, dict):
+        return "not_confirmed", "Missing expected result, baseline or candidate"
+    workload = baseline.get("workload")
+    if not isinstance(workload, str) or not workload.strip() or workload != candidate.get("workload"):
+        return "not_confirmed", "Measurements cover different or unknown workloads"
+
+    expected = json.dumps(measurements["expected"], sort_keys=True, allow_nan=False)
+    times: dict[str, list[float]] = {}
+    for name, run in (("baseline", baseline), ("candidate", candidate)):
+        samples = run.get("samples")
+        if not isinstance(samples, list) or not samples:
+            return "not_confirmed", f"{name} has no samples"
+        times[name] = []
+        for index, sample in enumerate(samples, 1):
+            where = f"{name} sample {index}"
+            if not isinstance(sample, dict) or "result" not in sample:
+                return "not_confirmed", f"{where} has no observed result"
+            if json.dumps(sample["result"], sort_keys=True, allow_nan=False) != expected:
+                return "rejected", f"{where} returned a different result"
+            errors = sample.get("errors")
+            if type(errors) is not int or errors < 0:
+                return "not_confirmed", f"{where} has no valid error count"
+            if errors:
+                return "rejected", f"{where} recorded {errors} error(s)"
+            ms = sample.get("elapsed_ms")
+            if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 0 <= ms < float("inf"):
+                return "not_confirmed", f"{where} has no valid duration"
+            times[name].append(ms)
+
+    before, after = times["baseline"], times["candidate"]
+    if len(before) != len(after) or len(before) < 2:
+        return "not_confirmed", "Supply repeated paired measurements"
+    if max(after) < min(before):
+        return "confirmed", "Every candidate sample was faster and returned the expected result"
+    if max(before) < min(after):
+        return "not_confirmed", "Every candidate sample was slower"
+    return "not_confirmed", "Timing ranges overlap"
+
+
+def _benchmark_handoff(
+    state: StepState, subtask_id: str | None, step: str, measurements: dict | None = None,
+) -> dict:
+    if not subtask_id:
+        return {"valid": False, "message": "Benchmark requires an active subtask"} if measurements is not None else {}
+    attempt = (state.subtask_retry_counts.get(subtask_id, 0)
+               if state.execution_driver == "wave_loop" else state.retry_count)
+    if step == "2.3" and measurements is not None:
+        state.benchmarks[subtask_id] = {"attempt": attempt, "measurements": measurements}
+    if step not in {"2.3", "2.4"} or subtask_id not in state.benchmarks:
+        return {}
+    record = state.benchmarks[subtask_id]
+    data = record.get("measurements")
+    if record.get("attempt") != attempt or not isinstance(data, dict):
+        status, reason = "not_confirmed", "Missing benchmark for this Actor attempt"
+    else:
+        status, reason = _judge_benchmark(data)
+    report = {"benchmark": {"status": status, "reason": reason, "measurements": data}}
+    if step == "2.4" and status != "confirmed":
+        return {**report, "status": "error", "valid": False, "message": f"Speedup not confirmed. {reason}."}
+    return report
+
+
 REJECT_RECOMMENDATIONS = {"revise", "block", "needs_investigation"}
 _MONITOR_REQUIRED_KEYS = ("valid", "summary", "issues")
 
@@ -1932,6 +2000,7 @@ def validate_step(
     *,
     recommendation: str | None = None,
     monitor_envelope: str | None = None,
+    benchmark: dict | None = None,
     disposition: str | None = None,
     check_id: str | None = None,
     files_changed: list[str] | None = None,
@@ -1964,6 +2033,11 @@ def validate_step(
     # explodes with "Step mismatch: expected Y, got X" — callers can safely
     # retry without first calling peek_current_step.
     if step_id in state.completed_steps and state.current_step_id != step_id:
+        if benchmark is not None and state.benchmarks.get(state.current_subtask_id or "", {}).get("measurements") != benchmark:
+            return {"valid": False, "message": "Actor already closed with different benchmark evidence."}
+        performance = _benchmark_handoff(state, state.current_subtask_id, step_id)
+        if performance.get("valid") is False:
+            return performance
         if step_id == "2.4" and state.current_subtask_id:
             blocked = _feature_blocker(branch, state, [state.current_subtask_id])
             if blocked:
@@ -1971,6 +2045,7 @@ def validate_step(
         return {
             "valid": True,
             "message": f"Step {step_id} already completed (idempotent no-op)",
+            **performance,
             "next_step": state.current_step_id,
             "idempotent": True,
         }
@@ -2193,6 +2268,9 @@ def validate_step(
                 ),
                 "recommendation": normalized_rec,
             }
+    performance = _benchmark_handoff(state, state.current_subtask_id, step_id, benchmark)
+    if performance.get("valid") is False:
+        return performance
     # RESEARCH (2.2) requires a persisted artifact for every non-no-op subtask.
     # The artifact can come from research-agent or direct current-session
     # findings; enforce the machine-checkable contract before Actor proceeds.
@@ -2433,6 +2511,7 @@ def validate_step(
         "valid": True,
         "message": f"Step {step_id} completed successfully",
         "next_step": next_step_signal,
+        **performance,
     }
     if advanced_to_subtask is not None:
         response["subtask_advanced_from"] = advanced_from_subtask
@@ -3062,7 +3141,7 @@ def get_wave_step(branch: str) -> dict:
 
 
 @_parent_mutation()
-def validate_wave_step(subtask_id: str, step_id: str, branch: str) -> dict:
+def validate_wave_step(subtask_id: str, step_id: str, branch: str, *, benchmark: dict | None = None) -> dict:
     """Validate one subtask's step within a wave and advance its phase.
 
     Args:
@@ -3083,6 +3162,11 @@ def validate_wave_step(subtask_id: str, step_id: str, branch: str) -> dict:
                     "acceptance": integrity}
         _consume_acceptance_authoring(state, subtask_id)
 
+    state.execution_driver = "wave_loop"
+    performance = _benchmark_handoff(state, subtask_id, step_id, benchmark)
+    if performance.get("valid") is False:
+        return performance
+
     # Determine next phase for this subtask
     subtask_step_order = [
         s for s in _get_step_order(state.tdd_mode) if s.startswith("2.")
@@ -3100,7 +3184,6 @@ def validate_wave_step(subtask_id: str, step_id: str, branch: str) -> dict:
         blocked = _feature_blocker(branch, state, [subtask_id])
         if blocked:
             return blocked
-    state.execution_driver = "wave_loop"
     state.subtask_phases[subtask_id] = next_phase
     state.save(state_file)
 
@@ -3109,6 +3192,7 @@ def validate_wave_step(subtask_id: str, step_id: str, branch: str) -> dict:
         "message": f"Step {step_id} for {subtask_id} completed",
         "next_phase": next_phase,
         "subtask_id": subtask_id,
+        **performance,
     }
 
 
@@ -3804,6 +3888,9 @@ def record_subtask_result(
     # and the actual diff without blocking on legitimate file deletions or
     # renames. Caller sees the missing list and decides; record proceeds.
     if status.lower() not in {"invalid", "failed"}:
+        performance = _benchmark_handoff(state, subtask_id, "2.4")
+        if performance.get("valid") is False:
+            return performance
         blocked = _feature_blocker(branch, state, [subtask_id])
         if blocked:
             return blocked
@@ -4575,6 +4662,8 @@ def reopen_for_fixes(branch: str, feedback: str = "") -> dict:
     state.current_step_phase = "ACTOR"
     state.pending_steps = ["2.3", "2.4"]
     state.retry_count = 0
+    if state.current_subtask_id and state.current_subtask_id in state.benchmarks:
+        state.benchmarks[state.current_subtask_id].pop("attempt", None)
     state.workflow_status = "IN_PROGRESS"
     state.completed_at = None
 
@@ -5699,6 +5788,7 @@ def main():
     )
     parser.add_argument("--branch", help="Git branch (auto-detected if omitted)")
     parser.add_argument("--sequence", help="Full comma-separated sequence for resequence_pending")
+    parser.add_argument("--benchmark", action="store_true", help="Read Actor benchmark JSON from stdin at step 2.3")
     parser.add_argument("--author", default="test-writer")
     parser.add_argument("--authoring-stage", default="test_first")
     parser.add_argument("--approval-hold", help="Approved hold ID for begin_repair")
@@ -5814,6 +5904,19 @@ def main():
     )
 
     args = parser.parse_args()
+    benchmark = None
+    if args.benchmark:
+        actor_step = ((args.command == "validate_step" and args.task_or_step == "2.3")
+                      or (args.command == "validate_wave_step" and args.extra_args == ["2.3"]))
+        if not actor_step:
+            parser.error("--benchmark belongs to the Actor step (2.3)")
+        try:
+            benchmark = json.load(sys.stdin, object_pairs_hook=_unique_state_keys)
+            if not isinstance(benchmark, dict):
+                raise ValueError("expected an object")
+            json.dumps(benchmark, allow_nan=False)
+        except ValueError as exc:
+            parser.error(f"Invalid benchmark JSON: {exc}")
 
     # Resolve the project root before any state lookup or branch detection.
     # Priority (highest first):
@@ -5998,6 +6101,7 @@ def main():
                 branch,
                 recommendation=recommendation_arg,
                 monitor_envelope=monitor_envelope_text,
+                benchmark=benchmark,
                 disposition=args.disposition,
                 check_id=args.check_id,
                 files_changed=validate_files_list,
@@ -6170,8 +6274,10 @@ def main():
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            result = validate_wave_step(args.task_or_step, extra[0], branch)
+            result = validate_wave_step(args.task_or_step, extra[0], branch, benchmark=benchmark)
             print(json.dumps(result, indent=2))
+            if result.get("benchmark") and not result["valid"]:
+                sys.exit(1)
 
         elif args.command == "advance_wave":
             result = advance_wave(branch)
@@ -6359,6 +6465,8 @@ def main():
                 commit_sha=args.commit_sha,
             )
             print(json.dumps(result, indent=2))
+            if result.get("benchmark") and result.get("status") == "error":
+                sys.exit(1)
 
         elif args.command == "backfill_subtask_ids":
             result = backfill_subtask_ids(branch)
