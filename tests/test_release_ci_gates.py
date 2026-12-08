@@ -530,6 +530,32 @@ def _changelog(unreleased: str) -> str:
     return f"# Changelog\n\n## [Unreleased]\n\n{unreleased}\n## [1.2.3] - 2026-01-01\n\n### Fixed\n\n- old\n"
 
 
+@pytest.mark.parametrize(("unreleased", "code", "message"), [
+    ("", 1, "section is empty"),
+    ("### Fixed\n", 1, "section is empty"),
+    ("Release notes introductory text.\n" * 7 + "### Breaking\n\n- first\n- second\n", 0, "CHANGELOG entries: 2"),
+    ("### Added\n\n- one\n", 2, "CHANGELOG may be incomplete"),
+    ("### Fixed\n- one\n### Documentation\n- two\n", 0, "CHANGELOG entries: 2"),
+])
+def test_changelog_gate_counts_only_unreleased_entries(
+    installed_reference: str, tmp_path: Path, unreleased: str, code: int, message: str,
+) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=Tests", "-c", "user.email=tests@example.com",
+                        *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-m", "baseline")
+    git("tag", "v1.2.3")
+    for number in range(4):
+        git("commit", "--allow-empty", "-m", f"feature {number}")
+    (tmp_path / "CHANGELOG.md").write_text(_changelog(unreleased), encoding="utf-8")
+    block = bash_blocks(installed_reference, "### Gate 12:")[0]
+    result = subprocess.run(["bash", "-c", block], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stderr) == (code, "")
+    assert message in result.stdout
+
+
 @pytest.mark.parametrize(("unreleased", "request_arg", "expected"), [
     ("### Fixed\n\n- a fix\n", "", "patch 1.2.4"),
     ("### Added\n\n- a verb\n\n### Fixed\n\n- a fix\n", "", "minor 1.3.0"),

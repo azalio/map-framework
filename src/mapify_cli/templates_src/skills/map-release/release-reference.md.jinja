@@ -115,13 +115,19 @@ echo "CI verified: $BASE_SHA"
 
 ```bash
 # Step 1: Check [Unreleased] section exists
-if ! grep -q "## \[Unreleased\]" CHANGELOG.md; then
+if ! grep -qxF '## [Unreleased]' CHANGELOG.md; then
   echo "❌ ERROR: CHANGELOG.md missing [Unreleased] section"
   exit 1
 fi
 
-# Step 2: Check [Unreleased] has content
-if ! grep -A 5 "## \[Unreleased\]" CHANGELOG.md | grep -qE "^### (Added|Changed|Fixed|Removed)"; then
+# Step 2: Count this version's entries and check for a release heading
+CHANGELOG_ENTRIES=$(awk '
+  /^## / { current = ($0 == "## [Unreleased]") }
+  current && /^### (Added|Changed|Fixed|Removed|Breaking)[[:space:]]*$/ { has_heading = 1 }
+  current && /^- / { count++ }
+  END { print has_heading ? count + 0 : 0 }
+' CHANGELOG.md) || exit 1
+if [[ "$CHANGELOG_ENTRIES" -eq 0 ]]; then
   echo "❌ ERROR: CHANGELOG.md [Unreleased] section is empty"
   exit 1
 fi
@@ -135,13 +141,6 @@ if [[ -n "$LAST_TAG" ]]; then
   # Get user-visible commits since last tag. Exclude merge commits plus release-note
   # maintenance commits, which otherwise make this heuristic chase its own fixes.
   COMMITS_SINCE=$(git log ${LAST_TAG}..HEAD --no-merges --format="%s" | awk '!/^(docs\(changelog\)|chore\(release\):)/ { count++ } END { print count + 0 }')
-
-  # Count CHANGELOG entries in [Unreleased] section.
-  # NOTE: a range-pattern awk (/start/,/end/) collapses to the single
-  # matching line when start and end match the SAME line — and "##
-  # [Unreleased]" matches both "/## \[Unreleased\]/" and "/## \[/". Use an
-  # explicit flag instead so the range spans past the heading line itself.
-  CHANGELOG_ENTRIES=$(awk '/^## \[Unreleased\]/{f=1;next} /^## \[/{f=0} f' CHANGELOG.md | grep -cE "^- " || echo "0")
 
   echo "Counted commits since $LAST_TAG: $COMMITS_SINCE"
   echo "(excluding docs(changelog) and chore(release) maintenance commits)"
