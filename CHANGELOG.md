@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-09
+
 ### Added
 
 - `map-debug --verify-fix` runs the same test and input on the original and fixed revisions. It confirms the fix when the original reproduces the reported symptom and the fix returns the expected result. The report includes each available observation and explains any missing result. (#784)
