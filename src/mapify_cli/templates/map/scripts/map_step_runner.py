@@ -9475,9 +9475,11 @@ def _review_target_observation(
                 break
         bases = {default[2]} if default else set()
         anchor: list[Any] = ["default", default]
+        ref_inputs = [default[:2]]
         if "base_ref" in binding:
             base, tip = _review_explicit_base(binding["base_ref"])
             anchor.append(["explicit", binding["base_ref"], tip, base])
+            ref_inputs.append([binding["base_ref"], tip])
             bases.add(base)
         elif not default:
             return {"signature": None, "reason": "review_base_unavailable"}
@@ -9503,14 +9505,21 @@ def _review_target_observation(
         policy_names = _review_policy_names(include_verification_summary=include_verification_summary)
         watched = sorted({*names, *policy_names, *git_files, *(str(path) for path in outside)})
         digest = hashlib.sha256(json.dumps([REVIEW_TARGET_CACHE_SCHEMA, os.getcwd(), head, anchor, _review_embedded_rules()]).encode())
+        policy_tokens = []
         for name in watched:
             if name in links:
                 continue  # The child identity and relevant membership replace noisy checkout-directory stats.
-            digest.update(json.dumps([name, _review_stat_token(name, now_ns)]).encode())
+            token = [name, _review_stat_token(name, now_ns)]
+            digest.update(json.dumps(token).encode())
+            if name in policy_names:
+                policy_tokens.append(token)
         if _review_observation_graph(root, bases | {head})[2] != graph:
             raise _ReviewObservationUnavailable("submodule_observation_changed")
         digest.update(json.dumps([identity, graph, children]).encode())
-        return {"signature": digest.hexdigest(), "reason": "observed"}
+        # Attribution is separate from the opaque freshness signature and carries no authority.
+        classifiers = {key: hashlib.sha256(json.dumps(value).encode()).hexdigest()
+                       for key, value in (("refs", ref_inputs), ("policy", policy_tokens))}
+        return {"signature": digest.hexdigest(), "reason": "observed", "classifiers": classifiers}
     except _ReviewObservationUnavailable as exc:
         return {"signature": None, "reason": str(exc)}
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
@@ -9539,6 +9548,54 @@ def _review_target_cache_path(
 def _review_target(
     binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
 ) -> dict[str, Any]:
+    """Report one best-effort, lookup-local diagnostic without changing review evidence."""
+    enabled = os.environ.get("MAP_REVIEW_CACHE_DIAGNOSTICS") == "1"
+    started = time.monotonic() if enabled else 0.0
+    diagnostic = {"outcome": "unverified", "reason": "review_inputs_unavailable", "full_recomputations": 0}
+    try:
+        return _review_target_lookup(binding, include_verification_summary=include_verification_summary,
+                                     diagnostic=diagnostic)
+    finally:
+        if enabled:
+            elapsed = (time.monotonic() - started) * 1000
+            event = {"schema": "review_target_cache_diagnostic.v1", **diagnostic,
+                     "elapsed_ms": max(0.0, elapsed) if math.isfinite(elapsed) else 0.0}
+            try:
+                sys.stderr.write(json.dumps(event) + "\n")
+            except Exception:  # noqa: BLE001, S110 - diagnostic sinks cannot replace lookup results/errors.
+                pass  # A broken diagnostic sink must preserve the lookup result or original exception.
+
+
+def _review_cache_reason(reason: Any) -> str:
+    """Only fixed categories may cross the diagnostic boundary, including on failure."""
+    allowed = {
+        "submodule_input_missing", "submodule_input_unreadable", "submodule_git_unavailable",
+        "submodule_layout_unsupported", "submodule_checkout_replaced", "submodule_gitfile_invalid",
+        "submodule_cycle", "submodule_path_unsupported", "submodule_unmerged",
+        "submodule_metadata_unsupported", "submodule_promisor_unsupported", "submodule_observation_changed",
+        "review_inputs_unavailable", "review_base_unavailable", "explicit_base_unavailable",
+        "review_fsmonitor_unsupported", "review_observation_changed",
+    }
+    return reason if isinstance(reason, str) and reason in allowed else "review_inputs_unavailable"
+
+
+def _review_cache_invalidation(cached: dict[str, Any], observation: dict[str, Any]) -> str:
+    old, new = cached.get("classifiers"), observation.get("classifiers")
+    if (not isinstance(old, dict) or not isinstance(new, dict)
+            or any(not isinstance(old.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", old[key])
+                   for key in ("refs", "policy"))):
+        return "review_observation_changed"
+    if old["refs"] != new["refs"]:
+        return "ref_changed"
+    if old["policy"] != new["policy"]:
+        return "policy_changed"
+    return "source_changed"
+
+
+def _review_target_lookup(
+    binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
+    diagnostic: dict[str, Any],
+) -> dict[str, Any]:
     """Fence cache reads, computation and atomic publication with consistent observations."""
     binding = {} if binding is None else binding
     # Keep aging out of the racy window from looking like drift within one lookup.
@@ -9554,33 +9611,56 @@ def _review_target(
     path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
     if before["signature"] is not None:
         cached_target = None
+        diagnostic.update(outcome="miss", reason="cache_missing")
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
             if _review_target_cache_valid(cached, before["signature"]):
                 cached_target = cached["target"]
-        except (OSError, ValueError, RecursionError):
+            elif isinstance(cached, dict) and cached.get("schema") != REVIEW_TARGET_CACHE_SCHEMA:
+                diagnostic["reason"] = "cache_incompatible"
+            elif (isinstance(cached, dict) and isinstance(cached.get("signature"), str)
+                  and _review_target_cache_valid(cached, cached["signature"])):
+                diagnostic.update(outcome="invalidation", reason=_review_cache_invalidation(cached, before))
+            else:
+                diagnostic["reason"] = "cache_corrupt"
+        except FileNotFoundError:
             pass
+        except OSError:
+            diagnostic["reason"] = "cache_unreadable"
+        except (ValueError, RecursionError):
+            diagnostic["reason"] = "cache_corrupt"
         if cached_target is not None:
             after = observe()
             if after == before:
+                diagnostic.update(outcome="hit", reason="cache_hit")
                 return cached_target
+            diagnostic.update(outcome="invalidation", reason="review_observation_changed")
             before = after
     target: dict[str, Any] = {}
     after = before
     # Git can refresh its index during computation. Retry once, never return the last mixed calculation.
     for _ in range(2):
+        diagnostic["full_recomputations"] += 1
+        # An exception from the authoritative computation is still a terminal unverified lookup.
+        outcome, reason = diagnostic["outcome"], diagnostic["reason"]
+        diagnostic.update(outcome="unverified", reason="review_inputs_unavailable")
         target = _review_target_compute(binding, include_verification_summary=include_verification_summary)
+        diagnostic.update(outcome=outcome, reason=reason)
         after = observe()
         if after == before:
             if after["signature"] is None:
                 if initially_unavailable:
+                    diagnostic.update(outcome="fallback", reason=_review_cache_reason(after["reason"]))
+                    if "head" not in target and after["reason"] in {"review_inputs_unavailable", "review_base_unavailable"}:
+                        diagnostic["outcome"] = "unverified"
                     return target  # Stable unsupported layouts retain authoritative fresh-compute semantics.
                 break
             if "head" in target:
                 try:
                     path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    envelope = {"schema": REVIEW_TARGET_CACHE_SCHEMA, "signature": after["signature"], "target": target}
+                    envelope = {"schema": REVIEW_TARGET_CACHE_SCHEMA, "signature": after["signature"], "target": target,
+                                "classifiers": after.get("classifiers")}
                     envelope["payload_checksum"] = _review_target_cache_checksum(envelope)
                     atomic_write_text(path, json.dumps(envelope))
                 except (OSError, TypeError, ValueError):
@@ -9590,12 +9670,15 @@ def _review_target(
                     before = published
                     initially_unavailable = False
                     continue
+            if "head" not in target:
+                diagnostic.update(outcome="unverified", reason=_review_cache_reason(target.get("unverified_reason")))
             return target
         initially_unavailable = False
         if after["signature"] is None:
             break
         before = after
     reason = after["reason"] if after["signature"] is None else "review_observation_changed"
+    diagnostic.update(outcome="unverified", reason=_review_cache_reason(reason))
     if "base_ref" in binding:
         raise ValueError(f"Cannot verify explicit review target: {reason}")
     return {"reusable": False, "unverified_reason": reason,

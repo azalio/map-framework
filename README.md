@@ -198,6 +198,8 @@ For stacked PRs, use `/map-review --base-ref runtime` (Codex: `$map-review --bas
 
 A guessed dependency path outside the admitted review inventory returns a recoverable diagnostic with bounded, permitted path suggestions. Retry a suggested path through the same runner; this neither expands access nor permits live repository discovery. Actual access restrictions and stale snapshots still fail closed.
 
+Review snapshot caching supports initialized submodules, including nested and dirty checkouts. Dirty targets retain `reusable=false`; child observation does not add child sources to the parent review inventory. Unobservable or unsupported layouts recompute conservatively. Export `MAP_REVIEW_CACHE_DIAGNOSTICS=1` before starting the workflow to receive one safe `review_target_cache_diagnostic.v1` JSON event on stderr per target lookup, with its decision, reason, actual full-computation count and monotonic elapsed milliseconds. Other values are silent. The cache is disposable runner-owned optimization data, separate from review receipts. The 90% speedup target remains advisory; live reader acceptance (AC-5) remains explicitly unproven. See [cache diagnostics and recovery](docs/USAGE.md#review-snapshot-cache).
+
 Reviewer output validation requires registered role names; unknown agent kinds are rejected rather than checked without a schema.
 
 Implementation completion does not imply review completion: edit reminders preserve pending admitted review rounds rather than suggesting a new run.
