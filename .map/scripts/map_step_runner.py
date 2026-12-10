@@ -9250,7 +9250,7 @@ def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
     return _review_admitted_row(branch).get("binding", {})
 
 
-REVIEW_TARGET_CACHE_SCHEMA = "review_target_cache.v1"
+REVIEW_TARGET_CACHE_SCHEMA = "review_target_cache.v2"
 # Intent: a file touched this recently may change again inside one timestamp tick, so its bytes join the signature.
 _REVIEW_RACY_NS = 10_000_000_000
 
@@ -9449,6 +9449,7 @@ def _review_observe_submodule(root: Path, revisions: set[str], seen: set[str], n
 
 def _review_target_observation(
     binding: dict[str, Any], *, include_verification_summary: bool = True,
+    observation_time_ns: int | None = None,
 ) -> dict[str, Any]:
     """Cheap digest of every signal the target reads: refs, HEAD, index, git config and stat of watched files.
 
@@ -9456,7 +9457,7 @@ def _review_target_observation(
     observation. Unavailable inputs carry a stable reason and require fresh computation.
     """
     try:
-        now_ns = time.time_ns()
+        now_ns = time.time_ns() if observation_time_ns is None else observation_time_ns
         root = Path.cwd().resolve()
         _review_observation_local_objects(root)
         monitor = _review_observation_git(root, "config", "--get", "core.fsmonitor", missing_ok=True).strip().lower()
@@ -9482,6 +9483,11 @@ def _review_target_observation(
             return {"signature": None, "reason": "review_base_unavailable"}
         links, _, graph = _review_observation_graph(root, bases | {head})
         gitdir = os.fsdecode(_review_observation_git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n"))
+        common = root / os.fsdecode(_review_observation_git(root, "rev-parse", "--git-common-dir").removesuffix(b"\n"))
+        # Directory identity ignores cache writes while fencing same-address checkout/admin replacement.
+        identity = [[str(path.resolve()), _review_observation_token(path, now_ns, required=True, identity=True)]
+                    for path in (root, Path(gitdir), common)]
+        identity.append([str(Path(__file__).resolve()), hashlib.sha256(Path(__file__).read_bytes()).hexdigest()])
         children = [[name, sorted(revisions), _review_observe_submodule(root / name, revisions, {gitdir}, now_ns)]
                     for name, revisions in sorted(links.items())]
         names: set[str] = set()
@@ -9503,7 +9509,7 @@ def _review_target_observation(
             digest.update(json.dumps([name, _review_stat_token(name, now_ns)]).encode())
         if _review_observation_graph(root, bases | {head})[2] != graph:
             raise _ReviewObservationUnavailable("submodule_observation_changed")
-        digest.update(json.dumps([graph, children]).encode())
+        digest.update(json.dumps([identity, graph, children]).encode())
         return {"signature": digest.hexdigest(), "reason": "observed"}
     except _ReviewObservationUnavailable as exc:
         return {"signature": None, "reason": str(exc)}
@@ -9533,42 +9539,99 @@ def _review_target_cache_path(
 def _review_target(
     binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
 ) -> dict[str, Any]:
-    """Return the review target, reusing a cached one only for an identical cheap-signal observation.
-
-    Staleness detection is unchanged: the signature covers HEAD, the default/explicit base refs, the index and
-    git config files, and the stat identity (plus bytes for recently touched files) of every file the full
-    computation reads. Any difference recomputes. Unverifiable targets and failures are never cached.
-    """
+    """Fence cache reads, computation and atomic publication with consistent observations."""
     binding = {} if binding is None else binding
-    signature = _review_target_signature(binding, include_verification_summary=include_verification_summary)
-    if signature is None:
-        return _review_target_compute(binding, include_verification_summary=include_verification_summary)
+    # Keep aging out of the racy window from looking like drift within one lookup.
+    # Later writes still hash: their ctime is newer than this cutoff (including restored/future mtimes).
+    observation_time_ns = time.time_ns()
+
+    def observe() -> dict[str, Any]:
+        return _review_target_observation(binding, include_verification_summary=include_verification_summary,
+                                          observation_time_ns=observation_time_ns)
+
+    before = observe()
+    initially_unavailable = before["signature"] is None and before["reason"] != "submodule_observation_changed"
     path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
-    try:
-        cached = json.loads(path.read_text(encoding="utf-8"))
-        if (isinstance(cached, dict) and cached.get("schema") == REVIEW_TARGET_CACHE_SCHEMA
-                and cached.get("signature") == signature and isinstance(cached.get("target"), dict)):
-            return cached["target"]
-    except (OSError, ValueError):
-        pass
+    if before["signature"] is not None:
+        cached_target = None
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if _review_target_cache_valid(cached, before["signature"]):
+                cached_target = cached["target"]
+        except (OSError, ValueError, RecursionError):
+            pass
+        if cached_target is not None:
+            after = observe()
+            if after == before:
+                return cached_target
+            before = after
     target: dict[str, Any] = {}
-    # Intent: git may refresh the index while computing; retry once so such a self-inflicted change is not cached stale.
+    after = before
+    # Git can refresh its index during computation. Retry once, never return the last mixed calculation.
     for _ in range(2):
         target = _review_target_compute(binding, include_verification_summary=include_verification_summary)
-        after = _review_target_signature(binding, include_verification_summary=include_verification_summary)
-        if after is not None and after == signature:
+        after = observe()
+        if after == before:
+            if after["signature"] is None:
+                if initially_unavailable:
+                    return target  # Stable unsupported layouts retain authoritative fresh-compute semantics.
+                break
             if "head" in target:
                 try:
+                    path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write_text(path, json.dumps({"schema": REVIEW_TARGET_CACHE_SCHEMA,
-                                                        "signature": signature, "target": target}))
+                    envelope = {"schema": REVIEW_TARGET_CACHE_SCHEMA, "signature": after["signature"], "target": target}
+                    envelope["payload_checksum"] = _review_target_cache_checksum(envelope)
+                    atomic_write_text(path, json.dumps(envelope))
                 except (OSError, TypeError, ValueError):
                     pass  # Intent: the cache is an optimization; a failed write must never fail a review.
+                published = observe()
+                if published != after:
+                    before = published
+                    initially_unavailable = False
+                    continue
+            return target
+        initially_unavailable = False
+        if after["signature"] is None:
             break
-        if after is None:
-            break
-        signature = after
-    return target
+        before = after
+    reason = after["reason"] if after["signature"] is None else "review_observation_changed"
+    if "base_ref" in binding:
+        raise ValueError(f"Cannot verify explicit review target: {reason}")
+    return {"reusable": False, "unverified_reason": reason,
+            "trusted_policy": target["trusted_policy"], "security_gate_policy": target["security_gate_policy"]}
+
+
+def _review_target_cache_checksum(envelope: dict[str, Any]) -> str:
+    body = {key: value for key, value in envelope.items() if key != "payload_checksum"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def _review_target_cache_valid(envelope: Any, signature: str) -> bool:
+    """Integrity detects accidental corruption; it grants no authority against same-user resealing."""
+    if (not isinstance(envelope, dict) or envelope.get("schema") != REVIEW_TARGET_CACHE_SCHEMA
+            or envelope.get("signature") != signature
+            or envelope.get("payload_checksum") != _review_target_cache_checksum(envelope)):
+        return False
+    target = envelope.get("target")
+    if not isinstance(target, dict) or not all(isinstance(target.get(key), dict)
+                                            for key in ("trusted_policy", "shadow_risk", "security_gate_policy")):
+        return False
+    policy, shadow, security = (target[key] for key in ("trusted_policy", "shadow_risk", "security_gate_policy"))
+    return (all(isinstance(target.get(key), str) for key in ("head", "base", "base_ref", "base_tip"))
+            and all(isinstance(target.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", target[key])
+                    for key in ("local_digest", "diff_digest", "policy_hash"))
+            and all(isinstance(target.get(key), list) and all(isinstance(name, str) for name in target[key])
+                    for key in ("required_files", "context_files"))
+            and all(isinstance(target.get(key), bool) for key in ("reusable", "conflicts"))
+            and all(isinstance(policy.get(key), str) for key in ("status", "ref", "revision", "hash"))
+            and isinstance(policy.get("files"), list)
+            and all(isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("path", "blob", "content"))
+                    for item in policy["files"])
+            and all(isinstance(shadow.get(key), str) for key in ("mode", "tier"))
+            and all(isinstance(shadow.get(key), bool) for key in ("uncertain", "relaxation_authorized"))
+            and isinstance(shadow.get("reasons"), list) and all(isinstance(item, str) for item in shadow["reasons"])
+            and all(isinstance(security.get(key), str) for key in ("mode", "source", "revision")))
 
 
 def _review_target_compute(
@@ -12029,6 +12092,8 @@ def capture_review_output(
         candidate_errors = _review_candidate_declaration_errors(data)
         if candidate_errors:
             raise ValueError("Invalid candidate declaration: " + "; ".join(candidate_errors))
+    if not _review_binding_current(row):
+        raise ValueError("Review snapshot or policy changed before capture publication")
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
