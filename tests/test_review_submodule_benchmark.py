@@ -1,0 +1,312 @@
+"""Independent public report contract for the measured, model-free paired study."""
+
+import copy
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import platform
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from mapify_cli.delivery.managed_file_copier import extract_metadata
+from tests.test_review_submodule_delivery import private_environment
+
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = ROOT / "tests/review_submodule_benchmark.py"
+BASELINE = "cdf8eed534e8880b6f69ffec27af32ed3193fb14"
+OPERATIONS = {"status", "serve", "ack", "capture"}
+LIFETIMES = {"persistent", "fresh"}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def git(root, env, *args):
+    return subprocess.check_output(["git", *args], cwd=root, env=env).decode().strip()
+
+
+def inventory(root, env):
+    """Hash actual tracked bytes and gitlink IDs, without reporting source contents."""
+    entries = []
+    for line in git(root, env, "ls-files", "--stage").splitlines():
+        header, name = line.split("\t", 1)
+        mode, oid, stage = header.split()
+        assert stage == "0", "benchmark fixture must have no unmerged entries"
+        path = root / name
+        content = (oid if mode == "160000" else hashlib.sha256(
+            os.readlink(path).encode() if path.is_symlink() else path.read_bytes()).hexdigest())
+        entries.append([mode, name, content])
+    return entries
+
+
+def harness_api():
+    assert HARNESS.is_file(), "required paired benchmark harness is not implemented"
+    spec = importlib.util.spec_from_file_location("review_submodule_benchmark", HARNESS)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def study(tmp_path_factory):
+    work = tmp_path_factory.mktemp("paired-validation")
+    output = ROOT / ".map/main/review-submodule-benchmark" / (
+        hashlib.sha256(os.fsencode(work)).hexdigest() + ".json")
+    env = private_environment(work / "controller")
+    # Missing implementation is an intentional assertion in each test body, never
+    # a collection/import/fixture failure disguised as a product RED.
+    if not HARNESS.is_file():
+        return None, output, work, env
+    result = subprocess.run(
+        [sys.executable, str(HARNESS), "run", "--baseline", BASELINE,
+         "--work-root", str(work), "--output", str(output), "--samples", "2"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=3300, check=False,
+    )
+    return result, output, work, env
+
+
+def observed(study):
+    result, output, work, env = study
+    assert HARNESS.is_file(), "required paired benchmark harness is not implemented"
+    assert result is not None and result.returncode == 0, (
+        "benchmark setup/execution failure is not a measured assertion outcome", result)
+    witness = json.loads(result.stdout)
+    raw = output.read_bytes()
+    assert witness["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert witness["report"] == json.loads(raw)
+    api = harness_api()
+    assert api.read_report(output, expected_sha256=witness["sha256"]) == witness["report"]
+    api.validate_report(witness["report"])
+    witness["execution"] = {
+        "pytest_worker": os.environ.get("PYTEST_XDIST_WORKER", "master"),
+        "work_root": str(work), "output": str(output),
+        "scope": "one worker-local module fixture study",
+        "timed_cases": witness["report"]["executed_cases"],
+    }
+    return witness, output, work, env
+
+
+def test_paired_validation_benchmark(study, capsys):
+    witness, _, work, env = observed(study)
+    report = witness["report"]
+    assert report["schema_version"] == 1
+    assert report["scope"] == "model-free public validation replay; setup and inference excluded"
+    assert report["samples_per_group"] == 2
+    assert report["executed_cases"] == 32
+    assert report["environment"]["python"] == sys.version
+    assert report["environment"]["git"] == git(ROOT, env, "--version")
+    assert report["environment"]["os"] == platform.platform()
+    assert report["environment"]["machine"] == platform.machine()
+    assert report["environment"]["filesystem_device"] == work.stat().st_dev
+    assert report["harness_sha256"] == hashlib.sha256(HARNESS.read_bytes()).hexdigest()
+    assert report["revisions"] == {"baseline": BASELINE, "candidate": git(ROOT, env, "rev-parse", "HEAD")}
+    assert report["limits"] == {"native_reader_proven": False, "original_project_proven": False,
+                                "latency_reduction_target_percent": 90, "target_is_advisory": True}
+    assert report["counter_scope"] == "worker subprocess.Popen launches; full target computations; timed operation only"
+    assert report["result_projection"] == "operation/status/required_files/context_files_count; ephemeral IDs excluded"
+    material = []
+    for variant in ("baseline", "candidate"):
+        fixture = report["fixtures"][variant]
+        parent = Path(fixture["root"])
+        assert parent.is_relative_to(work) and parent.stat().st_dev == work.stat().st_dev
+        entries = inventory(parent, env)
+        links = [name for mode, name, _ in entries if mode == "160000"]
+        assert len(entries) == fixture["context_files_count"] == 10850
+        assert len(links) == fixture["initialized_submodules"] == 26
+        assert len(entries) - len(links) == fixture["parent_regular_count"] == 10824
+        assert all((parent / name / ".git").exists() for name in links)
+        changed = git(parent, env, "diff", "--name-only", "main").splitlines()
+        assert fixture["required_files"] == changed == [f"code/f{i:04}.txt" for i in range(82)]
+        assert fixture["context_files_sha256"] == digest(sorted(entry[1] for entry in entries))
+        children = {name: inventory(parent / name, env) for name in links}
+        assert fixture["child_inventory_counts"] == {name: len(items) for name, items in children.items()}
+        assert all(len(items) >= 1 for items in children.values())
+        assert fixture["nested_inventory_counts"] == {}  # This study has no nested fixture.
+        actual = {"parent": entries, "children": children, "nested": {}}
+        assert fixture["material_sha256"] == digest(actual)
+        material.append(actual)
+        runtime = Path(report["runtimes"][variant]["path"])
+        assert runtime == parent / ".map/scripts/map_step_runner.py"
+        runtime_sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
+        assert report["runtimes"][variant]["sha256"] == runtime_sha
+        source = (subprocess.check_output(["git", "show", f"{BASELINE}:src/mapify_cli/templates/map/scripts/map_step_runner.py"],
+                                         cwd=ROOT, env=env) if variant == "baseline" else
+                  (ROOT / "src/mapify_cli/templates/map/scripts/map_step_runner.py").read_bytes())
+        metadata, payload = extract_metadata(runtime.read_text(), ".py")
+        assert metadata and metadata["generated_by"] == "mapify-cli"
+        assert payload.encode() == source
+        assert report["runtimes"][variant]["template_sha256"] == hashlib.sha256(source).hexdigest()
+        warmup = report["warmup"][variant]
+        assert warmup["lookups"] >= 2 and warmup["elapsed_ms"] >= 0
+        assert warmup["full_computations"] >= 0 and warmup["racy_window_modified"] is False
+    assert material[0] == material[1], "equal counts do not establish equal benchmark material"
+    # Canonical proof runs capture this actual body and digest even with pytest's
+    # normal successful-test capture enabled. A path alone is not evidence.
+    with capsys.disabled():
+        print("\nPAIRED_VALIDATION_WITNESS=" + json.dumps(witness, sort_keys=True), flush=True)
+
+
+def assert_distributions(report):
+    groups = report["groups"]
+    keys = [(g["variant"], g["lifetime"], g["operation"]) for g in groups]
+    assert len(keys) == len(set(keys)) == 16
+    assert set(keys) == {(v, life, op) for v in ("baseline", "candidate")
+                         for life in LIFETIMES for op in OPERATIONS}
+    expected_status = {"status": "context_ready", "serve": "context_file", "ack": "context_ready", "capture": "success"}
+    order = []
+    for group in groups:
+        samples = group["samples"]
+        assert len(samples) == group["sample_count"] == 2
+        times = []
+        for sample in samples:
+            assert isinstance(sample["elapsed_ms"], (float, int)) and not isinstance(sample["elapsed_ms"], bool)
+            assert math.isfinite(sample["elapsed_ms"]) and sample["elapsed_ms"] > 0
+            times.append(sample["elapsed_ms"])
+            for counter in ("subprocesses", "full_computations", "errors"):
+                assert type(sample[counter]) is int and sample[counter] >= 0
+            assert sample["errors"] == 0
+            assert sample["worker_pid"] > 0
+            assert sample["target_sha256"] == sample["fresh_target_sha256"]
+            assert len(sample["target_sha256"]) == 64
+            expected = {"operation": group["operation"], "status": expected_status[group["operation"]],
+                        "required_files": report["fixtures"][group["variant"]]["required_files"],
+                        "context_files_count": 10850}
+            assert sample["result"] == expected
+            assert sample["result"] == group["expected"]
+            if group["variant"] == "candidate":
+                assert sample["full_computations"] == 0
+            else:
+                assert sample["full_computations"] > 0
+            order.append((sample["sequence"], group["variant"]))
+        assert group["median_ms"] == pytest.approx(statistics.median(times))
+        assert group["p95_ms"] == pytest.approx(sorted(times)[math.ceil(.95 * len(times)) - 1])
+        assert group["p95_method"] == "nearest-rank"
+        pids = {sample["worker_pid"] for sample in samples}
+        assert len(pids) == (1 if group["lifetime"] == "persistent" else len(samples))
+    sequence = sorted(order)
+    assert [index for index, _ in sequence] == list(range(32))
+    assert [variant for _, variant in sequence] == ["baseline", "candidate"] * 16
+    assert report["executed_cases"] == sum(len(g["samples"]) for g in groups) == 32
+    for life in LIFETIMES:
+        for op in OPERATIONS:
+            pair = {g["variant"]: g for g in groups if g["lifetime"] == life and g["operation"] == op}
+            assert pair["baseline"]["expected"] == pair["candidate"]["expected"]
+            speedup = report["comparisons"][life][op]
+            baseline_ms, candidate_ms = pair["baseline"]["median_ms"], pair["candidate"]["median_ms"]
+            assert speedup["ratio"] == pytest.approx(baseline_ms / candidate_ms)
+            assert speedup["reduction_percent"] == pytest.approx(100 * (1 - candidate_ms / baseline_ms))
+            confirmed = max(s["elapsed_ms"] for s in pair["candidate"]["samples"]) < min(
+                s["elapsed_ms"] for s in pair["baseline"]["samples"])
+            assert speedup["strict_separation_confirmed"] is confirmed
+
+
+def test_benchmark_result_contract(study, tmp_path):
+    witness, _, _, _ = observed(study)
+    report = witness["report"]
+    assert_distributions(report)
+    api = harness_api()
+    # All mutations are deliberately invalid unit inputs, never measurements.
+    invalid = []
+    for field in ("environment", "warmup", "runtimes", "limits"):
+        value = copy.deepcopy(report)
+        del value[field]
+        invalid.append(value)
+    value = copy.deepcopy(report)
+    value["executed_cases"] = 0
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["groups"][0]["samples"][0]["result"]["status"] = "wrong"
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["groups"][0]["samples"][0]["fresh_target_sha256"] = "0" * 64
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["groups"][0]["median_ms"] += 1
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["groups"][0]["p95_ms"] += 1
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["fixtures"]["candidate"]["context_files_count"] = 26
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["groups"][0]["samples"] = []
+    invalid.append(value)
+    for variant in ("baseline", "candidate"):
+        fixture = report["fixtures"][variant]
+        for field in ("root", "context_files_sha256", "child_inventory_counts",
+                      "nested_inventory_counts", "material_sha256"):
+            value = copy.deepcopy(report)
+            del value["fixtures"][variant][field]
+            invalid.append(value)
+        first_child = next(iter(fixture["child_inventory_counts"]))
+        for field, malformed in (
+            ("root", None), ("root", ""),
+            ("context_files_sha256", None), ("context_files_sha256", "g" * 64),
+            ("material_sha256", None), ("material_sha256", "g" * 64),
+            ("child_inventory_counts", []),
+            ("child_inventory_counts", {**fixture["child_inventory_counts"], first_child: True}),
+            ("nested_inventory_counts", []),
+            ("nested_inventory_counts", {"invented/nested": 1}),
+        ):
+            value = copy.deepcopy(report)
+            value["fixtures"][variant][field] = malformed
+            invalid.append(value)
+    for field in ("context_files_sha256", "material_sha256"):
+        value = copy.deepcopy(report)
+        for variant in ("baseline", "candidate"):
+            value["fixtures"][variant][field] = "g" * 64
+        invalid.append(value)
+    value = copy.deepcopy(report)
+    value["fixtures"]["candidate"]["material_sha256"] = (
+        "0" * 64 if report["fixtures"]["baseline"]["material_sha256"] != "0" * 64 else "1" * 64)
+    invalid.append(value)
+    for value in invalid:
+        with pytest.raises(ValueError):
+            api.validate_report(value)
+    derived = tmp_path / "derived-report.json"
+    derived.write_text(json.dumps(report))
+    derived_sha = hashlib.sha256(derived.read_bytes()).hexdigest()
+    assert api.read_report(derived, expected_sha256=derived_sha) == report
+    damaged = copy.deepcopy(report)
+    damaged["executed_cases"] = 0
+    derived.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError):
+        api.read_report(derived, expected_sha256=derived_sha)
+
+
+def test_baseline_failure_and_fallback_controls(study):
+    witness, _, _, _ = observed(study)
+    report = witness["report"]
+    controls = report["controls"]
+    baseline = controls["baseline_warm_zero_contract"]
+    assert baseline["outcome"] == "assertion_failure" and baseline["exception"] == "AssertionError"
+    assert baseline["full_computations"] > 0 and baseline["executed_lookups"] >= 2
+    assert "full_computations" in baseline["message"]
+    current = controls["candidate_warm_zero_contract"]
+    assert current["outcome"] == "passed" and current["full_computations"] == 0
+    assert current["executed_lookups"] >= 2
+    setup = controls["setup_failure"]
+    assert setup["outcome"] == "setup_error" and setup["returncode"] != 0
+    assert setup["executed_cases"] == 0 and setup["exception"] != "AssertionError"
+    for name in ("unobservable_fallback", "old_runtime_rollback"):
+        control = controls[name]
+        assert control["status"] == "context_ready" and control["full_computations"] > 0
+        assert control["target_sha256"] == control["fresh_target_sha256"]
+        assert len(control["target_sha256"]) == 64
+        assert set(control["before"]) == {"admitted", "ledger", "cache"}
+        assert set(control["after"]) == set(control["before"])
+        for field in ("admitted", "ledger"):
+            assert control["before"][field] == control["after"][field]
+        assert all(len(sha) == 64 for image in (control["before"], control["after"]) for sha in image.values())
+        assert control["manual_state_edits"] == []
+    assert controls["old_runtime_rollback"]["runtime_template_sha256"] == report["runtimes"]["baseline"]["template_sha256"]
