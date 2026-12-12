@@ -283,14 +283,16 @@ class TestSc8SnakeCaseAliases:
         _write_config(tmp_path, "scale_auto: false\n")
         assert _run(1, 10, tmp_path)["auto_enabled"] is False
 
-    def test_dotted_takes_precedence_over_snake(self, tmp_path: Path):
-        # Both forms present: dotted wins (written first, snake is not applied)
-        _write_config(
-            tmp_path,
-            "scale.thresholds.trivial.max_files: 2\nscale_trivial_max_files: 10\n"
-        )
-        # With max_files=2 (from dotted), files=3 must be "small", not "trivial"
-        assert _run(3, 10, tmp_path)["bracket"] == "small"
+    @pytest.mark.parametrize("reverse", [True, False])
+    def test_scale_thresholds_match_project_config(self, tmp_path: Path, reverse: bool):
+        from mapify_cli.config.project_config import load_map_config
+
+        keys = ["scale.thresholds.trivial.max_files: 2", "scale_trivial_max_files: 10"]
+        _write_config(tmp_path, "\n".join(reversed(keys) if reverse else keys))
+        limit = load_map_config(tmp_path).scale_trivial_max_files
+        assert limit == 10
+        assert _run(limit, 10, tmp_path)["bracket"] == "trivial"
+        assert _run(limit + 1, 10, tmp_path)["bracket"] == "medium"
 
 
 # ---------------------------------------------------------------------------
