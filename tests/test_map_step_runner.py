@@ -2162,6 +2162,8 @@ def _route_cli(branch_workspace, *args):
         (["--low-risk-scope", "1", "5"], "other:\n  scale_auto: false\nscale.auto: true", "map-fast"),
         (["--low-risk-scope", "1", "5"], 'notes: |\n  "scale.auto": false', "map-fast"),
         (["--low-risk-scope", "1", "5"], '---\n  "scale.auto": false\n  other:\n    scale_auto: true', "map-plan"),
+        (["--low-risk-scope", "1", "5"], "--- # project: configuration\n  scale.auto: false", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "\ufeff--- # project: limits\n  scale_trivial_max_lines: 4", "map-plan"),
         (["--low-risk-scope", "1", "5"], 'other:\n  "scale_trivial_max_lines": 1', "map-fast"),
         (["--low-risk-scope", "1", "5"], "scale.auto: off", "map-plan"),
         (["--low-risk-scope", "1", "5"], "scale.auto: true", "map-fast"),

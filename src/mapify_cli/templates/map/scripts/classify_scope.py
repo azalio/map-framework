@@ -75,7 +75,7 @@ def _read_config(project_dir: Path) -> dict[str, str]:
     if not config_path.is_file():
         return {}
     try:
-        lines = config_path.read_text(encoding="utf-8").splitlines()
+        lines = config_path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return {}
     values: dict[str, str] = {}
@@ -83,6 +83,8 @@ def _read_config(project_dir: Path) -> dict[str, str]:
     for raw in lines:
         line = raw.lstrip()
         if not line or line.startswith(("#", "%")) or ":" not in line:
+            continue
+        if line.partition("#")[0].rstrip() in {"---", "..."}:
             continue
         # The first mapping entry establishes the root column. Ignore child
         # mappings and block scalar contents before normalizing keys or aliases.
