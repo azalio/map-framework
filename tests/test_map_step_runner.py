@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import types
@@ -73,6 +74,7 @@ def branch_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / ".map" / branch
     workspace.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
     monkeypatch.setattr(map_step_runner, "get_branch_name", lambda: branch)
     return workspace
 
@@ -1959,7 +1961,10 @@ def test_select_route_tier4_trivial_bracket_yields_map_fast(branch_workspace):
 
     assert route == "map-fast"
     entry = next(e for e in evidence if e["signal"] == "classify_scope.classify")
-    assert entry["value"] == {"estimated": True, "bracket": "trivial"}
+    assert entry["value"] == {
+        "estimated": True, "bracket": "trivial", "auto_enabled": True,
+        "estimated_files": 1, "estimated_lines": 10,
+    }
 
 
 def test_select_route_tier4_unavailable_estimate_is_recorded_and_skipped(branch_workspace):
@@ -2127,6 +2132,135 @@ def test_select_route_task_text_sanctioned_exception_drives_tier3_verdict(branch
 
 def _read_auto_route_artifact(branch_workspace: Path) -> dict[str, object]:
     return json.loads((branch_workspace / "auto-route.json").read_text(encoding="utf-8"))
+
+
+def _route_cli(branch_workspace, *args):
+    return subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_PATH / "map_step_runner.py"),
+            "route_task", "Correct the export help text", "--branch", branch_workspace.name,
+            *args,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "config", "expected"),
+    [
+        ([], "", "map-plan"),
+        (["--low-risk-scope", "3", "50"], "", "map-fast"),
+        (["--low-risk-scope", "4", "50"], "", "map-plan"),
+        (["--low-risk-scope", "3", "51"], "", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "scale.auto: false", "map-plan"),
+        (["--low-risk-scope", "1", "5"], '"scale.auto": false', "map-plan"),
+        (["--low-risk-scope", "1", "5"], "'scale_auto': off", "map-plan"),
+        (["--low-risk-scope", "1", "5"], '"scale.thresholds.trivial.max_lines": 4', "map-plan"),
+        (["--low-risk-scope", "1", "5"], 'scale.auto: false\nother:\n  "scale.auto": true', "map-plan"),
+        (["--low-risk-scope", "1", "5"], "other:\n  scale_auto: false\nscale.auto: true", "map-fast"),
+        (["--low-risk-scope", "1", "5"], 'notes: |\n  "scale.auto": false', "map-fast"),
+        (["--low-risk-scope", "1", "5"], '---\n  "scale.auto": false\n  other:\n    scale_auto: true', "map-plan"),
+        (["--low-risk-scope", "1", "5"], "--- # project: configuration\n  scale.auto: false", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "\ufeff--- # project: limits\n  scale_trivial_max_lines: 4", "map-plan"),
+        (["--low-risk-scope", "1", "5"], 'other:\n  "scale_trivial_max_lines": 1', "map-fast"),
+        (["--low-risk-scope", "1", "5"], "scale.auto: off", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "scale.auto: true", "map-fast"),
+        (["--low-risk-scope", "1", "5"], "scale.auto: true\nscale_auto: false", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "scale_auto: false\nscale.auto: true", "map-plan"),
+        (["--low-risk-scope", "1", "5"], "scale_trivial_max_lines: 4", "map-plan"),
+    ],
+)
+def test_route_task_cli_scope(branch_workspace, args, config, expected):
+    (branch_workspace.parent / "config.yaml").write_text(config)
+    proc = _route_cli(branch_workspace, *args, "--dry-run")
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["selected_route"] == expected
+    assert result["next_command"] == "/" + expected
+    assert result["chain_status"] == "recommended_only"
+    artifact = _read_auto_route_artifact(branch_workspace)
+    assert artifact["selected_route"] == expected
+    assert artifact["executed"] is False
+    assert not (branch_workspace / "workflow-fit.json").exists()
+    evidence = artifact["evidence"]
+    assert isinstance(evidence, list) and evidence[-1]["signal"] == "classify_scope.classify"
+    scope = json.loads(evidence[-1]["value"])
+    if args:
+        assert scope["estimated_files"] == int(args[1])
+        assert scope["estimated_lines"] == int(args[2])
+        from mapify_cli.config.project_config import load_map_config
+
+        assert scope["auto_enabled"] is load_map_config(Path.cwd()).scale_auto
+    else:
+        assert scope == {"estimated": False}
+
+
+@pytest.mark.parametrize("values", [["1"], ["1", "-1"], ["-1", "2"], ["1", "unknown"]])
+def test_route_task_cli_invalid_scope_preserves_state(branch_workspace, values):
+    assert _route_cli(branch_workspace, "--dry-run").returncode == 0
+    before = {p: p.read_bytes() for p in branch_workspace.iterdir() if p.is_file()}
+    proc = _route_cli(branch_workspace, "--low-risk-scope", *values)
+    assert proc.returncode != 0
+    assert "--low-risk-scope" in proc.stdout + proc.stderr
+    assert before == {p: p.read_bytes() for p in branch_workspace.iterdir() if p.is_file()}
+
+
+def test_route_task_cli_scope_starts_and_completes_fast_phase(branch_workspace):
+    proc = _route_cli(branch_workspace, "--low-risk-scope", "2", "23")
+    assert proc.returncode == 0, proc.stderr
+    route = json.loads(proc.stdout)
+    assert route["selected_route"] == "map-fast"
+    assert route["chain_status"] == "in_progress"
+    manifest = map_step_runner.load_artifact_manifest(branch_workspace.name)
+    assert manifest["stages"]["auto_route"]["metadata"]["selected_route"] == "map-fast"
+    result = map_step_runner.record_auto_phase("map-fast", "completed", branch=branch_workspace.name)
+    assert result["chain_status"] == "completed"
+
+
+def test_route_task_interrupted_fast_chain_keeps_partial_edits(branch_workspace):
+    runner = Path(".map/scripts/map_step_runner.py")
+    shutil.copytree(SCRIPTS_PATH, runner.parent, ignore=shutil.ignore_patterns("__pycache__"))
+    proc = _route_cli(branch_workspace, "--low-risk-scope", "1", "8")
+    assert proc.returncode == 0 and json.loads(proc.stdout)["selected_route"] == "map-fast"
+    edited = Path("partial.py")
+    edited.write_bytes(b"partial edit")
+    assert not (branch_workspace / "step_state.json").exists()
+    before = {p: p.read_bytes() for p in branch_workspace.iterdir() if p.is_file()}
+    refusal = json.loads(_route_cli(branch_workspace, "--dry-run").stdout)
+    assert refusal["status"] == "refused"
+    assert before == {p: p.read_bytes() for p in branch_workspace.iterdir() if p.is_file()}
+
+    # Follow the exact suggested recovery on the original branch, in a fresh process.
+    argv = shlex.split(refusal["next_command"])
+    assert argv[:5] == ["python3", str(runner), "record_auto_phase", "map-fast", "aborted"]
+    abort = subprocess.run([sys.executable, *argv[1:]], capture_output=True, text=True, check=True)
+    assert json.loads(abort.stdout)["chain_status"] == "aborted"
+    assert _read_auto_route_artifact(branch_workspace)["chain_status"] == "aborted"
+    restarted = json.loads(_route_cli(branch_workspace, "--low-risk-scope", "1", "8").stdout)
+    assert restarted["chain_status"] == "in_progress"
+    assert edited.read_bytes() == b"partial edit"
+
+    _write_step_state(branch_workspace, {})
+    assert json.loads(_route_cli(branch_workspace).stdout)["next_command"] == "/map-resume"
+
+
+@pytest.mark.parametrize("state", ["map-plan", "map-efficient", "map-resume", "map-check"])
+def test_route_task_scope_preserves_route_precedence(branch_workspace, state):
+    branch = branch_workspace.name
+    goal = "Correct the export help text"
+    if state == "map-plan":
+        _write_workflow_fit(branch_workspace, state)
+    elif state == "map-efficient":
+        _write_resumable_plan(branch_workspace, branch, goal)
+        _write_blueprint(branch_workspace, ["ST-1"])
+    else:
+        _write_blueprint(branch_workspace, ["ST-1"])
+        _write_step_state(branch_workspace, {"ST-1": ["done"]} if state == "map-check" else {})
+    proc = _route_cli(branch_workspace, "--low-risk-scope", "1", "1")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["selected_route"] == state
 
 
 def test_route_task_writes_schema_valid_artifact_and_registers_manifest_stage(
@@ -2419,7 +2553,9 @@ def test_route_task_blocks_on_pending_hard_stop_hold_under_dry_run(branch_worksp
     )
     hold_id = hold_result["hold_id"]
 
-    result = map_step_runner.route_task("run the cleanup", branch=branch, dry_run=True)
+    result = map_step_runner.route_task(
+        "run the cleanup", branch=branch, dry_run=True, low_risk_scope=(1, 1)
+    )
 
     # blocked outranks recommended_only even though dry_run=True was requested.
     assert result["chain_status"] == "blocked"

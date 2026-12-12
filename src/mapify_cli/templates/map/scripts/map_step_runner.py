@@ -24080,7 +24080,7 @@ def _tier1_completed_subtask_ids(state: dict[str, object]) -> tuple[set[str], bo
     return set(), True
 
 
-def _classify_scope_bracket(estimated_files: int, estimated_lines: int) -> str | None:
+def _classify_route_scope(estimated_files: int, estimated_lines: int) -> dict[str, object] | None:
     """Call classify_scope.classify() in-process for the auto-route scope tier.
 
     classify_scope.py ships alongside this script in every generated tree but
@@ -24105,8 +24105,7 @@ def _classify_scope_bracket(estimated_files: int, estimated_lines: int) -> str |
         return None
     project_dir = Path(os.environ.get("CLAUDE_PROJECT_DIR", os.getcwd()))
     result = classify_fn(estimated_files, estimated_lines, project_dir)
-    bracket = result.get("bracket") if isinstance(result, dict) else None
-    return bracket if isinstance(bracket, str) else None
+    return result if isinstance(result, dict) else None
 
 
 def _select_route(
@@ -24150,7 +24149,7 @@ def _select_route(
          signal-reading, not the ad-hoc keyword routing this function
          otherwise forbids (see the invariance test docstrings below).
       4. classify_scope.classify() bracket "trivial" -> map-fast, only when
-         the caller supplied non-negative estimated_files/estimated_lines;
+         automatic scaling is enabled and the caller supplied low-risk estimates;
          otherwise the tier is recorded as unavailable and skipped rather
          than guessed.
       5. Default: map-plan.
@@ -24269,13 +24268,19 @@ def _select_route(
         and estimated_files >= 0
         and estimated_lines >= 0
     ):
-        bracket = _classify_scope_bracket(estimated_files, estimated_lines)
+        scope = _classify_route_scope(estimated_files, estimated_lines) or {}
         evidence.append({
             "signal": "classify_scope.classify",
-            "value": {"estimated": True, "bracket": bracket},
+            "value": {
+                "estimated": True,
+                "estimated_files": estimated_files,
+                "estimated_lines": estimated_lines,
+                "bracket": scope.get("bracket"),
+                "auto_enabled": scope.get("auto_enabled"),
+            },
             "source": "classify_scope.classify()",
         })
-        if bracket == "trivial":
+        if scope.get("auto_enabled") is True and scope.get("bracket") == "trivial":
             return "map-fast", evidence
     else:
         evidence.append({
@@ -24376,6 +24381,8 @@ def route_task(
     task: str,
     branch: str | None = None,
     dry_run: bool = False,
+    *,
+    low_risk_scope: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Select a route for /map-auto and persist the decision (issue #414).
 
@@ -24397,8 +24404,8 @@ def route_task(
 
       1. In-progress refusal: an existing auto-route.json with
          chain_status "in_progress" refuses to re-route -- returns
-         status="refused" with a /map-resume pointer, and neither the
-         artifact nor the manifest is touched. chain_status in
+         status="refused" with recovery guidance, leaving the artifact
+         and manifest untouched. chain_status in
          {recommended_only, blocked, completed, aborted} may be re-routed
          (the prior selected_route is preserved in route_history).
       2. Hard-stop holds: a pending dangerous_action or safety_guardrail
@@ -24420,22 +24427,35 @@ def route_task(
     artifact_path = auto_route_artifact_path(branch_name)
     prior = _read_json_file(artifact_path)
 
-    # Guard 1: refuse to re-route a chain that is already in progress --
-    # the operator must resume it explicitly (/map-resume) instead of this
-    # call silently clobbering the active decision.
+    # Never close a live chain on a second invocation, even during a preview.
     if isinstance(prior, dict) and prior.get("chain_status") == "in_progress":
+        reason = f"branch '{branch_name}' has an in-progress /map-auto chain."
+        next_command = "/map-resume"
+        if prior.get("selected_route") == "map-fast" and not (artifact_path.parent / "step_state.json").exists():
+            reason += (
+                " No map-fast checkpoint exists. Confirm the previous run stopped and inspect"
+                " partial edits before marking it aborted. This keeps edits. Then rerun /map-auto."
+            )
+            next_command = shlex.join([
+                "python3", ".map/scripts/map_step_runner.py", "record_auto_phase",
+                "map-fast", "aborted", f"--branch={branch_name}", "--reason", "Interrupted map-fast",
+            ])
         return {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
-            "reason": (
-                f"branch '{branch_name}' has an in-progress /map-auto chain; "
-                "re-routing is refused to avoid clobbering the active run."
-            ),
-            "next_command": "/map-resume",
+            "reason": reason,
+            "next_command": next_command,
         }
 
-    selected_route, raw_evidence = _select_route(branch_name, task)
+    if low_risk_scope is not None and (
+        len(low_risk_scope) != 2 or not all(_is_non_negative_int(n) for n in low_risk_scope)
+    ):
+        return {"status": "error", "reason": "--low-risk-scope requires two nonnegative integers"}
+    files, lines = low_risk_scope if low_risk_scope is not None else (None, None)
+    selected_route, raw_evidence = _select_route(
+        branch_name, task, estimated_files=files, estimated_lines=lines
+    )
     next_command = _AUTO_ROUTE_NEXT_COMMAND[selected_route]
 
     route_history: list[str] = []
@@ -34634,11 +34654,15 @@ if __name__ == "__main__":
             sys.exit(1)
 
     elif func_name == "route_task" and (len(sys.argv) >= 3 or _cli_help_requested(sys.argv[2:])):
-        # CLI: route_task <task> [--branch B] [--dry-run]
+        # CLI: route_task <task> [--low-risk-scope FILES LINES] [--branch B] [--dry-run]
         import argparse as _ap
 
         _p = _ap.ArgumentParser(prog="map_step_runner.py route_task")
         _p.add_argument("task", help="Task description text to route")
+        _p.add_argument(
+            "--low-risk-scope", type=int, nargs=2, metavar=("FILES", "LINES"),
+            help="Estimate files and changed lines for a low-risk task only. Omit when unsure.",
+        )
         _p.add_argument("--branch", default=None, help="Branch name (default: current branch)")
         _p.add_argument(
             "--dry-run",
@@ -34647,7 +34671,10 @@ if __name__ == "__main__":
             help="Recommend a route without marking the chain in_progress",
         )
         _a = _p.parse_args(sys.argv[2:])
-        _r = route_task(_a.task, branch=_a.branch, dry_run=_a.dry_run)
+        _r = route_task(
+            _a.task, branch=_a.branch, dry_run=_a.dry_run,
+            low_risk_scope=tuple(_a.low_risk_scope) if _a.low_risk_scope else None,
+        )
         print(json.dumps(_r, indent=2))
         if _r.get("status") == "error":
             sys.exit(1)

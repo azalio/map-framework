@@ -950,6 +950,13 @@ feature branch in the same session. `/map-auto` never reimplements
 run and invokes them unmodified, one after another. It runs autonomously the moment it is
 invoked; there is no shadow mode, calibration period, or opt-in flag.
 
+- **Scope and risk.** The skill assesses risk and supplies `--low-risk-scope FILES LINES`
+  only for a bounded change with clear acceptance criteria. The runner checks progress,
+  workflow fit and resumable plans first. If none applies, it calls `classify_scope`
+  with both estimates. Only a `trivial` result with `auto_enabled: true` selects
+  `map-fast` at this step. Missing estimates or an unavailable classifier leave
+  `map-plan` as the default. The scope evidence records the estimates, bracket and
+  scaling setting when the runner evaluates them.
 - **`auto-route.json` artifact** (`.map/<branch>/auto-route.json`, `AUTO_ROUTE_SCHEMA` in
   `src/mapify_cli/schemas.py`): ten required fields — `schema_version`, `task_summary`,
   `selected_route` (closed enum: `map-resume`, `map-check`, `map-fast`, `map-plan`,
@@ -981,8 +988,10 @@ invoked; there is no shadow mode, calibration period, or opt-in flag.
   and in each hold's own record.)
 - **Guard semantics**: `route_task` runs three guards in precedence order before its
   normal write — (1) **in-progress refusal**: an existing `chain_status: "in_progress"`
-  refuses to re-route (`status: "refused"`, `next_command: "/map-resume"`, artifact and
-  manifest left untouched); (2) a pending hard-stop hold blocks the chain even under
+  refuses to re-route and leaves the artifact and manifest untouched. For `map-fast`
+  without a checkpoint, `next_command` offers a manual abort that keeps edits.
+  Other chains retain the `/map-resume` pointer.
+  (2) A pending hard-stop hold blocks the chain even under
   `--dry-run` (see hold-autonomy policy below); (3) **`goal_mismatch` block**:
   `check_plan_resume`'s verdict blocks the chain (`chain_status: "blocked"`,
   `block_reason` set) without archiving or overwriting the pre-existing
