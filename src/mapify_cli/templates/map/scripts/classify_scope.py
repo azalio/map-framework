@@ -85,10 +85,9 @@ def _read_config(project_dir: Path) -> dict[str, str]:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
             value = value[1:-1]
         values[key] = value
-    # Accept snake_case aliases (e.g. scale_trivial_max_files) in addition to
-    # the canonical dotted form so both config styles are honoured.
+    # Match load_map_config: explicit dataclass fields override dotted aliases.
     for snake, dotted in _SNAKE_ALIASES.items():
-        if snake in values and dotted not in values:
+        if snake in values:
             values[dotted] = values[snake]
     return values
 
@@ -114,7 +113,7 @@ def classify(
             return int(_DEFAULTS[key])
 
     def _bool(key: str) -> bool:
-        return raw.get(key, _DEFAULTS[key]).lower() not in {"false", "0", "no"}
+        return raw.get(key, _DEFAULTS[key]).lower() not in {"false", "0", "no", "off"}
 
     auto = _bool("scale.auto")
     trivial_files = _int("scale.thresholds.trivial.max_files")

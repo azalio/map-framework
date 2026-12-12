@@ -54,12 +54,13 @@ The run ends there: a committed feature branch, `phases[]` in `auto-route.json` 
 | Hard-stop hold | `dangerous_action` or `safety_guardrail` hold pending (at route time or discovered mid-phase) | STOP the autopilot; surface the hold's reason; wait for an explicit human decision; resume via `<% cmd %>map-resume` once it is decided. Never auto-approved by any `<% cmd %>map-auto` code path (INV-2). |
 | Repeated phase failure (HC-2) | A third `record_auto_phase` call for the SAME phase name | Refused outright -- no entry appended; the chain is force-aborted (`chain_status: "aborted"`) with the abort reason persisted in `auto-route.json`. Recover via `<% cmd %>map-resume`; a fresh `route_task` on the aborted branch re-routes and preserves the prior route in `route_history[]`. |
 | `goal_mismatch` | `check_plan_resume` reports the branch already hosts a plan for a DIFFERENT goal | `route_task` refuses to route: `status: "blocked"`, `chain_status: "blocked"`, `block_reason` names the mismatch. The prior spec/task_plan/blueprint artifacts are left untouched -- resolving the mismatch (archive, rename, or confirm intent) is the operator's call. |
-| In-progress re-route | `route_task` called while the branch's `auto-route.json` already has `chain_status: "in_progress"` | Refused: `status: "refused"`, `next_command: "<% cmd %>map-resume"`; the existing artifact is left byte-identical. |
+| In-progress re-route | `route_task` called while the branch's `auto-route.json` already has `chain_status: "in_progress"` | The runner returns `refused` and a recovery command. It leaves the running chain unchanged. |
 | `blueprint_unavailable` | `step_state.json` exists but `blueprint.json`'s subtask-id universe can't be read | Routes to `map-resume` rather than guessing "complete" -- recorded as `evidence: [{"signal": "step_state.json", "value": "blueprint_unavailable", ...}]`. |
 
 ## Recovery Procedures
 
-- **`<% cmd %>map-resume`** -- the single recovery surface for every stop condition above: a refused re-route, an aborted chain, a hard-stop hold once it is decided, or a phase that failed Monitor past its own retry budget. It reads the branch's existing state (`step_state.json`, `auto-route.json`) and resumes from there; it never re-runs `route_task` on your behalf.
+- **Interrupted `map-fast` without a checkpoint.** Check that the previous run has stopped. Inspect `git status` and `git diff` and keep partial edits. The operator can then run the branch-specific `record_auto_phase map-fast aborted` command from `next_command` and invoke `<% cmd %>map-auto` again. Never abort a running session automatically.
+- **Existing checkpoint.** Use `<% cmd %>map-resume` to recover from `step_state.json`.
 - **New `route_task` from a terminal chain** -- `chain_status` values `aborted`, `blocked`, `completed`, and `recommended_only` may all be re-routed; only `in_progress` refuses. A re-route overwrites `auto-route.json` but preserves the superseded route in `route_history[]`, so a fresh `route_task "<task>"` call is the ONLY way to move a terminal chain forward -- never hand-edit `chain_status` in the artifact.
 
 ## Dry-run Usage

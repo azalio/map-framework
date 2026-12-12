@@ -988,8 +988,10 @@ invoked; there is no shadow mode, calibration period, or opt-in flag.
   and in each hold's own record.)
 - **Guard semantics**: `route_task` runs three guards in precedence order before its
   normal write — (1) **in-progress refusal**: an existing `chain_status: "in_progress"`
-  refuses to re-route (`status: "refused"`, `next_command: "/map-resume"`, artifact and
-  manifest left untouched); (2) a pending hard-stop hold blocks the chain even under
+  refuses to re-route and leaves the artifact and manifest untouched. For `map-fast`
+  without a checkpoint, `next_command` offers a manual abort that keeps edits.
+  Other chains retain the `/map-resume` pointer.
+  (2) A pending hard-stop hold blocks the chain even under
   `--dry-run` (see hold-autonomy policy below); (3) **`goal_mismatch` block**:
   `check_plan_resume`'s verdict blocks the chain (`chain_status: "blocked"`,
   `block_reason` set) without archiving or overwriting the pre-existing

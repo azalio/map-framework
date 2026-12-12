@@ -54,7 +54,7 @@ For a preview, append `--dry-run` to the same command. Report the recommendation
 
 `route_task` writes `.map/<branch>/auto-route.json` (schema-validated) and selects exactly one of `map-resume`, `map-check`, `map-fast`, `map-plan`, `map-efficient` via a five-tier precedence engine you do not need to re-derive -- read `selected_route` and `next_command` from the result and act on those fields.
 
-- `status: "refused"` -- an in-progress chain already exists for this branch; follow the returned `next_command` (`/map-resume`) instead of re-routing.
+- On `status: "refused"`, stop and show `reason` and `next_command`. For `map-fast` without a checkpoint, the command marks the chain aborted and preserves edits. Never run it automatically. The operator must first confirm the old run stopped and inspect partial edits. For a checkpoint, use `/map-resume`.
 - `status: "blocked"` -- a hard-stop hold or a `goal_mismatch` verdict blocks the chain; `blocked_by[]` names the pending hold ids, `block_reason` explains why. STOP -- see Hard Stops below.
 - On success, proceed to Step 2 only if `chain_status` is `"in_progress"`. Stop on `"recommended_only"`.
 
@@ -111,7 +111,7 @@ For the full CLI flag reference, a worked chain walkthrough, the failure-mode ta
 
 ## Troubleshooting
 
-- **Issue:** `route_task` returns `status: "refused"`. **Fix:** A chain is already `in_progress` on this branch; run `/map-resume` instead of re-routing.
+- **Issue:** `route_task` returns `status: "refused"`. **Fix:** Follow Step 1. Show the operator the recovery command and stop.
 - **Issue:** `route_task` or `auto_decide_holds` reports a pending `dangerous_action`/`safety_guardrail` hold. **Fix:** This is a hard stop by design -- surface the reason and wait for an explicit human decision; do not attempt to auto-approve it.
 - **Issue:** `record_auto_phase` returns `status: "refused"` with `chain_status: "aborted"` or `"blocked"`. **Fix:** The chain is terminal; only a new `route_task` call can re-route it explicitly.
 - **Issue:** A chained phase (e.g. `/map-efficient`) fails Monitor repeatedly. **Fix:** Let that phase's own retry/escalation rules run their course; record the outcome via `record_auto_phase` and stop after the single permitted re-entry rather than forcing a third attempt.

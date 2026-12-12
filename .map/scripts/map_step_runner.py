@@ -24404,8 +24404,8 @@ def route_task(
 
       1. In-progress refusal: an existing auto-route.json with
          chain_status "in_progress" refuses to re-route -- returns
-         status="refused" with a /map-resume pointer, and neither the
-         artifact nor the manifest is touched. chain_status in
+         status="refused" with recovery guidance, leaving the artifact
+         and manifest untouched. chain_status in
          {recommended_only, blocked, completed, aborted} may be re-routed
          (the prior selected_route is preserved in route_history).
       2. Hard-stop holds: a pending dangerous_action or safety_guardrail
@@ -24427,19 +24427,25 @@ def route_task(
     artifact_path = auto_route_artifact_path(branch_name)
     prior = _read_json_file(artifact_path)
 
-    # Guard 1: refuse to re-route a chain that is already in progress --
-    # the operator must resume it explicitly (/map-resume) instead of this
-    # call silently clobbering the active decision.
+    # Never close a live chain on a second invocation, even during a preview.
     if isinstance(prior, dict) and prior.get("chain_status") == "in_progress":
+        reason = f"branch '{branch_name}' has an in-progress /map-auto chain."
+        next_command = "/map-resume"
+        if prior.get("selected_route") == "map-fast" and not (artifact_path.parent / "step_state.json").exists():
+            reason += (
+                " No map-fast checkpoint exists. Confirm the previous run stopped and inspect"
+                " partial edits before marking it aborted. This keeps edits. Then rerun /map-auto."
+            )
+            next_command = shlex.join([
+                "python3", ".map/scripts/map_step_runner.py", "record_auto_phase",
+                "map-fast", "aborted", f"--branch={branch_name}", "--reason", "Interrupted map-fast",
+            ])
         return {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
-            "reason": (
-                f"branch '{branch_name}' has an in-progress /map-auto chain; "
-                "re-routing is refused to avoid clobbering the active run."
-            ),
-            "next_command": "/map-resume",
+            "reason": reason,
+            "next_command": next_command,
         }
 
     if low_risk_scope is not None and (

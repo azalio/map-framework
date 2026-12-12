@@ -1490,6 +1490,9 @@ class TestMapAutoChainSemantics:
         )
         for risk in ("invariants", "retries", "partial failures"):
             assert risk in routing
+        assert "append `--dry-run`" in routing and "stop before Step 2" in routing
+        assert 'proceed to Step 2 only if `chain_status` is `"in_progress"`' in routing
+        assert 'Stop on `"recommended_only"`' in routing
 
     # no PR/merge instruction; explicit committed-branch end state ---
 
