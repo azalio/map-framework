@@ -79,9 +79,17 @@ def _read_config(project_dir: Path) -> dict[str, str]:
     except OSError:
         return {}
     values: dict[str, str] = {}
+    root_indent: int | None = None
     for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#") or ":" not in line:
+        line = raw.lstrip()
+        if not line or line.startswith(("#", "%")) or ":" not in line:
+            continue
+        # The first mapping entry establishes the root column. Ignore child
+        # mappings and block scalar contents before normalizing keys or aliases.
+        indent = len(raw) - len(line)
+        if root_indent is None:
+            root_indent = indent
+        if indent != root_indent:
             continue
         key, value = line.split(":", 1)
         key = _unquote(key.strip())
