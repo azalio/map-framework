@@ -58,6 +58,12 @@ _SNAKE_ALIASES: dict[str, str] = {
 }
 
 
+def _unquote(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1]
+    return text
+
+
 def _read_config(project_dir: Path) -> dict[str, str]:
     """Read .map/config.yaml scalar values without external dependencies.
 
@@ -78,13 +84,10 @@ def _read_config(project_dir: Path) -> dict[str, str]:
         if not line or line.startswith("#") or ":" not in line:
             continue
         key, value = line.split(":", 1)
-        key = key.strip()
+        key = _unquote(key.strip())
         if not key or not re.fullmatch(r"[A-Za-z0-9_.]+", key):
             continue
-        value = value.split("#", 1)[0].strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-            value = value[1:-1]
-        values[key] = value
+        values[key] = _unquote(value.split("#", 1)[0].strip())
     # Match load_map_config: explicit dataclass fields override dotted aliases.
     for snake, dotted in _SNAKE_ALIASES.items():
         if snake in values:

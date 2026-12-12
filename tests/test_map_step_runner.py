@@ -74,6 +74,7 @@ def branch_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / ".map" / branch
     workspace.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
     monkeypatch.setattr(map_step_runner, "get_branch_name", lambda: branch)
     return workspace
 
@@ -2140,7 +2141,6 @@ def _route_cli(branch_workspace, *args):
             "route_task", "Correct the export help text", "--branch", branch_workspace.name,
             *args,
         ],
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(Path.cwd())},
         check=False,
         capture_output=True,
         text=True,
@@ -2155,6 +2155,9 @@ def _route_cli(branch_workspace, *args):
         (["--low-risk-scope", "4", "50"], "", "map-plan"),
         (["--low-risk-scope", "3", "51"], "", "map-plan"),
         (["--low-risk-scope", "1", "5"], "scale.auto: false", "map-plan"),
+        (["--low-risk-scope", "1", "5"], '"scale.auto": false', "map-plan"),
+        (["--low-risk-scope", "1", "5"], "'scale_auto': off", "map-plan"),
+        (["--low-risk-scope", "1", "5"], '"scale.thresholds.trivial.max_lines": 4', "map-plan"),
         (["--low-risk-scope", "1", "5"], "scale.auto: off", "map-plan"),
         (["--low-risk-scope", "1", "5"], "scale.auto: true", "map-fast"),
         (["--low-risk-scope", "1", "5"], "scale.auto: true\nscale_auto: false", "map-plan"),
