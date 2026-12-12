@@ -950,6 +950,13 @@ feature branch in the same session. `/map-auto` never reimplements
 run and invokes them unmodified, one after another. It runs autonomously the moment it is
 invoked; there is no shadow mode, calibration period, or opt-in flag.
 
+- **Scope and risk.** The skill assesses risk and supplies `--low-risk-scope FILES LINES`
+  only for a bounded change with clear acceptance criteria. The runner checks progress,
+  workflow fit and resumable plans first. If none applies, it calls `classify_scope`
+  with both estimates. Only a `trivial` result with `auto_enabled: true` selects
+  `map-fast` at this step. Missing estimates or an unavailable classifier leave
+  `map-plan` as the default. The scope evidence records the estimates, bracket and
+  scaling setting when the runner evaluates them.
 - **`auto-route.json` artifact** (`.map/<branch>/auto-route.json`, `AUTO_ROUTE_SCHEMA` in
   `src/mapify_cli/schemas.py`): ten required fields — `schema_version`, `task_summary`,
   `selected_route` (closed enum: `map-resume`, `map-check`, `map-fast`, `map-plan`,

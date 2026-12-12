@@ -270,17 +270,20 @@ Before either provider consumes a handoff, `validate_wayfind_handoff <slug>` che
 
 ## Single-entry autopilot (`/map-auto`)
 
-`/map-auto "<task>"` is a thin router plus chain driver on top of the workflows above — it decides which one(s) to run and then drives the selected chain unattended, in the same session, to a committed feature branch. It runs autonomously the moment it is invoked; there is no shadow mode, no calibration period, and no opt-in flag.
+`/map-auto "<task>"` selects a workflow and runs it in the current session. For a local, low-risk task with clear acceptance criteria, the skill estimates how many files and lines will change, including tests. You do not need to supply counts.
 
-Inspect the routing recommendation without committing to it:
+For a new task with no saved progress, recommendation or plan, the default limits for `/map-fast` are 3 files and 50 lines. Both limits apply. Changes to retries, recovery from partial failures or invariants go to `/map-plan`, even for one line. The same applies when the scope or risk is unclear.
+
+To preview the decision manually, pass `--low-risk-scope FILES LINES` only if you have assessed the risk. Both numbers must be nonnegative integers. The runner trusts this assessment. It does not infer risk from words in the task.
 
 ```bash
-python3 .map/scripts/map_step_runner.py route_task "<task>" --dry-run
+python3 .map/scripts/map_step_runner.py route_task "Correct the export help text" --low-risk-scope 2 8 --dry-run
+python3 .map/scripts/map_step_runner.py route_task "Retry an export after a partial failure" --dry-run
 ```
 
-A dry run writes only `.map/<branch>/auto-route.json` and its `auto_route` manifest-stage entry — no other file on disk changes, and the chain never starts (`chain_status: "recommended_only"`).
+On a fresh branch with default settings, the first command selects `map-fast` and the second selects `map-plan`. A preview writes `.map/<branch>/auto-route.json` and the `auto_route` manifest entry without starting work.
 
-Routing follows a five-tier precedence engine, highest tier first: (1) a `step_state.json` with pending subtasks routes to `/map-resume`, an all-complete one to `/map-check`; (2) a `workflow-fit.json` recommendation of `map-fast`/`map-plan`/`map-efficient` wins as-is; (3) `check_plan_resume`'s `resume` verdict routes to `/map-efficient` when a task plan and `blueprint.json` both exist, otherwise `/map-plan`; (4) a `trivial` scope bracket (only when file/line estimates are supplied) routes to `/map-fast`; (5) the default is `/map-plan`. None of the tiers pattern-match the task text itself.
+Existing progress takes priority. Pending subtasks select `/map-resume` and completed work selects `/map-check`. Next the runner honors a recorded `map-fast`, `map-plan` or `map-efficient` recommendation. A matching plan resumes with `/map-efficient` if both the task plan and blueprint exist, or with `/map-plan` otherwise. Set `scale.auto: false` in `.map/config.yaml` to disable selection by size.
 
 Once routed, `/map-auto` drives the chain by invoking the existing slash workflows unmodified — `route_task -> [map-plan] -> [map-efficient] -> [map-check] -> [map-review]`, as selected — polling `auto_decide_holds` before and after each chained phase and recording every phase boundary with `record_auto_phase`. Phase completion and route completion are separate: a multi-phase `map-plan`/`map-efficient` route keeps `chain_status: "in_progress"` after each intermediate phase completes and closes only when `map-review` completes, while a single-phase `map-resume`/`map-check`/`map-fast` route closes on its only phase. `auto_decide_holds` auto-approves pending `autonomy_posture`, `plan_approval`, and `template_overwrite` holds on your behalf. A pending `dangerous_action` or `safety_guardrail` hold is always a hard stop — surfaced to you, never auto-decided by any `/map-auto` code path — and the autopilot stops until a human makes the call.
 

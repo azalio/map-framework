@@ -1,7 +1,7 @@
 ---
 name: map-auto
 description: |
-  Single-entry autonomous autopilot: routes a task through the existing MAP workflows via `route_task`, then drives the selected chain (map-plan -> map-efficient -> map-check -> map-review, as routed) end-to-end to a committed feature branch in one session, auto-approving routine workflow-control holds and hard-stopping on dangerous_action/safety_guardrail holds. Use when you want the whole pipeline to run unattended from a single task description, without babysitting phase-by-phase invocation. Do NOT use when you want to review or edit the plan before execution (run $map-plan then $map-efficient yourself instead), when the task is trivial (use $map-fast directly), or when you need a PR opened or merged -- the autopilot always stops at a committed branch and never creates or merges a PR.
+  Single-entry autonomous autopilot: routes a task through the existing MAP workflows via `route_task`, then drives the selected chain (map-plan -> map-efficient -> map-check -> map-review, as routed) end-to-end to a committed feature branch in one session, auto-approving routine workflow-control holds and hard-stopping on dangerous_action/safety_guardrail holds. Use when you want the whole pipeline to run unattended from a single task description, without babysitting phase-by-phase invocation. Do NOT use when you want to review or edit the plan before execution (run $map-plan then $map-efficient yourself instead), or when you need a PR opened or merged -- the autopilot always stops at a committed branch and never creates or merges a PR.
 ---
 ## MAP update preflight
 
@@ -32,21 +32,29 @@ All routing and phase-ledger state lives in `.map/<branch>/auto-route.json` and 
 
 ## Step 1: Route the Task
 
+Assess risk before estimating size. Use the request and a brief read of the affected code if needed. Run exactly one routing command. Keep the original task text intact.
+
+For a local, low-risk change with clear acceptance criteria, estimate the files and lines to change, including tests. Pass both nonnegative counts. For example, for a help text correction and its test estimated at two files and eight lines, run
+
+```bash
+python3 .map/scripts/map_step_runner.py route_task "$ARGUMENTS" --low-risk-scope 2 8
+```
+
+Replace both numbers with your estimates. The runner checks the project's thresholds. Do not copy the example counts or ask the user to estimate.
+
+Omit the flag if the scope or risk is uncertain, the task needs independent review, or it changes invariants, retries, recovery from partial failures, or behavior that depends on live state. Even a one-line change to retry behavior needs planning. In these cases run
+
 ```bash
 python3 .map/scripts/map_step_runner.py route_task "$ARGUMENTS"
 ```
 
-To inspect the recommendation without committing to it (no write beyond the routing artifact itself, no phase started):
-
-```bash
-python3 .map/scripts/map_step_runner.py route_task "$ARGUMENTS" --dry-run
-```
+For a preview, append `--dry-run` to the same command. Report the recommendation and stop before Step 2.
 
 `route_task` writes `.map/<branch>/auto-route.json` (schema-validated) and selects exactly one of `map-resume`, `map-check`, `map-fast`, `map-plan`, `map-efficient` via a five-tier precedence engine you do not need to re-derive -- read `selected_route` and `next_command` from the result and act on those fields.
 
 - `status: "refused"` -- an in-progress chain already exists for this branch; follow the returned `next_command` (`$map-resume`) instead of re-routing.
 - `status: "blocked"` -- a hard-stop hold or a `goal_mismatch` verdict blocks the chain; `blocked_by[]` names the pending hold ids, `block_reason` explains why. STOP -- see Hard Stops below.
-- `status: "success"` -- `chain_status` is `"in_progress"` (normal run) or `"recommended_only"` (`--dry-run`); proceed to Step 2 for the selected route.
+- On success, proceed to Step 2 only if `chain_status` is `"in_progress"`. Stop on `"recommended_only"`.
 
 ## Step 2: Decide Holds Around Each Chained Phase
 
@@ -72,7 +80,7 @@ python3 .map/scripts/map_step_runner.py record_auto_phase "<phase>" "<status>" \
   --reason "<why this status>"
 ```
 
-`<phase>` is the workflow name being entered/exited (`map-plan`, `map-efficient`, `map-check`, or `map-review`). `<status>` follows the phase's own vocabulary -- use `completed` on a clean phase close and `aborted`/`failed` on a phase you cannot recover; anything else leaves the chain `in_progress`. Phase completion and route completion are separate: a `completed` phase closes the chain only when it is the last phase of the selected route -- `map-review` for the multi-phase `map-plan` and `map-efficient` routes, or the route's only phase for the single-phase `map-resume`, `map-check`, and `map-fast` routes. Any earlier `completed` leaves the chain `in_progress` so the next phase is accepted. Pass every hold id that `auto_decide_holds` auto-approved for this phase in `--evidence-refs`, so the approval is recorded twice: once in the hold's own audit note, once in the phase ledger.
+`<phase>` is the workflow name (`map-resume`, `map-fast`, `map-plan`, `map-efficient`, `map-check`, `map-review`). `<status>` follows the phase's own vocabulary -- use `completed` on a clean phase close and `aborted`/`failed` on a phase you cannot recover; anything else leaves the chain `in_progress`. Phase completion and route completion are separate: a `completed` phase closes the chain only when it is the last phase of the selected route -- `map-review` for the multi-phase `map-plan` and `map-efficient` routes, or the route's only phase for the single-phase `map-resume`, `map-check`, and `map-fast` routes. Any earlier `completed` leaves the chain `in_progress` so the next phase is accepted. Pass every hold id that `auto_decide_holds` auto-approved for this phase in `--evidence-refs`, so the approval is recorded twice: once in the hold's own audit note, once in the phase ledger.
 
 **At most one re-entry per phase (HC-2):** `record_auto_phase` mechanically enforces this -- the first record of a phase name is `attempt: 1`, a re-entry is `attempt: 2`, and a third call for the SAME phase name is refused and force-aborts the chain (`chain_status: "aborted"`). Before spending the single permitted re-entry, inspect ground truth -- `git status`/`git diff` and the phase's own `step_state.json` (or equivalent phase artifacts, test output, Monitor verdict) -- to confirm the phase genuinely needs a fresh attempt rather than a partial success being misread as a failure. A second failure of the same phase means STOP and hand off to `$map-resume` -- never attempt a third call for that phase. A chain already `chain_status: "aborted"` or `"blocked"` refuses every further `record_auto_phase` call regardless of phase name; a new `route_task` call is the ONLY legitimate way to continue.
 

@@ -7,15 +7,16 @@ This file holds low-frequency `/map-auto` details so `SKILL.md` stays focused on
 Three runner subcommands back the whole autopilot; `SKILL.md` calls them in order (`route_task` once, then `auto_decide_holds` / `record_auto_phase` per chained phase). No other subcommand drives the chain.
 
 ```bash
-python3 .map/scripts/map_step_runner.py route_task <task> [--branch B] [--dry-run]
+python3 .map/scripts/map_step_runner.py route_task <task> [--low-risk-scope FILES LINES] [--branch B] [--dry-run]
 python3 .map/scripts/map_step_runner.py auto_decide_holds [--branch B]
 python3 .map/scripts/map_step_runner.py record_auto_phase <phase> <status> [--branch B] \
   [--evidence-refs a,b,c] [--reason "..."]
 ```
 
 - `route_task <task>` -- `<task>` is the free-text task description (quote it). `--branch` defaults to the current branch. `--dry-run` recommends a route without marking the chain `in_progress` (see Dry-run usage below).
+- `--low-risk-scope FILES LINES` supplies two nonnegative estimates for a low-risk task. Include tests. Existing work and recorded workflow recommendations take precedence. With automatic scaling enabled, a fresh task within both trivial limits can use `map-fast`. Omit the flag for uncertain or risky work.
 - `auto_decide_holds` -- no positional arguments; only `--branch` (defaults to current branch).
-- `record_auto_phase <phase> <status>` -- `<phase>` is the workflow name (`map-plan`, `map-efficient`, `map-check`, `map-review`); `<status>` is the phase's own outcome word (`completed`, `failed`, `aborted`, or any other phase-specific status, which leaves `chain_status` at `in_progress`). A `completed` status closes the chain (`chain_status: "completed"`) only on the LAST phase of the selected route -- `map-review` for multi-phase `map-plan`/`map-efficient` routes, or the single phase of `map-resume`/`map-check`/`map-fast`; a `completed` intermediate phase keeps the chain `in_progress`. `--evidence-refs` takes a comma-separated list of ids (auto-approved hold ids from the surrounding `auto_decide_holds` calls); `--reason` is a free-text note stored on the ledger entry.
+- `record_auto_phase <phase> <status>` -- `<phase>` is the workflow name (`map-resume`, `map-fast`, `map-plan`, `map-efficient`, `map-check`, `map-review`); `<status>` is the phase's own outcome word (`completed`, `failed`, `aborted`, or any other phase-specific status, which leaves `chain_status` at `in_progress`). A `completed` status closes the chain (`chain_status: "completed"`) only on the LAST phase of the selected route -- `map-review` for multi-phase `map-plan`/`map-efficient` routes, or the single phase of `map-resume`/`map-check`/`map-fast`; a `completed` intermediate phase keeps the chain `in_progress`. `--evidence-refs` takes a comma-separated list of ids (auto-approved hold ids from the surrounding `auto_decide_holds` calls); `--reason` is a free-text note stored on the ledger entry.
 
 ## Chain Walkthrough Example
 

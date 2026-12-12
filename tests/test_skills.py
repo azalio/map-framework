@@ -1476,6 +1476,21 @@ class TestMapAutoChainSemantics:
     def reference_content(self, skill_dir: Path) -> str:
         return (skill_dir / "auto-reference.md").read_text(encoding="utf-8")
 
+    @pytest.mark.parametrize("provider", ["skills", "codex/skills"])
+    def test_auto_scope_commands(self, provider: str) -> None:
+        templates = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates"
+        content = (templates / provider / "map-auto/SKILL.md").read_text()
+        routing = content.split("## Step 1:")[1].split("## Step 2:")[0]
+        commands = _shell_invocations(routing, "route_task")
+        assert ["$ARGUMENTS"] in commands
+        assert any(
+            args[:2] == ["$ARGUMENTS", "--low-risk-scope"]
+            and len(args) == 4 and all(n.isdigit() for n in args[2:])
+            for args in commands
+        )
+        for risk in ("invariants", "retries", "partial failures"):
+            assert risk in routing
+
     # no PR/merge instruction; explicit committed-branch end state ---
 
     def test_no_pr_or_merge_instruction(
