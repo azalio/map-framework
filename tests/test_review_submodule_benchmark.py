@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from mapify_cli.delivery.managed_file_copier import extract_metadata
-from tests.test_review_submodule_delivery import private_environment
+from tests.test_review_submodule_delivery import private_environment, repository
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "tests/review_submodule_benchmark.py"
@@ -59,8 +59,7 @@ def harness_api():
 @pytest.fixture(scope="module")
 def study(tmp_path_factory):
     work = tmp_path_factory.mktemp("paired-validation")
-    output = ROOT / ".map/main/review-submodule-benchmark" / (
-        hashlib.sha256(os.fsencode(work)).hexdigest() + ".json")
+    output = work / "report.json"
     env = private_environment(work / "controller")
     # Missing implementation is an intentional assertion in each test body, never
     # a collection/import/fixture failure disguised as a product RED.
@@ -108,7 +107,8 @@ def test_paired_validation_benchmark(study, capsys):
     assert report["environment"]["machine"] == platform.machine()
     assert report["environment"]["filesystem_device"] == work.stat().st_dev
     assert report["harness_sha256"] == hashlib.sha256(HARNESS.read_bytes()).hexdigest()
-    assert report["revisions"] == {"baseline": BASELINE, "candidate": git(ROOT, env, "rev-parse", "HEAD")}
+    assert report["revisions"] == {"baseline": BASELINE, "candidate": "working-tree",
+                                   "candidate_head": git(ROOT, env, "rev-parse", "HEAD")}
     assert report["limits"] == {"native_reader_proven": False, "original_project_proven": False,
                                 "latency_reduction_target_percent": 90, "target_is_advisory": True}
     assert report["counter_scope"] == "worker subprocess.Popen launches; full target computations; timed operation only"
@@ -136,8 +136,12 @@ def test_paired_validation_benchmark(study, capsys):
         material.append(actual)
         runtime = Path(report["runtimes"][variant]["path"])
         assert runtime == parent / ".map/scripts/map_step_runner.py"
-        runtime_sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
-        assert report["runtimes"][variant]["sha256"] == runtime_sha
+        measured = work / "measured-candidate.py" if variant == "candidate" else runtime
+        assert report["runtimes"][variant]["sha256"] == hashlib.sha256(measured.read_bytes()).hexdigest()
+        if variant == "candidate":
+            restored = report["controls"]["old_runtime_rollback"]["restored_runtime"]
+            assert restored["sha256"] == hashlib.sha256(runtime.read_bytes()).hexdigest()
+            assert extract_metadata(measured.read_text(), ".py")[1] == extract_metadata(runtime.read_text(), ".py")[1]
         source = (subprocess.check_output(["git", "show", f"{BASELINE}:src/mapify_cli/templates/map/scripts/map_step_runner.py"],
                                          cwd=ROOT, env=env) if variant == "baseline" else
                   (ROOT / "src/mapify_cli/templates/map/scripts/map_step_runner.py").read_bytes())
@@ -186,15 +190,17 @@ def assert_distributions(report):
                 assert sample["full_computations"] == 0
             else:
                 assert sample["full_computations"] > 0
-            order.append((sample["sequence"], group["variant"]))
+            order.append((sample["sequence"], group["variant"], group["lifetime"], group["operation"]))
         assert group["median_ms"] == pytest.approx(statistics.median(times))
         assert group["p95_ms"] == pytest.approx(sorted(times)[math.ceil(.95 * len(times)) - 1])
         assert group["p95_method"] == "nearest-rank"
         pids = {sample["worker_pid"] for sample in samples}
         assert len(pids) == (1 if group["lifetime"] == "persistent" else len(samples))
     sequence = sorted(order)
-    assert [index for index, _ in sequence] == list(range(32))
-    assert [variant for _, variant in sequence] == ["baseline", "candidate"] * 16
+    assert [row[0] for row in sequence] == list(range(32))
+    for baseline, candidate in zip(sequence[::2], sequence[1::2], strict=True):
+        assert (baseline[1], candidate[1]) == ("baseline", "candidate")
+        assert baseline[2:] == candidate[2:]
     assert report["executed_cases"] == sum(len(g["samples"]) for g in groups) == 32
     for life in LIFETIMES:
         for op in OPERATIONS:
@@ -216,6 +222,27 @@ def test_benchmark_result_contract(study, tmp_path):
     api = harness_api()
     # All mutations are deliberately invalid unit inputs, never measurements.
     invalid = []
+    for other in (("persistent", "capture"), ("fresh", "status")):
+        value = copy.deepcopy(report)
+        candidates = {(g["lifetime"], g["operation"]): g["samples"][0]
+                      for g in value["groups"] if g["variant"] == "candidate"}
+        first, second = candidates["persistent", "status"], candidates[other]
+        first["sequence"], second["sequence"] = second["sequence"], first["sequence"]
+        with pytest.raises(AssertionError):
+            assert_distributions(value)
+        invalid.append(value)
+    value = copy.deepcopy(report)
+    value["revisions"]["candidate"] = value["revisions"]["candidate_head"]
+    invalid.append(value)
+    stages = ("downgraded", "replayed", "after")
+    for moment in stages:
+        value = copy.deepcopy(report)
+        rollback = value["controls"]["old_runtime_rollback"]
+        for stage in ("before", *stages):
+            if stage != moment:
+                rollback[f"cache_files_{stage}"]["lost.json"] = "0" * 64
+                rollback[stage]["cache"] = digest(rollback[f"cache_files_{stage}"])
+        invalid.append(value)
     for field in ("environment", "warmup", "runtimes", "limits"):
         value = copy.deepcopy(report)
         del value[field]
@@ -297,7 +324,8 @@ def test_baseline_failure_and_fallback_controls(study):
     assert current["executed_lookups"] >= 2
     setup = controls["setup_failure"]
     assert setup["outcome"] == "setup_error" and setup["returncode"] != 0
-    assert setup["executed_cases"] == 0 and setup["exception"] != "AssertionError"
+    assert setup["executed_cases"] == 0 and setup["exception"] == "CalledProcessError"
+    assert setup["report_written"] is False
     for name in ("unobservable_fallback", "old_runtime_rollback"):
         control = controls[name]
         assert control["status"] == "context_ready" and control["full_computations"] > 0
@@ -305,8 +333,47 @@ def test_baseline_failure_and_fallback_controls(study):
         assert len(control["target_sha256"]) == 64
         assert set(control["before"]) == {"admitted", "ledger", "cache"}
         assert set(control["after"]) == set(control["before"])
-        for field in ("admitted", "ledger"):
-            assert control["before"][field] == control["after"][field]
+        for moment in (("downgraded", "replayed", "after") if name == "old_runtime_rollback" else ("after",)):
+            assert control["cache_files_before"].items() <= control[f"cache_files_{moment}"].items()
+            for field in ("admitted", "ledger"):
+                assert control["before"][field] == control[moment][field]
         assert all(len(sha) == 64 for image in (control["before"], control["after"]) for sha in image.values())
         assert control["manual_state_edits"] == []
     assert controls["old_runtime_rollback"]["runtime_template_sha256"] == report["runtimes"]["baseline"]["template_sha256"]
+
+
+def test_fresh_sample_counts_missing_cache(tmp_path, monkeypatch):
+    api = harness_api()
+    parent, census = repository(tmp_path, monkeypatch, provider="claude")
+    worker = api.Worker(parent)
+    try:
+        prepared = worker.request("prepare")
+    finally:
+        worker.close()
+    cache = parent / ".map/.review-target-cache"
+    assert list(cache.glob("*.json"))
+    cache.rename(tmp_path / "withheld-cache")
+    worker = api.Worker(parent)
+    try:
+        worker.request("load", contexts=prepared["contexts"])
+        assert not cache.exists()
+        sample = worker.request("sample", operation="status", required_files=census["changed"])
+        assert sample["full_computations"] > 0
+    finally:
+        worker.close()
+
+
+def test_worker_handles_large_stderr_and_bounded_wait(tmp_path):
+    api = harness_api()
+    script = tmp_path / ".map/scripts/map_step_runner.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys, time\nsys.stderr.write('d' * 1_000_000)\n"
+                      "def _review_target_compute(*args): pass\ndef _review_target(*args): time.sleep(60)\n")
+    worker = api.Worker(tmp_path)
+    try:
+        worker.request("load", contexts=[], timeout=10)
+        with pytest.raises(TimeoutError):
+            worker.request("warm_control", timeout=0.25)
+        assert worker.process.poll() is not None
+    finally:
+        worker.close()

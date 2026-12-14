@@ -9447,6 +9447,46 @@ def _review_observe_submodule(root: Path, revisions: set[str], seen: set[str], n
     return digest.hexdigest()
 
 
+def _review_submodule_content(
+    root: Path, index: bytes, seen: set[str], now_ns: int, *, require_snapshot: bool,
+) -> list[list[str]]:
+    """Bind dirty indexed checkouts separately from the stat-based cache signature."""
+    changed = []
+    for record in index.split(b"\0"):
+        if not record.startswith(b"160000 "):
+            continue
+        header, raw_name = record.split(b"\t", 1)
+        _, revision, stage = header.split(b" ")
+        if stage != b"0":
+            continue  # The parent index already binds every conflict stage.
+        name, expected = os.fsdecode(raw_name), os.fsdecode(revision)
+        child = root / name
+        try:
+            snapshot = _review_submodule_snapshot(child, {expected}, seen, now_ns)
+        except (OSError, _ReviewObservationUnavailable, RuntimeError, subprocess.TimeoutExpired):
+            # Stable unsupported layouts retain the fresh parent Git target. A transient
+            # failure after a successful observation must never publish a partial digest.
+            if require_snapshot:
+                raise _ReviewObservationUnavailable("submodule_observation_changed") from None
+            continue
+        descendants = []
+        if snapshot["links"]:
+            child_index = _review_observation_git(child, "ls-files", "--stage", "-z")
+            descendants = _review_submodule_content(child, child_index, seen | {snapshot["gitdir"]}, now_ns,
+                                                    require_snapshot=require_snapshot)
+        status = _review_observation_git(child, "status", "--porcelain=v1", "-z", "--no-renames",
+                                         "--untracked-files=all", "--ignore-submodules=none")
+        if not status and not descendants and snapshot["head"] == expected:
+            continue  # Preserve clean local_digest values for installed, in-progress rounds.
+        # HEAD and the staged graph cover unchanged blobs. Only changed and untracked
+        # files need their working bytes read, with no child paths added to review scope.
+        paths = {os.fsdecode(entry[3:]) for entry in status.split(b"\0") if entry}
+        files = [_review_file_entry(path, child) for path in sorted(paths)]
+        body = [snapshot["head"], snapshot["graph"], files, descendants]
+        changed.append([name, hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()])
+    return changed
+
+
 def _review_target_observation(
     binding: dict[str, Any], *, include_verification_summary: bool = True,
     observation_time_ns: int | None = None,
@@ -9481,7 +9521,9 @@ def _review_target_observation(
             anchor.append(["explicit", binding["base_ref"], tip, base])
             ref_inputs.append([binding["base_ref"], tip])
             bases.add(base)
-        elif not default:
+        elif default:
+            _, tip, base = default
+        else:
             return {"signature": None, "reason": "review_base_unavailable"}
         links, _, graph = _review_observation_graph(root, bases | {head})
         gitdir = os.fsdecode(_review_observation_git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n"))
@@ -9493,8 +9535,8 @@ def _review_target_observation(
         children = [[name, sorted(revisions), _review_observe_submodule(root / name, revisions, {gitdir}, now_ns)]
                     for name, revisions in sorted(links.items())]
         names: set[str] = set()
-        for base in sorted(bases) or ["HEAD"]:
-            names.update(_review_source_paths(base or "HEAD"))
+        for revision in sorted(bases) or ["HEAD"]:
+            names.update(_review_source_paths(revision))
         home = Path.home()
         xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
         outside = [home / ".gitconfig", xdg / "git" / "config", xdg / "git" / "attributes", xdg / "git" / "ignore",
@@ -9502,6 +9544,10 @@ def _review_target_observation(
         outside.extend(Path(value) for value in (
             _review_git_optional(["config", "--path", key]) for key in ("core.attributesFile", "core.excludesFile"))
             if value)
+        # Parent-only includes can change diff/status semantics without touching config itself.
+        effective_config = _review_observation_git(root, "config", "--null", "--show-origin", "--list")
+        outside.extend(root / os.fsdecode(origin[5:]) for origin in effective_config.split(b"\0")[::2]
+                       if origin.startswith(b"file:"))
         policy_names = _review_policy_names(include_verification_summary=include_verification_summary)
         watched = sorted({*names, *policy_names, *git_files, *(str(path) for path in outside)})
         digest = hashlib.sha256(json.dumps([REVIEW_TARGET_CACHE_SCHEMA, os.getcwd(), head, anchor, _review_embedded_rules()]).encode())
@@ -9515,11 +9561,15 @@ def _review_target_observation(
                 policy_tokens.append(token)
         if _review_observation_graph(root, bases | {head})[2] != graph:
             raise _ReviewObservationUnavailable("submodule_observation_changed")
-        digest.update(json.dumps([identity, graph, children]).encode())
+        digest.update(json.dumps([identity, graph, children,
+                                  hashlib.sha256(effective_config).hexdigest()]).encode())
         # Attribution is separate from the opaque freshness signature and carries no authority.
         classifiers = {key: hashlib.sha256(json.dumps(value).encode()).hexdigest()
                        for key, value in (("refs", ref_inputs), ("policy", policy_tokens))}
-        return {"signature": digest.hexdigest(), "reason": "observed", "classifiers": classifiers}
+        resolved = {"head": head, "base": base, "base_tip": tip,
+                    "policy_tip": default[1] if default else ""}
+        return {"signature": digest.hexdigest(), "reason": "observed", "classifiers": classifiers,
+                "resolved": resolved}
     except _ReviewObservationUnavailable as exc:
         return {"signature": None, "reason": str(exc)}
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
@@ -9606,6 +9656,12 @@ def _review_target_lookup(
         return _review_target_observation(binding, include_verification_summary=include_verification_summary,
                                           observation_time_ns=observation_time_ns)
 
+    def matches_resolved(target: dict[str, Any], observation: dict[str, Any]) -> bool:
+        resolved = observation.get("resolved")
+        return "head" not in target or not resolved or (
+            all(target.get(key) == resolved[key] for key in ("head", "base", "base_tip"))
+            and target.get("trusted_policy", {}).get("revision", "") == resolved["policy_tip"])
+
     before = observe()
     initially_unavailable = before["signature"] is None and before["reason"] != "submodule_observation_changed"
     path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
@@ -9631,7 +9687,7 @@ def _review_target_lookup(
             diagnostic["reason"] = "cache_corrupt"
         if cached_target is not None:
             after = observe()
-            if after == before:
+            if after == before and matches_resolved(cached_target, after):
                 diagnostic.update(outcome="hit", reason="cache_hit")
                 return cached_target
             diagnostic.update(outcome="invalidation", reason="review_observation_changed")
@@ -9644,10 +9700,11 @@ def _review_target_lookup(
         # An exception from the authoritative computation is still a terminal unverified lookup.
         outcome, reason = diagnostic["outcome"], diagnostic["reason"]
         diagnostic.update(outcome="unverified", reason="review_inputs_unavailable")
-        target = _review_target_compute(binding, include_verification_summary=include_verification_summary)
+        target = _review_target_compute(binding, include_verification_summary=include_verification_summary,
+                                        require_submodule_snapshot=before["signature"] is not None)
         diagnostic.update(outcome=outcome, reason=reason)
         after = observe()
-        if after == before:
+        if after == before and matches_resolved(target, after):
             if after["signature"] is None:
                 if initially_unavailable:
                     diagnostic.update(outcome="fallback", reason=_review_cache_reason(after["reason"]))
@@ -9719,6 +9776,7 @@ def _review_target_cache_valid(envelope: Any, signature: str) -> bool:
 
 def _review_target_compute(
     binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
+    require_submodule_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Bind bytes, modes, index, local inputs and merge state without decoding Git paths."""
     # Reuse only observations from this calculation; every caller starts fresh.
@@ -9740,6 +9798,11 @@ def _review_target_compute(
         index = _review_git_bytes("ls-files", "--stage", "-z", "--", *pathspec)
         conflicts = bool(_review_git_bytes("ls-files", "-u", "-z"))
         fingerprint = json.dumps(manifest, sort_keys=True).encode() + index + diff
+        # Git's short diff reports the same dirty marker for distinct child edits.
+        changed_children = _review_submodule_content(Path.cwd().resolve(), index, set(), time.time_ns(),
+                                                     require_snapshot=require_submodule_snapshot)
+        if changed_children:
+            fingerprint += json.dumps(changed_children, sort_keys=True).encode()
         return {"head": head, "base": base, "base_ref": base_ref,
                 "trusted_policy": trusted_policy, "shadow_risk": _review_shadow_risk(base, trusted_policy, inputs=inputs),
                 "security_gate_policy": security_policy,
@@ -12198,6 +12261,8 @@ def capture_review_output(
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
         data = _review_merge_shard_outputs(reviewer, [
             (sid, json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8"))) for sid in shard_ids], row)
+        if not _review_binding_current(row):
+            raise ValueError("Review snapshot or policy changed during shard merge")
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)

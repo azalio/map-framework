@@ -12,7 +12,13 @@ from pathlib import Path
 import pytest
 
 from tests.review_paraphrase_helpers import with_paraphrase
-from tests.review_submodule_fixtures import commit_all, git_at, init_repository
+from tests.review_submodule_fixtures import (
+    GIT_REPOSITORY_ENV,
+    commit_all,
+    git_at,
+    init_repository,
+    make_repository,
+)
 from tests.test_review_trusted_policy import runner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +34,7 @@ def private_environment(root):
         config.write_text("")
     env = dict(os.environ)
     for key in tuple(env):
-        if key in {"CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        if key in {*GIT_REPOSITORY_ENV, "CLAUDE_PROJECT_DIR",
                    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "MAP_UPDATE_PARENT_LEASE"} or key.startswith(
                        ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
             env.pop(key)
@@ -73,16 +79,21 @@ def install(root, provider="claude", checkout=ROOT):
 
 def repository(root, monkeypatch, *, large=False, provider=None):
     """Census after installation: gitlinks are parent entries; child paths are separate."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "CLAUDE_PROJECT_DIR"):
-        monkeypatch.delenv(key, raising=False)
     parent = root / "parent"
     isolate_controller(parent, monkeypatch)
     init_repository(parent)
     (parent / ".gitignore").write_text(".map/\n")
     if provider:
         install(parent, provider)
+        if provider == "codex":
+            assert (parent / ".codex/agents/review-reader.toml").is_file()
+            assert (parent / ".agents/skills/map-review/SKILL.md").is_file()
+            assert not (parent / ".claude").exists()
+        else:
+            assert (parent / ".claude/agents/review-reader.md").is_file()
+            assert (parent / ".claude/skills/map-review/SKILL.md").is_file()
+            assert not (parent / ".codex").exists()
+            assert not (parent / ".agents").exists()
     source = root / "child-source"
     init_repository(source)
     (source / "leaf.txt").write_text("child = 1\n")
@@ -125,6 +136,17 @@ def repository(root, monkeypatch, *, large=False, provider=None):
     return parent, census
 
 
+@pytest.mark.parametrize("build", [make_repository, repository])
+def test_fixture_owns_git_objects(tmp_path, monkeypatch, build):
+    external = tmp_path / "external-objects"
+    external.mkdir()
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(external))
+    build(tmp_path, monkeypatch)
+    assert not list(external.iterdir())
+    assert "GIT_OBJECT_DIRECTORY" not in os.environ
+    assert git_at(tmp_path / "parent", "cat-file", "-t", "HEAD") == "commit"
+
+
 class Computations:
     """Count the actual supplied runtime, never a helper's closed-over generated runner."""
 
@@ -143,7 +165,8 @@ class Computations:
         self.module._review_target_compute = self.original
 
     def warm(self, binding=None):
-        # Intent: let the shipped ten-second racy window settle without modifying its protection.
+        # Two hits inside the racy window still lose their content hashes as inputs age.
+        time.sleep(self.module._REVIEW_RACY_NS / 1_000_000_000 + 0.1)
         for _ in range(16):
             target = self.module._review_target(binding or {})
             before = self.calls

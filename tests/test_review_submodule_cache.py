@@ -165,15 +165,30 @@ def test_submodule_mutation_matrix(tmp_path, monkeypatch, mutation):
     assert calls.calls > count, f"prior observation was incorrectly reused after {mutation}"
     assert after == calls.fresh()
     if mutation in {"already_dirty", "nested_already_dirty", "untracked_edit"}:
-        assert after == before, "dirty-marker equality must not conceal observation invalidation"
+        assert after["local_digest"] != before["local_digest"], "dirty-marker equality must not conceal changed bytes"
 
 
 @pytest.mark.parametrize("origin", ["head", "base"])
 def test_gitlink_in_head_or_base_remains_observed_when_absent_from_index(tmp_path, monkeypatch, origin):
     repository = make_repository(tmp_path, monkeypatch)
+    if origin == "head":
+        # The merge base must genuinely lack the link; merely removing it from the index
+        # otherwise leaves both HEAD and the base as discovery sources.
+        git_at(repository.parent, "checkout", "-q", "main")
+        git_at(repository.parent, "rm", "--cached", "-q", "sm")
+        git_at(repository.parent, "commit", "-qm", "base without link")
+        git_at(repository.parent, "checkout", "-q", "feature")
+        git_at(repository.parent, "merge", "--no-edit", "-q", "main")
+        git_at(repository.parent, "update-index", "--add", "--cacheinfo",
+               f"160000,{repository.second_child_head},sm")
+        git_at(repository.parent, "commit", "-qm", "head-only link")
     git_at(repository.parent, "rm", "--cached", "-q", "sm")
     if origin == "base":
         git_at(repository.parent, "commit", "-qm", "remove link from head")
+    base = git_at(repository.parent, "merge-base", "main", "HEAD")
+    assert not git_at(repository.parent, "ls-files", "--stage", "--", "sm")
+    assert bool(git_at(repository.parent, "ls-tree", "HEAD", "--", "sm")) is (origin == "head")
+    assert bool(git_at(repository.parent, "ls-tree", base, "--", "sm")) is (origin == "base")
     calls = TargetCalls(monkeypatch)
     calls.warm()
     before = calls.calls

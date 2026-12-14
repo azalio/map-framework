@@ -15,7 +15,9 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +80,9 @@ def fixture(root: Path, source: Path, checkout: Path) -> dict[str, Any]:
     from tests.review_submodule_fixtures import commit_all, git_at, init_repository
     from tests.test_review_submodule_delivery import install
 
-    os.environ.update(private_env(root))
+    env = private_env(root)
+    os.environ.clear()
+    os.environ.update(env)
     init_repository(root)
     install(root, checkout=checkout)
     installed_ignore = (root / ".gitignore").read_text()
@@ -146,27 +150,53 @@ class Worker:
         self.root = root
         env = private_env(root)
         env["PYTHONPATH"] = str(ROOT / "src")
-        self.process = subprocess.Popen(
-            [sys.executable, "-B", str(Path(__file__).resolve()), "worker", str(root)],
-            cwd=root,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+        # Diagnostics can exceed a pipe's capacity before a single reply.
+        self.logs = tempfile.TemporaryDirectory()
+        self.stderr = Path(self.logs.name) / "stderr"
+        self.failed = False
+        with self.stderr.open("wb") as stderr:
+            self.process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    "worker",
+                    str(root),
+                ],
+                cwd=root,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                text=True,
+                bufsize=1,
+            )
 
-    def request(self, command: str, **kwargs: Any) -> Any:
+    def _exchange(self, message: str) -> str:
         assert self.process.stdin is not None and self.process.stdout is not None
-        self.process.stdin.write(json.dumps(dict(command=command, **kwargs)) + "\n")
+        self.process.stdin.write(message + "\n")
         self.process.stdin.flush()
-        line = self.process.stdout.readline()
+        return self.process.stdout.readline()
+
+    def request(self, command: str, *, timeout: float = 600, **kwargs: Any) -> Any:
+        message = json.dumps(dict(command=command, **kwargs))
+        # Bound the entire exchange, including partial lines and large requests.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                line = pool.submit(self._exchange, message).result(timeout=timeout)
+            except TimeoutError as exc:
+                self.failed = True
+                self.process.kill()
+                self.process.wait(timeout=30)
+                raise TimeoutError(f"benchmark worker timed out on {command}") from exc
+            except BrokenPipeError:
+                line = ""
         if not line:
-            self.process.wait()
-            assert self.process.stderr is not None
+            self.failed = True
+            self.process.wait(timeout=30)
             raise RuntimeError(
-                f"benchmark worker exited {self.process.returncode}: {self.process.stderr.read()}"
+                f"benchmark worker exited {self.process.returncode}: "
+                f"{self.stderr.read_text(errors='replace')}"
             )
         result = json.loads(line)
         if "worker_error" in result:
@@ -176,12 +206,31 @@ class Worker:
     def close(self) -> None:
         if self.process.stdin is not None:
             self.process.stdin.close()
-        self.process.wait(timeout=30)
-        if self.process.stdout is not None:
-            self.process.stdout.close()
-        if self.process.stderr is not None:
-            self.process.stderr.close()
-        assert self.process.returncode == 0
+        try:
+            self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=30)
+            raise
+        finally:
+            if self.process.stdout is not None:
+                self.process.stdout.close()
+            self.logs.cleanup()
+        assert self.failed or self.process.returncode == 0
+
+
+def snapshot(control: dict[str, Any], root: Path, moment: str) -> None:
+    cache = {
+        str(path.relative_to(root)): sha(path)
+        for path in sorted((root / ".map/.review-target-cache").glob("*.json"))
+    }
+    assert cache, "preservation control requires an existing cache"
+    control[f"cache_files_{moment}"] = cache
+    control[moment] = {
+        "admitted": sha(root / ".map/feature/benchmark-admitted.json"),
+        "ledger": sha(root / ".map/feature/review-verdict-ledger.json"),
+        "cache": digest(cache),
+    }
 
 
 def worker(root: Path) -> None:
@@ -217,21 +266,6 @@ def worker(root: Path) -> None:
             "racy_window_modified": False,
         }
 
-    def cache_files() -> dict[str, str]:
-        files = {
-            str(path.relative_to(root)): sha(path)
-            for path in sorted((root / ".map/.review-target-cache").glob("*.json"))
-        }
-        assert files, "preservation control requires an existing cache"
-        return files
-
-    def image(cache: dict[str, str]) -> dict[str, str]:
-        return {
-            "admitted": sha(saved),
-            "ledger": sha(root / ".map/feature/review-verdict-ledger.json"),
-            "cache": digest(cache),
-        }
-
     def execute(request: dict[str, Any]) -> Any:
         nonlocal contexts
         command = request["command"]
@@ -262,13 +296,14 @@ def worker(root: Path) -> None:
             return {"contexts": contexts, "warmup": warm()}
         if command == "load":
             contexts = request["contexts"]
-            return warm()
+            # The first lookup after restart belongs to the public operation.
+            return {"loaded": len(contexts)}
         if command == "warm_control":
             value = warm()
             try:
-                assert value["full_computations"] == 0, (
-                    f"full_computations={value['full_computations']}"
-                )
+                assert (
+                    value["full_computations"] == 0
+                ), f"full_computations={value['full_computations']}"
             except AssertionError as exc:
                 return {
                     "outcome": "assertion_failure",
@@ -283,28 +318,18 @@ def worker(root: Path) -> None:
                 "executed_lookups": value["lookups"],
             }
         if command == "control":
-            before_cache = cache_files()
-            before = image(before_cache)
             with Computations(module) as counted:
                 result = status(module, contexts[0]["state"])
             assert result["status"] == "context_ready", result
             target = module._review_target({})
             fresh = module._review_target_compute({})
             assert target == fresh
-            after_cache = cache_files()
-            assert before_cache.keys() <= after_cache.keys(), (
-                "rollback/fallback deleted a prior cache file"
-            )
             return {
                 "status": result["status"],
                 "full_computations": counted.calls,
                 "target_sha256": digest(target),
                 "fresh_target_sha256": digest(fresh),
-                "before": before,
-                "after": image(after_cache),
                 "cache_snapshot_scope": "canonical SHA256 of existing relative cache-file paths and byte hashes",
-                "cache_files_before": before_cache,
-                "cache_files_after": after_cache,
                 "manual_state_edits": [],
             }
         assert command == "sample"
@@ -386,6 +411,36 @@ def runtime(root: Path) -> dict[str, str]:
     }
 
 
+def setup_failure_control(work: Path) -> dict[str, Any]:
+    """Make the real entrypoint fail at baseline export, before any measurement."""
+    output = work / "report.json"
+    failed = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "run",
+            "--baseline",
+            "0" * 40,
+            "--work-root",
+            str(work),
+            "--output",
+            str(output),
+        ],
+        cwd=ROOT,
+        env=private_env(work / "controller"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert failed.returncode != 0 and not failed.stdout and not output.exists(), failed
+    return {
+        **json.loads(failed.stderr),
+        "returncode": failed.returncode,
+        "report_written": output.exists(),
+    }
+
+
 def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
     from tests.review_submodule_fixtures import commit_all, init_repository
     from tests.test_review_submodule_delivery import install
@@ -414,11 +469,23 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
         .decode()
         .strip()
     )
-    archive = subprocess.check_output(
-        ["git", "archive", baseline, "src"],
-        cwd=ROOT,
-        env=controller_env,
-    )
+    sequence = 0
+    try:
+        archive = subprocess.check_output(
+            ["git", "archive", baseline, "src"],
+            cwd=ROOT,
+            env=controller_env,
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        failure = {
+            "outcome": "setup_error",
+            "executed_cases": sequence,
+            "exception": type(exc).__name__,
+            "message": exc.stderr.decode(errors="replace").strip(),
+        }
+        print(json.dumps(failure), file=sys.stderr)
+        raise SystemExit(1) from exc
     old = work / "baseline-export"
     old.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive)) as source_tar:
@@ -439,7 +506,7 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
     prepared = {}
     groups: list[dict[str, Any]] = []
     controls: dict[str, Any] = {}
-    sequence = 0
+    runtimes = {v: runtime(Path(fixtures[v]["root"])) for v in VARIANTS}
     try:
         for variant in VARIANTS:
             workers[variant] = Worker(Path(fixtures[variant]["root"]))
@@ -498,7 +565,11 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
         exclude.rename(moved)
         exclude.symlink_to(moved.name)
         try:
-            controls["unobservable_fallback"] = workers["candidate"].request("control")
+            fallback: dict[str, Any] = {}
+            snapshot(fallback, candidate, "before")
+            fallback.update(workers["candidate"].request("control"))
+            snapshot(fallback, candidate, "after")
+            controls["unobservable_fallback"] = fallback
         finally:
             exclude.unlink()
             moved.rename(exclude)
@@ -507,34 +578,31 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
             active.close()
     # Ordinary old installation/restart, then ordinary restore. No state surgery.
     candidate = Path(fixtures["candidate"]["root"])
-    install(candidate, checkout=old)
-    rollback = Worker(candidate)
+    control: dict[str, Any] = {}
+    # Keep the exact timed bytes. A restore stamps a fresh installed_at header.
+    measured = work / "measured-candidate.py"
+    measured.write_bytes(Path(runtimes["candidate"]["path"]).read_bytes())
+    assert sha(measured) == runtimes["candidate"]["sha256"]
+    snapshot(control, candidate, "before")
     try:
-        rollback.request("load", contexts=prepared["candidate"]["contexts"])
-        controls["old_runtime_rollback"] = rollback.request("control")
-        controls["old_runtime_rollback"]["runtime_template_sha256"] = runtime(
-            candidate
-        )["template_sha256"]
-    finally:
+        install(candidate, checkout=old)
+        snapshot(control, candidate, "downgraded")
+        control["runtime_template_sha256"] = runtime(candidate)["template_sha256"]
+        rollback = Worker(candidate)
         try:
-            rollback.close()
+            rollback.request("load", contexts=prepared["candidate"]["contexts"])
+            control.update(rollback.request("control"))
         finally:
-            install(candidate)
-    failed = subprocess.run(
-        [sys.executable, "-c", "import map_benchmark_missing_setup_dependency"],
-        cwd=work,
-        env=private_env(work / "controller"),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert failed.returncode != 0 and "ModuleNotFoundError" in failed.stderr
-    controls["setup_failure"] = {
-        "outcome": "setup_error",
-        "returncode": failed.returncode,
-        "executed_cases": 0,
-        "exception": "ModuleNotFoundError",
-    }
+            rollback.close()
+        snapshot(control, candidate, "replayed")
+    finally:
+        install(candidate)
+    snapshot(control, candidate, "after")
+    restored = runtime(candidate)
+    assert restored["template_sha256"] == runtimes["candidate"]["template_sha256"]
+    control["restored_runtime"] = restored
+    controls["old_runtime_rollback"] = control
+    controls["setup_failure"] = setup_failure_control(work / "failed-setup")
     comparisons: dict[str, Any] = {}
     for life in LIFETIMES:
         comparisons[life] = {}
@@ -561,11 +629,12 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
         "environment": environment,
         "revisions": {
             "baseline": baseline,
-            "candidate": candidate_revision,
+            "candidate": "working-tree",
+            "candidate_head": candidate_revision,
         },
         "harness_sha256": sha(Path(__file__)),
         "fixtures": fixtures,
-        "runtimes": {v: runtime(Path(fixtures[v]["root"])) for v in VARIANTS},
+        "runtimes": runtimes,
         "warmup": {v: prepared[v]["warmup"] for v in VARIANTS},
         "counter_scope": "worker subprocess.Popen launches; full target computations; timed operation only",
         "result_projection": "operation/status/required_files/context_files_count; ephemeral IDs excluded",
@@ -629,11 +698,12 @@ def validate_report(report: Any) -> None:
                 "target_is_advisory": True,
             }
         )
+        require(report["revisions"]["candidate"] == "working-tree")
         require(
             all(
                 isinstance(report["revisions"][v], str)
                 and len(report["revisions"][v]) == 40
-                for v in VARIANTS
+                for v in ("baseline", "candidate_head")
             )
         )
         require(len(report["harness_sha256"]) == 64)
@@ -744,7 +814,10 @@ def validate_report(report: Any) -> None:
                     if g["variant"] == "candidate"
                     else row["full_computations"] > 0
                 )
-                order.append((row["sequence"], g["variant"]))
+                require(type(row["sequence"]) is int)
+                order.append(
+                    (row["sequence"], g["variant"], g["lifetime"], g["operation"])
+                )
             times = [r["elapsed_ms"] for r in rows]
             require(g["median_ms"] == statistics.median(times))
             require(
@@ -755,7 +828,12 @@ def validate_report(report: Any) -> None:
                 len({r["worker_pid"] for r in rows})
                 == (1 if g["lifetime"] == "persistent" else n)
             )
-        require(sorted(order) == list(enumerate(list(VARIANTS) * (8 * n))))
+        order.sort()
+        for index in range(0, len(order), 2):
+            first, second = order[index : index + 2]
+            require(first[:2] == (index, "baseline"))
+            require(second[:2] == (index + 1, "candidate"))
+            require(first[2:] == second[2:])
         for life in LIFETIMES:
             for op in OPERATIONS:
                 pair = {
@@ -797,7 +875,8 @@ def validate_report(report: Any) -> None:
             and setup["returncode"] != 0
             and (setup["executed_cases"] == 0)
         )
-        require(setup["exception"] != "AssertionError")
+        require(setup["exception"] == "CalledProcessError")
+        require(setup["report_written"] is False)
         for name in ("unobservable_fallback", "old_runtime_rollback"):
             control = controls[name]
             require(
@@ -808,41 +887,34 @@ def validate_report(report: Any) -> None:
                 control["target_sha256"] == control["fresh_target_sha256"]
                 and len(control["target_sha256"]) == 64
             )
-            require(
-                set(control["before"])
-                == set(control["after"])
-                == {"admitted", "ledger", "cache"}
-            )
-            require(
-                all(
-                    control["before"][field] == control["after"][field]
-                    for field in ("admitted", "ledger")
-                )
-            )
-            require(
-                all(
-                    len(value) == 64
-                    for image in (control["before"], control["after"])
-                    for value in image.values()
-                )
-            )
             require(control["manual_state_edits"] == [])
             require(
                 control["cache_snapshot_scope"]
                 == "canonical SHA256 of existing relative cache-file paths and byte hashes"
             )
-            for moment in ("before", "after"):
+            moments: tuple[str, ...] = ("before", "after")
+            if name == "old_runtime_rollback":
+                moments = ("before", "downgraded", "replayed", "after")
+            for moment in moments:
+                image = control[moment]
+                require(
+                    isinstance(image, dict)
+                    and set(image) == {"admitted", "ledger", "cache"}
+                )
+                require(all(len(value) == 64 for value in image.values()))
+                for field in ("admitted", "ledger"):
+                    require(image[field] == control["before"][field])
                 cache_files = control[f"cache_files_{moment}"]
                 require(isinstance(cache_files, dict) and bool(cache_files))
-                require(control[moment]["cache"] == digest(cache_files))
-            require(
-                control["cache_files_before"].keys()
-                <= control["cache_files_after"].keys()
-            )
+                require(image["cache"] == digest(cache_files))
+                require(control["cache_files_before"].items() <= cache_files.items())
         require(
             controls["old_runtime_rollback"]["runtime_template_sha256"]
             == report["runtimes"]["baseline"]["template_sha256"]
         )
+        restored = controls["old_runtime_rollback"]["restored_runtime"]
+        require(all(restored[k] == report["runtimes"]["candidate"][k] for k in ("path", "template_sha256")))
+        require(len(restored["sha256"]) == 64)
     except (
         AssertionError,
         KeyError,

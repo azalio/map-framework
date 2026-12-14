@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import tarfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -126,10 +125,6 @@ def worker(module, driver, operation, provider):
                                        mode="lightweight" if operation == "prepare" else "normal")
             if operation == "prepare":
                 assert admitted["mode"] == "lightweight" and admitted["scheduled_reviewers"] == ["monitor"]
-            if operation == "old_pending":
-                # Intent: the old parent-only signature changes when newly installed inputs age out
-                # of the shipped racy window. Settle normally before counting its ACK/progress setup.
-                time.sleep(module._REVIEW_RACY_NS / 1_000_000_000 + 0.1)
             counted.warm()
             before = counted.calls
             for context in contexts:
@@ -147,7 +142,11 @@ def worker(module, driver, operation, provider):
         elif operation in {"resume", "upgrade"}:
             data = json.loads(saved.read_text())
             for context in data["contexts"]:
-                assert status(module, context["state"])["status"] == "context_pending"
+                state = context["state"]
+                restored = status(module, state)
+                assert restored["status"] == "context_pending"
+                for field in ("remaining", "remaining_count", "pending_chunk"):
+                    assert restored[field] == state[field], field
             if operation == "resume":
                 assert counted.calls == 0, "fresh installed interpreter recomputed a warmed target"
             else:

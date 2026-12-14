@@ -9,6 +9,11 @@ from typing import Any
 
 from tests.test_review_trusted_policy import runner
 
+GIT_REPOSITORY_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
 
 def git_at(directory: Path, *args: str, data: bytes | None = None) -> str:
     result = subprocess.run(["git", *args], cwd=directory, input=data, capture_output=True, check=True)
@@ -46,7 +51,7 @@ def make_repository(root: Path, monkeypatch: Any, *, nested: bool = False, name:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS"):
+    for key in (*GIT_REPOSITORY_ENV, "GIT_CONFIG_PARAMETERS"):
         monkeypatch.delenv(key, raising=False)
     source = root / "child-source"
     init_repository(source)
