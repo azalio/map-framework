@@ -10,9 +10,12 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mapify_cli.delivery.managed_file_copier import extract_metadata
 from mapify_cli.delivery.template_renderer import render_tree
 from tests.test_review_submodule_delivery import (
+    LARGE_DELIVERY_TIMEOUT,
     ROOT,
     ROUND,
     Computations,
@@ -190,6 +193,7 @@ def worker(module, driver, operation, provider):
     print(json.dumps(output))
 
 
+@pytest.mark.timeout(LARGE_DELIVERY_TIMEOUT)
 def test_installed_delivery_in_fresh_processes(tmp_path, monkeypatch):
     root, census = repository(tmp_path, monkeypatch, large=True, provider="codex")
     prepared = child(root, "prepare", provider="codex")

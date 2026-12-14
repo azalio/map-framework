@@ -510,7 +510,9 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
     try:
         for variant in VARIANTS:
             workers[variant] = Worker(Path(fixtures[variant]["root"]))
-            prepared[variant] = workers[variant].request("prepare")
+            # Setup delivers every shard of the 10,850-entry fixture before
+            # warming the cache. Keep the shorter deadline for timed samples.
+            prepared[variant] = workers[variant].request("prepare", timeout=1800)
             controls[f"{variant}_warm_zero_contract"] = workers[variant].request(
                 "warm_control"
             )

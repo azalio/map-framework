@@ -23,6 +23,9 @@ from tests.test_review_trusted_policy import runner
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUND = "submodule-delivery"
+# Both providers validate a 10,850-entry repository with 26 live submodules.
+# Under xdist this can take longer than CI's five minutes on macOS.
+LARGE_DELIVERY_TIMEOUT = 1800
 
 
 def private_environment(root):
@@ -276,6 +279,7 @@ def assert_all_captured(contexts, results):
             assert result["shards_captured"] == shards
 
 
+@pytest.mark.timeout(LARGE_DELIVERY_TIMEOUT)
 def test_large_warmed_public_delivery(tmp_path, monkeypatch):
     parent, census = repository(tmp_path, monkeypatch, large=True, provider="claude")
     with Computations(runner) as counted:

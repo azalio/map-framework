@@ -94,6 +94,9 @@ def observed(study):
     return witness, output, work, env
 
 
+# Any of the three study consumers can start the fixture on an xdist worker.
+# Its subprocess enforces its own 3300s limit. Keep CI's timeout for assertions.
+@pytest.mark.timeout(func_only=True)
 def test_paired_validation_benchmark(study, capsys):
     witness, _, work, env = observed(study)
     report = witness["report"]
@@ -215,6 +218,7 @@ def assert_distributions(report):
             assert speedup["strict_separation_confirmed"] is confirmed
 
 
+@pytest.mark.timeout(func_only=True)
 def test_benchmark_result_contract(study, tmp_path):
     witness, _, _, _ = observed(study)
     report = witness["report"]
@@ -311,6 +315,7 @@ def test_benchmark_result_contract(study, tmp_path):
         api.read_report(derived, expected_sha256=derived_sha)
 
 
+@pytest.mark.timeout(func_only=True)
 def test_baseline_failure_and_fallback_controls(study):
     witness, _, _, _ = observed(study)
     report = witness["report"]
