@@ -8903,7 +8903,7 @@ def _read_review_ledger(directory: Path) -> dict[str, Any]:
 
 
 def _review_git(*args: str) -> str:
-    result = subprocess.run(["git", *args], capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, text=True, timeout=10, check=False)
     if result.returncode:
         raise ValueError(f"Cannot verify review target: git {args[0]} failed")
     return result.stdout.strip()
@@ -8918,7 +8918,8 @@ def _review_git_optional(args: list[str]) -> str:
 
 
 def _review_git_bytes(*args: str) -> bytes:
-    result = subprocess.run(["git", *args], capture_output=True, timeout=10, check=False)
+    # Read-only diffs can otherwise refresh a child's racy index on every computation.
+    result = subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, timeout=10, check=False)
     if result.returncode:
         raise ValueError(f"Cannot verify review target: git {args[0]} failed")
     return result.stdout
@@ -8928,11 +8929,23 @@ def _review_control_path(name: str) -> bool:
     return name == ".map/config.yaml" or name.startswith(".map/scripts/")
 
 
-def _review_source_paths(base: str) -> list[str]:
+def _review_source_paths(base: str, *, head: str = "HEAD", tree_links: dict[str, set[str]] | None = None) -> list[str]:
     """Include tracked controls, never branch artifacts or untracked .map noise."""
     tracked = set(_review_git_bytes("ls-files", "-z", "--cached").split(b"\0"))
-    for revision in {base, "HEAD"}:
-        tracked.update(_review_git_bytes("ls-tree", "-r", "--name-only", "-z", revision).split(b"\0"))
+    for revision in {base, head}:
+        if tree_links is None:
+            tracked.update(_review_git_bytes("ls-tree", "-r", "--name-only", "-z", revision).split(b"\0"))
+            continue
+        # Retain gitlinks from the same trees as the inventory, even after git rm --cached.
+        for record in _review_git_bytes("ls-tree", "-r", "-z", revision).split(b"\0"):
+            if not record:
+                continue
+            header, raw_name = record.split(b"\t", 1)
+            tracked.add(raw_name)
+            if header.startswith(b"160000 "):
+                name = os.fsdecode(raw_name)
+                if not name.startswith(".map/") or _review_control_path(name):
+                    tree_links.setdefault(name, set()).add(os.fsdecode(header.split()[-1]))
     local = set(_review_git_bytes("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))
     return sorted(os.fsdecode(name) for name in tracked | local if name and (
         not name.startswith(b".map/") or (name in tracked and _review_control_path(os.fsdecode(name)))
@@ -8984,9 +8997,11 @@ def _review_source_status(paths: list[str]) -> bytes:
 
 
 class _ReviewTargetInputs(TypedDict):
+    head: str
     base: str | None
     names: list[str]
     changed: set[bytes]
+    tree_links: dict[str, set[str]]
 
 
 _REVIEW_PROMPT_POLICY: ContextVar[dict[str, Any] | None] = ContextVar("review_prompt_policy", default=None)
@@ -9034,11 +9049,12 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
             raise ValueError("Trusted default policy revision is unavailable")
         # Authority survives failures in HEAD ancestry or policy discovery.
         result.update({"revision": revision, "ref": ref})
-        base = _review_git("merge-base", revision, "HEAD")
+        head = (inputs["head"] or "HEAD") if inputs is not None else "HEAD"
+        base = _review_git("merge-base", revision, head)
         result["base"] = base
         changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base, "--").split(b"\0"))
         changed.update(_review_git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-        names = _review_source_paths(base)
+        names = _review_source_paths(base, head=head, tree_links=inputs["tree_links"] if inputs is not None else None)
         if inputs is not None:
             inputs.update({"base": base, "names": names, "changed": changed})
         sources = set(names)
@@ -9081,14 +9097,15 @@ def _review_shadow_risk(
     reasons: list[str] = []
     sensitive = False
     unknown = policy["status"] != "verified" or not base
+    head = (inputs["head"] or "HEAD") if inputs is not None else "HEAD"
     try:
         if inputs is not None and inputs.get("base") == base:
             changed = inputs["changed"]
             sources = set(inputs["names"])
         else:
-            changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base or "HEAD", "--").split(b"\0"))
+            changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base or head, "--").split(b"\0"))
             changed.update(_review_git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-            sources = set(_review_source_paths(base or "HEAD"))
+            sources = set(_review_source_paths(base or head, head=head))
         for raw in sorted(changed):
             if not raw or os.fsdecode(raw) not in sources:
                 continue
@@ -9105,7 +9122,7 @@ def _review_shadow_risk(
                 reasons.append(f"Non-regular changed input: {name}")
                 continue
             # Inspect both removed and added operations, including deletion/rename sources.
-            before = _review_git_bytes("ls-tree", "-z", base or "HEAD", "--", name)
+            before = _review_git_bytes("ls-tree", "-z", base or head, "--", name)
             content = path.read_bytes() if path.is_file() else b""
             if before:
                 metadata = before.split(b"\t", 1)[0].split()
@@ -9179,11 +9196,11 @@ def _validate_explicit_review_ref(ref: Any) -> None:
         raise ValueError("base_ref must be a nonempty Git ref, not an option or whitespace")
 
 
-def _review_explicit_base(ref: str) -> tuple[str, str]:
+def _review_explicit_base(ref: str, *, head: str = "HEAD") -> tuple[str, str]:
     """Resolve once, then derive ancestry from the immutable tip."""
     _validate_explicit_review_ref(ref)
     tip = _review_git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-    base = _review_git("merge-base", tip, "HEAD")
+    base = _review_git("merge-base", tip, head)
     if not tip or not base:
         raise ValueError("Explicit review base has no resolvable commit or merge-base")
     return base, tip
@@ -9249,7 +9266,7 @@ def _review_admitted_binding(branch: str | None = None) -> dict[str, Any]:
     return _review_admitted_row(branch).get("binding", {})
 
 
-REVIEW_TARGET_CACHE_SCHEMA = "review_target_cache.v1"
+REVIEW_TARGET_CACHE_SCHEMA = "review_target_cache.v2"
 # Intent: a file touched this recently may change again inside one timestamp tick, so its bytes join the signature.
 _REVIEW_RACY_NS = 10_000_000_000
 
@@ -9275,17 +9292,495 @@ def _review_stat_token(path: str, now_ns: int) -> list[Any]:
     return token
 
 
-def _review_target_signature(
+class _ReviewObservationUnavailable(ValueError):
+    """Only stable, non-sensitive reason codes cross the observation boundary."""
+
+
+def _review_observation_git(root: Path, *args: str, missing_ok: bool = False) -> bytes:
+    """Read one repository explicitly, without locks, helpers or promisor fetches."""
+    env = os.environ.copy()
+    if root != Path.cwd().resolve():
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+                    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            env.pop(key, None)
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    # Config reads cannot invoke fsmonitor; inspect their effective values without masking the guard.
+    options = [] if args[0] == "config" else ["-c", "core.fsmonitor=false"]
+    result = subprocess.run(["git", *options, *args], cwd=root, env=env,
+                            capture_output=True, timeout=10, check=False)
+    if result.returncode and not (missing_ok and result.returncode == 1):
+        raise _ReviewObservationUnavailable("submodule_git_unavailable")
+    return result.stdout
+
+
+def _review_parse_null_config(raw: bytes, root: Path) -> tuple[set[Path], set[str], list[bytes]]:
+    """Parse `git config --null --show-origin --list` once for origins, promisor and selected keys."""
+    origins: set[Path] = set()
+    present: set[str] = set()
+    fsmonitor: list[bytes] = []
+    parts = raw.split(b"\0")
+    for index in range(0, len(parts) - 1, 2):
+        origin, entry = parts[index], parts[index + 1]
+        if origin.startswith(b"file:"):
+            origins.add(root / os.fsdecode(origin[5:]))
+        raw_key, sep, raw_val = entry.partition(b"\n")
+        key = os.fsdecode(raw_key).strip().lower()
+        if key == "extensions.partialclone" or (key.startswith("remote.") and key.endswith(".promisor")):
+            raise _ReviewObservationUnavailable("submodule_promisor_unsupported")
+        if key in {"core.attributesfile", "core.excludesfile"}:
+            present.add(key)
+        elif key == "core.fsmonitor":
+            fsmonitor.append(raw_val.strip().lower() if sep else b"true")
+    return origins, present, fsmonitor
+
+
+def _review_observation_local_objects(root: Path) -> None:
+    # Older Git versions do not honor GIT_NO_LAZY_FETCH. Refuse promisor layouts before object reads.
+    if _review_observation_git(root, "config", "--get-regexp",
+                               r"^(extensions\.partialclone|remote\..*\.promisor)$", missing_ok=True):
+        raise _ReviewObservationUnavailable("submodule_promisor_unsupported")
+
+
+def _review_git_env_digest() -> str:
+    keys = {"HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES"}
+    keys.update(key for key in os.environ if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))
+    items = [[key, os.environ.get(key)] for key in sorted(keys)]
+    return hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).hexdigest()
+
+
+def _review_is_local_metadata(path: Path, bases: tuple[Path, ...]) -> bool:
+    """Check whether `path` resides under one of `bases` without resolving a final symlink."""
+    try:
+        parent = path.parent.resolve()
+    except OSError:
+        return True
+    return any(parent == base or base in parent.parents for base in bases)
+
+
+def _review_observation_token(
+    path: Path, now_ns: int, *, required: bool = False, identity: bool = False,
+    allow_dir: bool = False, follow_external_symlinks: bool = False, force_hash: bool = False,
+) -> list[Any]:
+    """Unlike an optional parent watch, a denied child input is never absence."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        if not required:
+            return ["missing"]
+        raise _ReviewObservationUnavailable("submodule_input_missing") from None
+    except OSError:
+        raise _ReviewObservationUnavailable("submodule_input_unreadable") from None
+    if identity:
+        if not stat.S_ISDIR(info.st_mode):
+            raise _ReviewObservationUnavailable("submodule_layout_unsupported")
+        # Directory timestamps include irrelevant ignored files; discovery watches relevant membership.
+        return [info.st_mode, info.st_dev, info.st_ino]
+    token: list[Any] = [info.st_mode, info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns]
+    try:
+        if stat.S_ISLNK(info.st_mode):
+            link_target = os.readlink(path)
+            if not follow_external_symlinks:
+                token.append(link_target)
+                return token
+            ext_token: list[Any] = ["symlink", info.st_mode, info.st_dev, info.st_ino,
+                                    info.st_mtime_ns, info.st_ctime_ns, link_target]
+            try:
+                target = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                ext_token.append("missing_target")
+                return ext_token
+            if not stat.S_ISREG(target.st_mode):
+                raise _ReviewObservationUnavailable("submodule_metadata_unsupported")
+            with path.open("rb") as stream:
+                ext_token.append([target.st_mode, target.st_dev, target.st_ino, target.st_size,
+                                  target.st_mtime_ns, target.st_ctime_ns,
+                                  hashlib.sha256(stream.read()).hexdigest()])
+            return ext_token
+        if stat.S_ISDIR(info.st_mode):
+            if allow_dir and not required:
+                return ["dir", info.st_mode]
+            raise _ReviewObservationUnavailable("submodule_layout_unsupported")
+        if stat.S_ISREG(info.st_mode):
+            with path.open("rb") as stream:
+                if required or force_hash or now_ns - max(info.st_mtime_ns, info.st_ctime_ns) < _REVIEW_RACY_NS:
+                    token.append(hashlib.sha256(stream.read()).hexdigest())
+        else:
+            raise _ReviewObservationUnavailable("submodule_layout_unsupported")
+    except OSError:
+        raise _ReviewObservationUnavailable("submodule_input_unreadable") from None
+    return token
+
+
+def _review_collect_watched_dirs(
+    root: Path, ignored_dirs: set[bytes], skip_dirs: set[bytes],
+) -> tuple[list[list[Any]], set[Path]]:
+    """Capture non-ignored directories and any `.gitignore` files inside them for fast-path validation."""
+    root_bytes = os.fsencode(root)
+    watched: list[list[Any]] = []
+    gitignores: set[Path] = set()
+    for dirpath, dirs, files in os.walk(root_bytes, topdown=True, followlinks=False):
+        kept: list[bytes] = []
+        for entry in dirs:
+            if entry == b".git":
+                continue
+            full = os.path.join(dirpath, entry)
+            if full in ignored_dirs or full in skip_dirs or os.path.islink(full):
+                continue
+            kept.append(entry)
+        dirs[:] = kept
+        info = os.lstat(dirpath)
+        rel = os.fsdecode(os.path.relpath(dirpath, root_bytes))
+        entries_sha = hashlib.sha256(b"\0".join(sorted(os.listdir(dirpath)))).hexdigest()
+        watched.append([rel, [info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns],
+                        entries_sha])
+        if b".gitignore" in files:
+            gitignores.add(Path(os.fsdecode(os.path.join(dirpath, b".gitignore"))))
+    return watched, gitignores
+
+
+def _review_watched_dirs_match(root: Path, watched_dirs: list[list[Any]], now_ns: int) -> bool:
+    for item in watched_dirs:
+        if not isinstance(item, list) or len(item) != 3:
+            return False
+        rel, expected_stat, expected_sha = item
+        if not isinstance(rel, str) or not isinstance(expected_stat, list) or not isinstance(expected_sha, str):
+            return False
+        d_bytes = os.fsencode(root if rel == "." else root / rel)
+        try:
+            info = os.lstat(d_bytes)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if [info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns] != expected_stat:
+            return False
+        if now_ns - max(info.st_mtime_ns, info.st_ctime_ns) < _REVIEW_RACY_NS:
+            try:
+                actual_sha = hashlib.sha256(b"\0".join(sorted(os.listdir(d_bytes)))).hexdigest()
+            except OSError:
+                return False
+            if actual_sha != expected_sha:
+                return False
+    return True
+
+
+def _review_ref_and_object_guards(gitdir: Path, common: Path, now_ns: int) -> tuple[list[Any], list[Any]] | None:
+    if (gitdir / "reftable").exists() or (common / "reftable").exists():
+        return None
+    try:
+        head_raw = (gitdir / "HEAD").read_bytes()
+    except OSError:
+        return None
+    ref_paths: list[Path] = [common / "packed-refs"]
+    if head_raw.startswith(b"ref: "):
+        ref_rel = os.fsdecode(head_raw[5:].strip())
+        if not ref_rel or Path(ref_rel).is_absolute() or ".." in Path(ref_rel).parts:
+            return None
+        ref_paths.extend([gitdir / ref_rel, common / ref_rel])
+    ref_guards = [[str(p), _review_observation_token(p, now_ns, force_hash=True)] for p in ref_paths]
+    obj_guards: list[Any] = [
+        [str(p), _review_observation_token(p, now_ns, force_hash=True)]
+        for p in (common / "shallow", common / "info/grafts", common / "objects/info/alternates")
+    ]
+    for obj_dir in (common / "objects", common / "objects/pack"):
+        try:
+            info = obj_dir.lstat()
+            obj_guards.append([str(obj_dir), [info.st_mode, info.st_dev, info.st_ino]
+                               if stat.S_ISDIR(info.st_mode) else ["not_dir"]])
+        except FileNotFoundError:
+            obj_guards.append([str(obj_dir), ["missing"]])
+        except OSError:
+            return None
+    return ref_guards, obj_guards
+
+
+def _review_tokenize_metadata(
+    local_paths: list[str], external_paths: list[str], gitdir: Path, now_ns: int,
+) -> list[list[Any]]:
+    required_paths = {str(gitdir / "HEAD"), str(gitdir / "index")}
+    external_set = set(external_paths)
+    for raw in local_paths:
+        if Path(raw).is_symlink():
+            raise _ReviewObservationUnavailable("submodule_metadata_unsupported")
+    all_paths = sorted(set(local_paths) | external_set)
+    return [
+        [raw, _review_observation_token(
+            Path(raw), now_ns, required=raw in required_paths,
+            follow_external_symlinks=raw in external_set)]
+        for raw in all_paths
+    ]
+
+
+def _review_observation_graph(root: Path, revisions: set[str]) -> tuple[dict[str, set[str]], set[str], str]:
+    """NUL records preserve literal paths, including gitlinks no longer in the index."""
+    index = _review_observation_git(root, "ls-files", "--stage", "-z")
+    records = [(True, index)]
+    records.extend((False, _review_observation_git(root, "ls-tree", "-r", "-z", revision))
+                   for revision in sorted(revisions))
+    links: dict[str, set[str]] = {}
+    names: set[str] = set()
+    digest = hashlib.sha256()
+    for staged, data in records:
+        digest.update(json.dumps([staged, len(data)]).encode())
+        digest.update(data)
+        for record in data.split(b"\0"):
+            if not record:
+                continue
+            header, raw_name = record.split(b"\t", 1)
+            mode, middle, last = header.split(b" ")
+            name = os.fsdecode(raw_name)
+            if Path(name).is_absolute() or any(part in {"", ".", "..", ".git"} for part in name.split("/")):
+                raise _ReviewObservationUnavailable("submodule_path_unsupported")
+            names.add(name)
+            if mode == b"160000":
+                if staged and last != b"0":
+                    raise _ReviewObservationUnavailable("submodule_unmerged")
+                links.setdefault(name, set()).add(os.fsdecode(middle if staged else last))
+    return links, names, digest.hexdigest()
+
+
+def _review_submodule_snapshot(
+    root: Path, revisions: set[str], seen: set[str], now_ns: int, *,
+    allow_missing_history: bool = False, include_metadata: bool = True,
+    plan_hint: dict[str, Any] | None = None, plan_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate the child's own Git entry before any Git discovery can walk upward."""
+    if root.resolve() != root.absolute():
+        raise _ReviewObservationUnavailable("submodule_checkout_replaced")
+    checkout = _review_observation_token(root, now_ns, required=True, identity=True)
+    entry = root / ".git"
+    entry_token = _review_observation_token(entry, now_ns, required=True, identity=entry.is_dir())
+    if entry.is_symlink():
+        raise _ReviewObservationUnavailable("submodule_layout_unsupported")
+    if entry.is_dir():
+        gitdir = entry.resolve(strict=True)
+    else:
+        data = entry.read_bytes().removesuffix(b"\n")
+        if not data.startswith(b"gitdir: ") or b"\0" in data:
+            raise _ReviewObservationUnavailable("submodule_gitfile_invalid")
+        gitdir = (root / os.fsdecode(data[8:])).resolve(strict=True)
+    if str(gitdir) in seen:
+        raise _ReviewObservationUnavailable("submodule_cycle")
+    git_identity = _review_observation_token(gitdir, now_ns, required=True, identity=True)
+    common_file = gitdir / "commondir"
+    common_token = _review_observation_token(common_file, now_ns, force_hash=True)
+    common = ((gitdir / os.fsdecode(common_file.read_bytes().removesuffix(b"\n"))).resolve(strict=True)
+              if common_token != ["missing"] else gitdir)
+    common_identity = _review_observation_token(common, now_ns, required=True, identity=True)
+
+    env_digest = _review_git_env_digest() if include_metadata else ""
+    revisions_sorted = sorted(revisions)
+    if (include_metadata and isinstance(plan_hint, dict)
+            and plan_hint.get("env_digest") == env_digest
+            and plan_hint.get("revisions") == revisions_sorted
+            and plan_hint.get("checkout") == checkout
+            and plan_hint.get("entry") == entry_token
+            and plan_hint.get("gitdir") == str(gitdir)
+            and plan_hint.get("git_identity") == git_identity
+            and plan_hint.get("common") == str(common)
+            and plan_hint.get("common_identity") == common_identity
+            and plan_hint.get("commondir") == common_token
+            and isinstance(plan_hint.get("local_metadata"), list)
+            and isinstance(plan_hint.get("external_metadata"), list)
+            and isinstance(plan_hint.get("watched_dirs"), list)):
+        tokens = _review_tokenize_metadata(
+            plan_hint["local_metadata"], plan_hint["external_metadata"], gitdir, now_ns)
+        guards = _review_ref_and_object_guards(gitdir, common, now_ns)
+        if (tokens == plan_hint.get("metadata_tokens")
+                and guards is not None
+                and guards[0] == plan_hint.get("ref_guards")
+                and guards[1] == plan_hint.get("object_guards")
+                and _review_watched_dirs_match(root, plan_hint["watched_dirs"], now_ns)):
+            if plan_out is not None:
+                plan_out.update(plan_hint)
+            raw_links = plan_hint.get("links", {})
+            links = {name: set(revs) for name, revs in raw_links.items()}
+            return {"root": str(root), "checkout": checkout, "entry": entry_token, "gitdir": str(gitdir),
+                    "git_identity": git_identity, "common": str(common), "common_identity": common_identity,
+                    "commondir": common_token, "head": plan_hint["head"], "graph": plan_hint["graph"],
+                    "links": links, "names": set(plan_hint["names"]), "config": plan_hint["config"],
+                    "metadata": tokens, "_local_metadata": plan_hint["local_metadata"],
+                    "_external_metadata": plan_hint["external_metadata"], "_ref_guards": guards[0]}
+
+    top = os.fsdecode(_review_observation_git(root, "rev-parse", "--show-toplevel").removesuffix(b"\n"))
+    actual_git = os.fsdecode(_review_observation_git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n"))
+    if Path(top).resolve() != root or Path(actual_git).resolve() != gitdir:
+        raise _ReviewObservationUnavailable("submodule_checkout_replaced")
+    config = _review_observation_git(root, "config", "--null", "--show-origin", "--list")
+    origins, present_keys, _ = _review_parse_null_config(config, root)
+    head = os.fsdecode(_review_observation_git(root, "rev-parse", "--verify", "HEAD^{commit}").strip())
+    # Cache observation requires every gitlink. A fresh binding can still cover
+    # the live checkout when a shallow clone lacks an older parent revision.
+    available = {head}
+    for revision in sorted(revisions - {head}):
+        if _review_observation_git(root, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}",
+                                   missing_ok=allow_missing_history):
+            available.add(revision)
+    links, names, graph = _review_observation_graph(root, available)
+    if not include_metadata:
+        return {"root": str(root), "checkout": checkout, "entry": entry_token, "gitdir": str(gitdir),
+                "git_identity": git_identity, "common": str(common), "common_identity": common_identity,
+                "commondir": common_token, "head": head, "graph": graph, "links": links, "names": names}
+    metadata = {gitdir / "HEAD", gitdir / "index", common / "config", gitdir / "config.worktree",
+                common / "packed-refs", common / "info/attributes", common / "info/exclude", root / ".gitmodules"}
+    metadata.update(origins)
+    home = Path.home()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    metadata.update({home / ".gitconfig", xdg / "git/config", xdg / "git/attributes", xdg / "git/ignore",
+                     Path("/etc/gitconfig")})
+    for key in ("core.attributesFile", "core.excludesFile"):
+        if key.lower() in present_keys:
+            value = _review_observation_git(root, "config", "--path", "--get", key, missing_ok=True).removesuffix(b"\n")
+            if value:
+                metadata.add(root / os.fsdecode(value))
+    names.update(os.fsdecode(name) for name in _review_observation_git(
+        root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0") if name)
+    for name in names:
+        for directory in (Path(name).parent, *Path(name).parent.parents):
+            metadata.update({root / directory / ".gitignore", root / directory / ".gitattributes"})
+    bases = (root, gitdir, common)
+    local_meta = sorted(str(path) for path in metadata if _review_is_local_metadata(path, bases))
+    external_meta = sorted(str(path) for path in metadata if not _review_is_local_metadata(path, bases))
+    tokens = _review_tokenize_metadata(local_meta, external_meta, gitdir, now_ns)
+    config_digest = hashlib.sha256(config).hexdigest()
+    guards = _review_ref_and_object_guards(gitdir, common, now_ns)
+    if plan_out is not None and guards is not None:
+        ignored_raw = _review_observation_git(
+            root, "ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z")
+        ignored_dirs = {os.fsencode((root / os.fsdecode(item.rstrip(b"/"))).absolute())
+                        for item in ignored_raw.split(b"\0") if item.endswith(b"/")}
+        link_dirs = {os.fsencode((root / link).absolute()) for link in links}
+        watched_dirs, _ = _review_collect_watched_dirs(root, ignored_dirs, link_dirs)
+        plan_out.update({
+            "env_digest": env_digest, "revisions": revisions_sorted, "checkout": checkout,
+            "entry": entry_token, "gitdir": str(gitdir), "git_identity": git_identity,
+            "common": str(common), "common_identity": common_identity, "commondir": common_token,
+            "head": head, "graph": graph, "links": {k: sorted(v) for k, v in links.items()},
+            "names": sorted(names), "config": config_digest, "local_metadata": local_meta,
+            "external_metadata": external_meta, "metadata_tokens": tokens,
+            "ref_guards": guards[0], "object_guards": guards[1], "watched_dirs": watched_dirs,
+        })
+    return {"root": str(root), "checkout": checkout, "entry": entry_token, "gitdir": str(gitdir),
+            "git_identity": git_identity, "common": str(common), "common_identity": common_identity,
+            "commondir": common_token, "head": head, "graph": graph, "links": links, "names": names,
+            "config": config_digest, "metadata": tokens, "_local_metadata": local_meta,
+            "_external_metadata": external_meta, "_ref_guards": guards[0] if guards is not None else None}
+
+
+def _review_observe_submodule(
+    root: Path, revisions: set[str], seen: set[str], now_ns: int, *,
+    plan_hint: dict[str, Any] | None = None, plan_out: dict[str, Any] | None = None,
+) -> str:
+    snap_plan_out: dict[str, Any] | None = {} if plan_out is not None else None
+    before = _review_submodule_snapshot(
+        root, revisions, seen, now_ns,
+        plan_hint=plan_hint.get("snapshot") if isinstance(plan_hint, dict) else None,
+        plan_out=snap_plan_out)
+    digest = hashlib.sha256()
+    for name in sorted(before["names"] - before["links"].keys()):
+        digest.update(json.dumps([name, _review_observation_token(root / name, now_ns, allow_dir=True)]).encode())
+    descendants = seen | {before["gitdir"]}
+    raw_child_hints = plan_hint.get("children") if isinstance(plan_hint, dict) else None
+    child_hints: dict[str, Any] = raw_child_hints if isinstance(raw_child_hints, dict) else {}
+    child_plans: dict[str, Any] = {}
+    for name, child_revisions in sorted(before["links"].items()):
+        sub_out: dict[str, Any] | None = {} if plan_out is not None else None
+        digest.update(json.dumps([name, sorted(child_revisions), _review_observe_submodule(
+            root / name, child_revisions, descendants, now_ns,
+            plan_hint=child_hints.get(name), plan_out=sub_out)]).encode())
+        if sub_out:
+            child_plans[name] = sub_out
+    # Recheck identity, metadata and ref guards in pure Python (0 subprocesses) to detect mid-observation drift.
+    entry = root / ".git"
+    gitdir = Path(before["gitdir"])
+    common = Path(before["common"])
+    if (root.resolve() != root.absolute()
+            or _review_observation_token(root, now_ns, required=True, identity=True) != before["checkout"]
+            or _review_observation_token(entry, now_ns, required=True, identity=entry.is_dir()) != before["entry"]
+            or _review_observation_token(gitdir, now_ns, required=True, identity=True) != before["git_identity"]
+            or _review_observation_token(gitdir / "commondir", now_ns, force_hash=True) != before["commondir"]
+            or _review_observation_token(common, now_ns, required=True, identity=True) != before["common_identity"]
+            or _review_tokenize_metadata(before["_local_metadata"], before["_external_metadata"], gitdir, now_ns)
+            != before["metadata"]):
+        raise _ReviewObservationUnavailable("submodule_observation_changed")
+    if before["_ref_guards"] is not None:
+        guards = _review_ref_and_object_guards(gitdir, common, now_ns)
+        if guards is None or guards[0] != before["_ref_guards"]:
+            raise _ReviewObservationUnavailable("submodule_observation_changed")
+    if plan_out is not None and snap_plan_out:
+        plan_out.update({"snapshot": snap_plan_out, "children": child_plans})
+    # Sets and internal helper keys belong only to discovery; the digest carries deterministic state.
+    stable = {key: value for key, value in before.items()
+              if key not in {"names", "links"} and not key.startswith("_")}
+    digest.update(json.dumps(stable, sort_keys=True).encode())
+    return digest.hexdigest()
+
+
+def _review_submodule_content(
+    root: Path, index: bytes, tree_links: dict[str, set[str]], seen: set[str], now_ns: int, *, require_snapshot: bool,
+) -> list[list[str]]:
+    """Bind dirty checkouts reachable from the index, HEAD or review base."""
+    indexed = {}
+    for record in index.split(b"\0"):
+        if not record.startswith(b"160000 "):
+            continue
+        header, raw_name = record.split(b"\t", 1)
+        _, revision, stage = header.split(b" ")
+        if stage != b"0":
+            continue  # The parent index already binds every conflict stage.
+        indexed[os.fsdecode(raw_name)] = os.fsdecode(revision)
+    changed = []
+    for name in sorted(indexed.keys() | tree_links.keys()):
+        revisions = tree_links.get(name, set())
+        if name in indexed:
+            revisions = revisions | {indexed[name]}
+        child = root / name
+        try:
+            snapshot = _review_submodule_snapshot(child, revisions, seen, now_ns,
+                                                  allow_missing_history=not require_snapshot,
+                                                  include_metadata=False)
+        except (OSError, _ReviewObservationUnavailable, RuntimeError, subprocess.TimeoutExpired):
+            # Stable unsupported layouts retain the fresh parent Git target. A transient
+            # failure after a successful observation must never publish a partial digest.
+            if require_snapshot:
+                raise _ReviewObservationUnavailable("submodule_observation_changed") from None
+            continue
+        descendants = []
+        if snapshot["links"]:
+            child_index = _review_observation_git(child, "ls-files", "--stage", "-z")
+            descendants = _review_submodule_content(child, child_index, snapshot["links"],
+                                                    seen | {snapshot["gitdir"]}, now_ns, require_snapshot=require_snapshot)
+        status = _review_observation_git(child, "status", "--porcelain=v1", "-z", "--no-renames",
+                                         "--untracked-files=all", "--ignore-submodules=none")
+        expected = {indexed[name]} if name in indexed else revisions
+        if not status and not descendants and snapshot["head"] in expected:
+            continue  # Preserve clean local_digest values for installed, in-progress rounds.
+        # HEAD and the staged graph cover unchanged blobs. Only changed and untracked
+        # files need their working bytes read, with no child paths added to review scope.
+        paths = {os.fsdecode(entry[3:]) for entry in status.split(b"\0") if entry}
+        files = [_review_file_entry(path, child) for path in sorted(paths)]
+        body = [snapshot["head"], snapshot["graph"], files, descendants]
+        changed.append([name, hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()])
+    return changed
+
+
+def _review_target_observation(
     binding: dict[str, Any], *, include_verification_summary: bool = True,
-) -> str | None:
+    observation_time_ns: int | None = None,
+    plan_hint: dict[str, Any] | None = None, plan_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Cheap digest of every signal the target reads: refs, HEAD, index, git config and stat of watched files.
 
     Any change to one of these changes the digest, so a cached target is only reused for an identical
-    observation. None means the target must not be cached (signals unavailable, or submodules present whose
-    checkout state this signature does not cover); the caller then computes it fresh.
+    observation. Unavailable inputs carry a stable reason and require fresh computation.
     """
     try:
-        now_ns = time.time_ns()
+        now_ns = time.time_ns() if observation_time_ns is None else observation_time_ns
+        root = Path.cwd().resolve()
+        env_digest = _review_git_env_digest()
         head, *git_files = _review_git(
             "rev-parse", "HEAD", "--git-path", "index", "--git-path", "config", "--git-path", "config.worktree",
             "--git-path", "info/exclude", "--git-path", "info/attributes").splitlines()
@@ -9294,36 +9789,198 @@ def _review_target_signature(
         for name in _REVIEW_BASE_CANDIDATE_REFS:
             revision = _review_git_optional(["rev-parse", "--verify", f"{name}^{{commit}}"])
             if revision:
-                default = [name, revision, _review_git("merge-base", revision, "HEAD")]
+                default = [name, revision, _review_git("merge-base", revision, head)]
                 break
         bases = {default[2]} if default else set()
         anchor: list[Any] = ["default", default]
+        ref_inputs = [default[:2]]
         if "base_ref" in binding:
-            base, tip = _review_explicit_base(binding["base_ref"])
+            base, tip = _review_explicit_base(binding["base_ref"], head=head)
             anchor.append(["explicit", binding["base_ref"], tip, base])
+            ref_inputs.append([binding["base_ref"], tip])
             bases.add(base)
-        elif not default:
-            return None
-        if re.search(rb"(?:^|\0)160000 ", _review_git_bytes("ls-files", "--stage", "-z")):
-            return None  # Intent: a submodule's own checkout and dirt are not covered by this signature.
+        elif default:
+            _, tip, base = default
+        else:
+            return {"signature": None, "reason": "review_base_unavailable"}
+
+        parent_hint = plan_hint.get("parent") if isinstance(plan_hint, dict) and isinstance(plan_hint.get("parent"), dict) else None
+        index_path = Path(git_files[0])
+        if not index_path.is_absolute():
+            index_path = root / index_path
+        index_guard = _review_observation_token(index_path, now_ns, required=True, force_hash=True)
+        bases_sorted = sorted(bases)
+
+        used_parent_plan = False
+        gitdir = ""
+        common = Path()
+        effective_config_digest = ""
+        links: dict[str, set[str]] = {}
+        graph = ""
         names: set[str] = set()
-        for base in sorted(bases) or ["HEAD"]:
-            names.update(_review_source_paths(base or "HEAD"))
-        home = Path.home()
-        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-        outside = [home / ".gitconfig", xdg / "git" / "config", xdg / "git" / "attributes", xdg / "git" / "ignore",
-                   Path("/etc/gitconfig")]
-        outside.extend(Path(value) for value in (
-            _review_git_optional(["config", "--path", key]) for key in ("core.attributesFile", "core.excludesFile"))
-            if value)
+        outside_paths: list[str] = []
+        identity: list[Any] = []
+        parent_plan_record: dict[str, Any] | None = None
+
+        if (parent_hint is not None
+                and parent_hint.get("env_digest") == env_digest
+                and parent_hint.get("root") == str(root)
+                and parent_hint.get("head") == head
+                and parent_hint.get("bases") == bases_sorted
+                and parent_hint.get("git_files") == git_files
+                and parent_hint.get("index_guard") == index_guard
+                and isinstance(parent_hint.get("config_guards"), list)
+                and isinstance(parent_hint.get("exclude_guards"), list)
+                and isinstance(parent_hint.get("watched_dirs"), list)
+                and isinstance(parent_hint.get("gitdir"), str)
+                and isinstance(parent_hint.get("common"), str)):
+            cand_gitdir = Path(parent_hint["gitdir"])
+            cand_common = Path(parent_hint["common"])
+            cand_identity = [[str(path.resolve()), _review_observation_token(path, now_ns, required=True, identity=True)]
+                             for path in (root, cand_gitdir, cand_common)]
+            cfg_guards = [[raw, _review_observation_token(Path(raw), now_ns, force_hash=True,
+                                                          follow_external_symlinks=not is_local)]
+                          for raw, is_local in parent_hint["config_guard_specs"]]
+            exc_guards = [[raw, _review_observation_token(Path(raw), now_ns, force_hash=True,
+                                                          follow_external_symlinks=not is_local)]
+                          for raw, is_local in parent_hint["exclude_guard_specs"]]
+            if (cand_identity == parent_hint.get("dir_identity")
+                    and cfg_guards == parent_hint["config_guards"]
+                    and exc_guards == parent_hint["exclude_guards"]
+                    and _review_watched_dirs_match(root, parent_hint["watched_dirs"], now_ns)):
+                used_parent_plan = True
+                gitdir = parent_hint["gitdir"]
+                common = cand_common
+                effective_config_digest = parent_hint["effective_config_digest"]
+                links = {k: set(v) for k, v in parent_hint["links"].items()}
+                graph = parent_hint["graph"]
+                names = set(parent_hint["names"])
+                outside_paths = list(parent_hint["outside_paths"])
+                identity = cand_identity
+                parent_plan_record = parent_hint
+
+        if not used_parent_plan:
+            effective_config = _review_observation_git(root, "config", "--null", "--show-origin", "--list")
+            origins, present_keys, fsmonitor_values = _review_parse_null_config(effective_config, root)
+            monitor = fsmonitor_values[-1] if fsmonitor_values else b""
+            if monitor and monitor not in {b"false", b"no", b"off", b"0"}:
+                raise _ReviewObservationUnavailable("review_fsmonitor_unsupported")
+            effective_config_digest = hashlib.sha256(effective_config).hexdigest()
+            links, tracked_names, graph = _review_observation_graph(root, bases | {head})
+            gitdir = os.fsdecode(_review_observation_git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n"))
+            common = root / os.fsdecode(_review_observation_git(root, "rev-parse", "--git-common-dir").removesuffix(b"\n"))
+            # Directory identity ignores cache writes while fencing same-address checkout/admin replacement.
+            identity = [[str(path.resolve()), _review_observation_token(path, now_ns, required=True, identity=True)]
+                        for path in (root, Path(gitdir), common)]
+            local_names = {os.fsdecode(item) for item in _review_observation_git(
+                root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0") if item}
+            names = {item for item in tracked_names | local_names
+                     if not item.startswith(".map/") or (item in tracked_names and _review_control_path(item))}
+            home = Path.home()
+            xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+            outside: list[Path] = [home / ".gitconfig", xdg / "git" / "config", xdg / "git" / "attributes",
+                                   xdg / "git" / "ignore", Path("/etc/gitconfig")]
+            extra_excludes: list[Path] = []
+            for key in ("core.attributesFile", "core.excludesFile"):
+                if key.lower() in present_keys:
+                    value = _review_observation_git(root, "config", "--path", "--get", key, missing_ok=True).removesuffix(b"\n")
+                    if value:
+                        resolved_cfg = root / os.fsdecode(value)
+                        outside.append(resolved_cfg)
+                        if key == "core.excludesFile":
+                            extra_excludes.append(resolved_cfg)
+            outside.extend(origins)
+            resolved_outside: list[Path] = []
+            for path in outside:
+                if path.is_symlink():
+                    try:
+                        resolved_outside.append(path.resolve())
+                    except OSError:
+                        pass
+            outside.extend(resolved_outside)
+            outside_paths = sorted({str(path) for path in outside})
+            if plan_out is not None:
+                ignored_raw = _review_observation_git(
+                    root, "ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z")
+                ignored_dirs = {os.fsencode((root / os.fsdecode(item.rstrip(b"/"))).absolute())
+                                for item in ignored_raw.split(b"\0") if item.endswith(b"/")}
+                skip_dirs = {os.fsencode((root / link).absolute()) for link in links}
+                skip_dirs.add(os.fsencode((root / ".map").absolute()))
+                watched_dirs, repo_gitignores = _review_collect_watched_dirs(root, ignored_dirs, skip_dirs)
+                parent_bases = (root, Path(gitdir).resolve(), common.resolve())
+                cfg_paths = sorted({
+                    *(Path(p) if Path(p).is_absolute() else root / p for p in git_files[1:3]),
+                    *origins, home / ".gitconfig", xdg / "git" / "config", Path("/etc/gitconfig"),
+                }, key=str)
+                cfg_specs = [[str(p), _review_is_local_metadata(p, parent_bases)] for p in cfg_paths]
+                cfg_guards = [[raw, _review_observation_token(Path(raw), now_ns, force_hash=True,
+                                                              follow_external_symlinks=not is_local)]
+                              for raw, is_local in cfg_specs]
+                exc_paths = sorted({
+                    Path(git_files[3]) if Path(git_files[3]).is_absolute() else root / git_files[3],
+                    xdg / "git" / "ignore", *extra_excludes, *repo_gitignores,
+                }, key=str)
+                exc_specs = [[str(p), _review_is_local_metadata(p, parent_bases)] for p in exc_paths]
+                exc_guards = [[raw, _review_observation_token(Path(raw), now_ns, force_hash=True,
+                                                              follow_external_symlinks=not is_local)]
+                              for raw, is_local in exc_specs]
+                parent_plan_record = {
+                    "env_digest": env_digest, "root": str(root), "head": head, "bases": bases_sorted,
+                    "git_files": git_files, "index_guard": index_guard, "gitdir": gitdir, "common": str(common),
+                    "dir_identity": identity, "effective_config_digest": effective_config_digest,
+                    "links": {k: sorted(v) for k, v in links.items()}, "graph": graph,
+                    "names": sorted(names), "outside_paths": outside_paths,
+                    "config_guard_specs": cfg_specs, "config_guards": cfg_guards,
+                    "exclude_guard_specs": exc_specs, "exclude_guards": exc_guards,
+                    "watched_dirs": watched_dirs,
+                }
+
+        identity = [*identity, [str(Path(__file__).resolve()), hashlib.sha256(Path(__file__).read_bytes()).hexdigest()]]
+        raw_child_hints = plan_hint.get("children") if isinstance(plan_hint, dict) else None
+        child_hints: dict[str, Any] = raw_child_hints if isinstance(raw_child_hints, dict) else {}
+        child_plans: dict[str, Any] = {}
+        children = []
+        for name, revisions in sorted(links.items()):
+            sub_out: dict[str, Any] | None = {} if plan_out is not None else None
+            children.append([name, sorted(revisions), _review_observe_submodule(
+                root / name, revisions, {gitdir}, now_ns, plan_hint=child_hints.get(name), plan_out=sub_out)])
+            if sub_out:
+                child_plans[name] = sub_out
         policy_names = _review_policy_names(include_verification_summary=include_verification_summary)
-        watched = sorted({*names, *policy_names, *git_files, *(str(path) for path in outside)})
+        watched = sorted({*names, *policy_names, *git_files, *outside_paths})
         digest = hashlib.sha256(json.dumps([REVIEW_TARGET_CACHE_SCHEMA, os.getcwd(), head, anchor, _review_embedded_rules()]).encode())
+        policy_tokens = []
         for name in watched:
-            digest.update(json.dumps([name, _review_stat_token(name, now_ns)]).encode())
-        return digest.hexdigest()
+            if name in links:
+                continue  # The child identity and relevant membership replace noisy checkout-directory stats.
+            token = [name, _review_stat_token(name, now_ns)]
+            digest.update(json.dumps(token).encode())
+            if name in policy_names:
+                policy_tokens.append(token)
+        # Immutable commit trees cannot change; re-checking the parent index hash catches mid-observation graph drift.
+        if _review_observation_token(index_path, now_ns, required=True, force_hash=True) != index_guard:
+            raise _ReviewObservationUnavailable("submodule_observation_changed")
+        if plan_out is not None and parent_plan_record is not None:
+            plan_out.update({"parent": parent_plan_record, "children": child_plans})
+        digest.update(json.dumps([identity, graph, children, effective_config_digest]).encode())
+        # Attribution is separate from the opaque freshness signature and carries no authority.
+        classifiers = {key: hashlib.sha256(json.dumps(value).encode()).hexdigest()
+                       for key, value in (("refs", ref_inputs), ("policy", policy_tokens))}
+        resolved = {"head": head, "base": base, "base_tip": tip,
+                    "policy_tip": default[1] if default else ""}
+        return {"signature": digest.hexdigest(), "reason": "observed", "classifiers": classifiers,
+                "resolved": resolved}
+    except _ReviewObservationUnavailable as exc:
+        return {"signature": None, "reason": str(exc)}
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-        return None
+        return {"signature": None, "reason": "review_inputs_unavailable"}
+
+
+def _review_target_signature(
+    binding: dict[str, Any], *, include_verification_summary: bool = True,
+) -> str | None:
+    """Compatibility wrapper: unavailable observations retain the existing fresh-compute path."""
+    return _review_target_observation(binding, include_verification_summary=include_verification_summary)["signature"]
 
 
 def _review_target_cache_path(
@@ -9341,77 +9998,246 @@ def _review_target_cache_path(
 def _review_target(
     binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
 ) -> dict[str, Any]:
-    """Return the review target, reusing a cached one only for an identical cheap-signal observation.
-
-    Staleness detection is unchanged: the signature covers HEAD, the default/explicit base refs, the index and
-    git config files, and the stat identity (plus bytes for recently touched files) of every file the full
-    computation reads. Any difference recomputes. Unverifiable targets and failures are never cached.
-    """
-    binding = {} if binding is None else binding
-    signature = _review_target_signature(binding, include_verification_summary=include_verification_summary)
-    if signature is None:
-        return _review_target_compute(binding, include_verification_summary=include_verification_summary)
-    path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
+    """Report one best-effort, lookup-local diagnostic without changing review evidence."""
+    enabled = os.environ.get("MAP_REVIEW_CACHE_DIAGNOSTICS") == "1"
+    started = time.monotonic() if enabled else 0.0
+    diagnostic = {"outcome": "unverified", "reason": "review_inputs_unavailable", "full_recomputations": 0}
     try:
-        cached = json.loads(path.read_text(encoding="utf-8"))
-        if (isinstance(cached, dict) and cached.get("schema") == REVIEW_TARGET_CACHE_SCHEMA
-                and cached.get("signature") == signature and isinstance(cached.get("target"), dict)):
-            return cached["target"]
-    except (OSError, ValueError):
-        pass
+        return _review_target_lookup(binding, include_verification_summary=include_verification_summary,
+                                     diagnostic=diagnostic)
+    finally:
+        if enabled:
+            elapsed = (time.monotonic() - started) * 1000
+            event = {"schema": "review_target_cache_diagnostic.v1", **diagnostic,
+                     "elapsed_ms": max(0.0, elapsed) if math.isfinite(elapsed) else 0.0}
+            try:
+                sys.stderr.write(json.dumps(event) + "\n")
+            except Exception:  # noqa: BLE001, S110 - diagnostic sinks cannot replace lookup results/errors.
+                pass  # A broken diagnostic sink must preserve the lookup result or original exception.
+
+
+def _review_cache_reason(reason: Any) -> str:
+    """Only fixed categories may cross the diagnostic boundary, including on failure."""
+    allowed = {
+        "submodule_input_missing", "submodule_input_unreadable", "submodule_git_unavailable",
+        "submodule_layout_unsupported", "submodule_checkout_replaced", "submodule_gitfile_invalid",
+        "submodule_cycle", "submodule_path_unsupported", "submodule_unmerged",
+        "submodule_metadata_unsupported", "submodule_promisor_unsupported", "submodule_observation_changed",
+        "review_inputs_unavailable", "review_base_unavailable", "explicit_base_unavailable",
+        "review_fsmonitor_unsupported", "review_observation_changed",
+    }
+    return reason if isinstance(reason, str) and reason in allowed else "review_inputs_unavailable"
+
+
+def _review_cache_invalidation(cached: dict[str, Any], observation: dict[str, Any]) -> str:
+    old, new = cached.get("classifiers"), observation.get("classifiers")
+    if (not isinstance(old, dict) or not isinstance(new, dict)
+            or any(not isinstance(old.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", old[key])
+                   for key in ("refs", "policy"))):
+        return "review_observation_changed"
+    if old["refs"] != new["refs"]:
+        return "ref_changed"
+    if old["policy"] != new["policy"]:
+        return "policy_changed"
+    return "source_changed"
+
+
+def _review_target_lookup(
+    binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
+    diagnostic: dict[str, Any],
+) -> dict[str, Any]:
+    """Fence cache reads, computation and atomic publication with consistent observations."""
+    binding = {} if binding is None else binding
+    # Keep aging out of the racy window from looking like drift within one lookup.
+    # Later writes still hash: their ctime is newer than this cutoff (including restored/future mtimes).
+    observation_time_ns = time.time_ns()
+
+    path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
+    plan_hint: dict[str, Any] | None = None
+    try:
+        # Read only an untrusted observation hint here via open(), keeping Path.read_text() inside the observation fence.
+        with path.open("rb") as raw_stream:
+            raw_hint = json.loads(raw_stream.read().decode("utf-8"))
+        if (isinstance(raw_hint, dict) and raw_hint.get("schema") == REVIEW_TARGET_CACHE_SCHEMA
+                and isinstance(raw_hint.get("observation_plan"), dict)):
+            plan_hint = raw_hint["observation_plan"]
+    except (OSError, ValueError, RecursionError):
+        plan_hint = None
+
+    def observe(hint: dict[str, Any] | None = None, plan_out: dict[str, Any] | None = None) -> dict[str, Any]:
+        return _review_target_observation(binding, include_verification_summary=include_verification_summary,
+                                          observation_time_ns=observation_time_ns,
+                                          plan_hint=hint, plan_out=plan_out)
+
+    def matches_resolved(target: dict[str, Any], observation: dict[str, Any]) -> bool:
+        resolved = observation.get("resolved")
+        return "head" not in target or not resolved or (
+            all(target.get(key) == resolved[key] for key in ("head", "base", "base_tip"))
+            and target.get("trusted_policy", {}).get("revision", "") == resolved["policy_tip"])
+
+    before_plan: dict[str, Any] = {}
+    before = observe(plan_hint, before_plan)
+    active_hint = before_plan or plan_hint
+    initially_unavailable = before["signature"] is None and before["reason"] != "submodule_observation_changed"
+    if before["signature"] is not None:
+        cached_target = None
+        diagnostic.update(outcome="miss", reason="cache_missing")
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if _review_target_cache_valid(cached, before["signature"]):
+                cached_target = cached["target"]
+            elif isinstance(cached, dict) and cached.get("schema") != REVIEW_TARGET_CACHE_SCHEMA:
+                diagnostic["reason"] = "cache_incompatible"
+            elif (isinstance(cached, dict) and isinstance(cached.get("signature"), str)
+                  and _review_target_cache_valid(cached, cached["signature"])):
+                diagnostic.update(outcome="invalidation", reason=_review_cache_invalidation(cached, before))
+            else:
+                diagnostic["reason"] = "cache_corrupt"
+        except FileNotFoundError:
+            pass
+        except OSError:
+            diagnostic["reason"] = "cache_unreadable"
+        except (ValueError, RecursionError):
+            diagnostic["reason"] = "cache_corrupt"
+        if cached_target is not None:
+            after = observe(active_hint)
+            if after == before and matches_resolved(cached_target, after):
+                diagnostic.update(outcome="hit", reason="cache_hit")
+                return cached_target
+            diagnostic.update(outcome="invalidation", reason="review_observation_changed")
+            before = after
     target: dict[str, Any] = {}
-    # Intent: git may refresh the index while computing; retry once so such a self-inflicted change is not cached stale.
+    after = before
+    # Git can refresh its index during computation. Retry once, never return the last mixed calculation.
     for _ in range(2):
-        target = _review_target_compute(binding, include_verification_summary=include_verification_summary)
-        after = _review_target_signature(binding, include_verification_summary=include_verification_summary)
-        if after is not None and after == signature:
+        diagnostic["full_recomputations"] += 1
+        # An exception from the authoritative computation is still a terminal unverified lookup.
+        outcome, reason = diagnostic["outcome"], diagnostic["reason"]
+        diagnostic.update(outcome="unverified", reason="review_inputs_unavailable")
+        target = _review_target_compute(binding, include_verification_summary=include_verification_summary,
+                                        require_submodule_snapshot=before["signature"] is not None)
+        diagnostic.update(outcome=outcome, reason=reason)
+        after_plan: dict[str, Any] = {}
+        after = observe(active_hint, after_plan)
+        if after_plan:
+            active_hint = after_plan
+        if after == before and matches_resolved(target, after):
+            if after["signature"] is None:
+                if initially_unavailable:
+                    diagnostic.update(outcome="fallback", reason=_review_cache_reason(after["reason"]))
+                    if "head" not in target and after["reason"] in {"review_inputs_unavailable", "review_base_unavailable"}:
+                        diagnostic["outcome"] = "unverified"
+                    return target  # Stable unsupported layouts retain authoritative fresh-compute semantics.
+                break
             if "head" in target:
                 try:
+                    path = _review_target_cache_path(binding, include_verification_summary=include_verification_summary)
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write_text(path, json.dumps({"schema": REVIEW_TARGET_CACHE_SCHEMA,
-                                                        "signature": signature, "target": target}))
+                    envelope = {"schema": REVIEW_TARGET_CACHE_SCHEMA, "signature": after["signature"], "target": target,
+                                "classifiers": after.get("classifiers")}
+                    if after_plan:
+                        envelope["observation_plan"] = after_plan
+                    envelope["payload_checksum"] = _review_target_cache_checksum(envelope)
+                    atomic_write_text(path, json.dumps(envelope))
                 except (OSError, TypeError, ValueError):
                     pass  # Intent: the cache is an optimization; a failed write must never fail a review.
+                published = observe(active_hint)
+                if published != after:
+                    before = published
+                    initially_unavailable = False
+                    continue
+            if "head" not in target:
+                diagnostic.update(outcome="unverified", reason=_review_cache_reason(target.get("unverified_reason")))
+            return target
+        initially_unavailable = False
+        if after["signature"] is None:
             break
-        if after is None:
-            break
-        signature = after
-    return target
+        before = after
+    reason = after["reason"] if after["signature"] is None else "review_observation_changed"
+    diagnostic.update(outcome="unverified", reason=_review_cache_reason(reason))
+    if "base_ref" in binding:
+        raise ValueError(f"Cannot verify explicit review target: {reason}")
+    return {"reusable": False, "unverified_reason": reason,
+            "trusted_policy": target["trusted_policy"], "security_gate_policy": target["security_gate_policy"]}
+
+
+def _review_target_cache_checksum(envelope: dict[str, Any]) -> str:
+    body = {key: value for key, value in envelope.items() if key != "payload_checksum"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def _review_target_cache_valid(envelope: Any, signature: str) -> bool:
+    """Integrity detects accidental corruption; it grants no authority against same-user resealing."""
+    if (not isinstance(envelope, dict) or envelope.get("schema") != REVIEW_TARGET_CACHE_SCHEMA
+            or envelope.get("signature") != signature
+            or envelope.get("payload_checksum") != _review_target_cache_checksum(envelope)):
+        return False
+    target = envelope.get("target")
+    if not isinstance(target, dict) or not all(isinstance(target.get(key), dict)
+                                            for key in ("trusted_policy", "shadow_risk", "security_gate_policy")):
+        return False
+    policy, shadow, security = (target[key] for key in ("trusted_policy", "shadow_risk", "security_gate_policy"))
+    return (all(isinstance(target.get(key), str) for key in ("head", "base", "base_ref", "base_tip"))
+            and all(isinstance(target.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", target[key])
+                    for key in ("local_digest", "diff_digest", "policy_hash"))
+            and all(isinstance(target.get(key), list) and all(isinstance(name, str) for name in target[key])
+                    for key in ("required_files", "context_files"))
+            and all(isinstance(target.get(key), bool) for key in ("reusable", "conflicts"))
+            and all(isinstance(policy.get(key), str) for key in ("status", "ref", "revision", "hash"))
+            and isinstance(policy.get("files"), list)
+            and all(isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("path", "blob", "content"))
+                    for item in policy["files"])
+            and all(isinstance(shadow.get(key), str) for key in ("mode", "tier"))
+            and all(isinstance(shadow.get(key), bool) for key in ("uncertain", "relaxation_authorized"))
+            and isinstance(shadow.get("reasons"), list) and all(isinstance(item, str) for item in shadow["reasons"])
+            and all(isinstance(security.get(key), str) for key in ("mode", "source", "revision")))
 
 
 def _review_target_compute(
     binding: dict[str, Any] | None = None, *, include_verification_summary: bool = True,
+    require_submodule_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Bind bytes, modes, index, local inputs and merge state without decoding Git paths."""
-    # Reuse only observations from this calculation; every caller starts fresh.
-    inputs: _ReviewTargetInputs = {"base": None, "names": [], "changed": set()}
+    # Pin ancestry and inventory to the same commit even if the branch moves and moves back.
+    head = _review_git_optional(["rev-parse", "HEAD"])
+    inputs: _ReviewTargetInputs = {"head": head, "base": None, "names": [], "changed": set(), "tree_links": {}}
     binding = {} if binding is None else binding
     explicit = "base_ref" in binding
-    explicit_base, explicit_tip = _review_explicit_base(binding["base_ref"]) if explicit else ("", "")
+    explicit_base, explicit_tip = _review_explicit_base(binding["base_ref"], head=head) if explicit else ("", "")
     trusted_policy = _review_trusted_policy(inputs=inputs)
     security_policy = _review_security_policy(trusted_policy)
     try:
-        head = _review_git("rev-parse", "HEAD")
+        if not head:
+            raise ValueError("Cannot verify review target: git rev-parse failed")
         base = explicit_base if explicit else trusted_policy.get("base", "")
         base_ref = binding["base_ref"] if explicit else trusted_policy.get("ref", "")
-        names = inputs["names"] if inputs.get("base") == base else _review_source_paths(base or "HEAD")
+        if inputs["base"] == base:
+            names, tree_links = inputs["names"], inputs["tree_links"]
+        else:
+            tree_links = {}
+            names = _review_source_paths(base or head, head=head, tree_links=tree_links)
         pathspec = _review_source_pathspec(names)
         manifest = [_review_file_entry(name) for name in names]
         dirty = _review_source_status(names)
-        diff = _review_git_bytes("diff", "--binary", base or "HEAD", "--", *pathspec)
+        diff = _review_git_bytes("diff", "--binary", base or head, "--", *pathspec)
         index = _review_git_bytes("ls-files", "--stage", "-z", "--", *pathspec)
         conflicts = bool(_review_git_bytes("ls-files", "-u", "-z"))
         fingerprint = json.dumps(manifest, sort_keys=True).encode() + index + diff
+        # Git's short diff reports the same dirty marker for distinct child edits.
+        changed_children = _review_submodule_content(Path.cwd().resolve(), index, tree_links, set(), time.time_ns(),
+                                                     require_snapshot=require_submodule_snapshot)
+        if changed_children:
+            fingerprint += json.dumps(changed_children, sort_keys=True).encode()
         return {"head": head, "base": base, "base_ref": base_ref,
                 "trusted_policy": trusted_policy, "shadow_risk": _review_shadow_risk(base, trusted_policy, inputs=inputs),
                 "security_gate_policy": security_policy,
                 "base_tip": explicit_tip if explicit else trusted_policy.get("revision", ""),
-                "reusable": bool(base) and not dirty and not conflicts,
+                "reusable": bool(base) and not dirty and not changed_children and not conflicts,
                 "local_digest": hashlib.sha256(fingerprint).hexdigest(),
                 "diff_digest": hashlib.sha256(diff).hexdigest(),
                 "policy_hash": _review_policy(trusted_policy=trusted_policy,
                                               include_verification_summary=include_verification_summary),
-                "required_files": _review_changed_paths(base or "HEAD", names),
+                "required_files": _review_changed_paths(base or head, names),
                 "context_files": names, "conflicts": conflicts}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         if explicit:
@@ -11837,27 +12663,35 @@ def capture_review_output(
         candidate_errors = _review_candidate_declaration_errors(data)
         if candidate_errors:
             raise ValueError("Invalid candidate declaration: " + "; ".join(candidate_errors))
+    if not _review_binding_current(row):
+        raise ValueError("Review snapshot or policy changed before capture publication")
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
     if shard:
+        captured = row.setdefault("shard_receipts", {}).setdefault(key, {})
+        missing = [sid for sid in shard_ids if sid != shard and sid not in captured]
+        incoming = data
+        if not missing:
+            # Validate the merge before publishing a new shard or replacing an accepted one.
+            data = _review_merge_shard_outputs(reviewer, [
+                (sid, incoming if sid == shard else json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8")))
+                for sid in shard_ids], row)
+            if not _review_binding_current(row):
+                raise ValueError("Review snapshot or policy changed during shard merge")
         shard_dir = root / "review-shards" / round_id.encode().hex() / (ordering or "default") / shard
         shard_dir.mkdir(parents=True, exist_ok=True)
         shard_artifact = shard_dir / f"shard-{reviewer}.json"
-        _write_json_file(shard_artifact, data)
-        row.setdefault("shard_receipts", {}).setdefault(key, {})[shard] = {
+        _write_json_file(shard_artifact, incoming)
+        captured[shard] = {
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
-        captured = row["shard_receipts"][key]
-        missing = [sid for sid in shard_ids if sid not in captured]
         shard_state = {"shard": shard, "shards_captured": sorted(captured), "shards_missing": missing, "merged": not missing}
         if missing:
             # Intent: a partial set of shards never produces the canonical capture, so completeness stays INCOMPLETE.
             row.get("receipts", {}).pop(key, None)
             _write_json_file(root / "review-verdict-ledger.json", ledger)
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
-        data = _review_merge_shard_outputs(reviewer, [
-            (sid, json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8"))) for sid in shard_ids], row)
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)
