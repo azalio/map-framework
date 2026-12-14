@@ -7,6 +7,7 @@ import json
 import math
 import os
 import platform
+import select
 import statistics
 import subprocess
 import sys
@@ -390,13 +391,12 @@ def test_worker_handles_large_stderr_and_bounded_wait(tmp_path):
             worker.request("warm_control", timeout=0.25)
         assert time.monotonic() - start < 2.25
         assert worker.process.poll() is not None
-        pid = int((tmp_path / "child.pid").read_text())
-        while True:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            assert time.monotonic() - start < 2.25, "worker child survived timeout"
-            time.sleep(0.01)
+        assert int((tmp_path / "child.pid").read_text()) > 0
+        # The sleeping child holds stdout until exit. A zombie has released it
+        # even when the host has not yet reaped its PID.
+        reply = worker.process.stdout
+        remaining = max(0, start + 2.25 - time.monotonic())
+        assert select.select([reply], [], [], remaining)[0], "worker child survived timeout"
+        assert reply.read(1) == b""
     finally:
         worker.close()

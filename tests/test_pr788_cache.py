@@ -2,10 +2,16 @@
 
 import hashlib
 import json
+import subprocess
 
 import pytest
 
-from tests.review_submodule_fixtures import TargetCalls, git_at, make_repository
+from tests.review_submodule_fixtures import (
+    TargetCalls,
+    commit_all,
+    git_at,
+    make_repository,
+)
 from tests.test_review_context_delivery import (
     bind,
     deliver_all,
@@ -13,6 +19,79 @@ from tests.test_review_context_delivery import (
     prepare,
 )
 from tests.test_review_trusted_policy import runner
+
+
+@pytest.mark.parametrize("operation", ["inventory", "ancestry"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_temporary_head_move_cannot_poison_target(tmp_path, monkeypatch, operation, explicit):
+    repo = make_repository(tmp_path, monkeypatch)
+    parent = repo.parent
+    head = git_at(parent, "rev-parse", "HEAD")
+    base = git_at(parent, "rev-parse", "main")
+    git_at(parent, "checkout", "-q", "main")
+    (parent / "ghost.txt").write_text("only on main\n")
+    other = commit_all(parent, "unrelated main change")
+    git_at(parent, "checkout", "-q", "feature")
+    binding = {"base_ref": "main"} if explicit else {}
+    expected = runner._review_target_compute(binding)
+    assert expected["head"] == head and expected["base"] == base
+    assert "ghost.txt" not in expected["context_files"]
+    helper = "_review_git_bytes" if operation == "inventory" else "_review_git"
+    original = getattr(runner, helper)
+    moves = []
+
+    def move_during_read(*args):
+        if args[0] == "merge-base" or (args[:3] == ("ls-tree", "-r", "-z") and args[3] != base):
+            git_at(parent, "update-ref", "refs/heads/feature", other, head)
+            moves.append(args)
+            try:
+                return original(*args)
+            finally:
+                git_at(parent, "update-ref", "refs/heads/feature", head, other)
+        return original(*args)
+
+    calls = TargetCalls(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, helper, move_during_read)
+        observed = runner._review_target(binding)
+    assert moves
+    assert observed == expected
+    before = calls.calls
+    assert runner._review_target(binding) == expected
+    assert calls.calls == before
+
+
+def test_shallow_child_missing_base_still_invalidates_capture(tmp_path, monkeypatch):
+    repo = make_repository(tmp_path, monkeypatch)
+    source = tmp_path / "child-source"
+    (source / "file.txt").write_text("new child tip\n")
+    tip = commit_all(source, "advance child")
+    repo.child.rename(tmp_path / "original-child")
+    git_at(repo.parent, "clone", "-q", "--depth=1", source.as_uri(), "sm")
+    commit_all(repo.parent, "advance gitlink")
+    assert git_at(repo.child, "rev-parse", "HEAD") == tip
+    assert git_at(repo.child, "rev-parse", "--is-shallow-repository") == "true"
+    assert git_at(repo.parent, "rev-parse", "main:sm") == repo.second_child_head
+    missing = subprocess.run(["git", "cat-file", "-e", repo.second_child_head], cwd=repo.child, check=False)
+    assert missing.returncode == 1
+    assert runner._review_target_signature({}) is None
+    assert runner._review_target({})["reusable"] is True
+    path = repo.child / "file.txt"
+    path.write_text("dirty = 1\n")
+    admitted = runner._review_target({})
+    ready = deliver_all(bind(prepare()["monitor"]))
+    ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
+    before = ledger.read_bytes()
+    path.write_text("dirty = 2\n")
+    changed = runner._review_target({})
+    assert changed["diff_digest"] == admitted["diff_digest"]
+    assert changed["local_digest"] != admitted["local_digest"]
+    captured = runner.capture_review_output("monitor", json.dumps(final_envelope(ready)),
+                                            "delivery-round", branch="feature")
+    assert captured["status"] == "error", captured
+    assert ledger.read_bytes() == before
+    assert not (ledger.parent / "review-agent-monitor.json").exists()
+    assert not runner._review_target_cache_path({}).exists()
 
 
 @pytest.mark.parametrize("parent", ["HEAD", "main"])

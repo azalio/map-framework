@@ -8904,10 +8904,10 @@ def _review_control_path(name: str) -> bool:
     return name == ".map/config.yaml" or name.startswith(".map/scripts/")
 
 
-def _review_source_paths(base: str, *, tree_links: dict[str, set[str]] | None = None) -> list[str]:
+def _review_source_paths(base: str, *, head: str = "HEAD", tree_links: dict[str, set[str]] | None = None) -> list[str]:
     """Include tracked controls, never branch artifacts or untracked .map noise."""
     tracked = set(_review_git_bytes("ls-files", "-z", "--cached").split(b"\0"))
-    for revision in {base, "HEAD"}:
+    for revision in {base, head}:
         if tree_links is None:
             tracked.update(_review_git_bytes("ls-tree", "-r", "--name-only", "-z", revision).split(b"\0"))
             continue
@@ -8972,6 +8972,7 @@ def _review_source_status(paths: list[str]) -> bytes:
 
 
 class _ReviewTargetInputs(TypedDict):
+    head: str
     base: str | None
     names: list[str]
     changed: set[bytes]
@@ -9023,11 +9024,12 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
             raise ValueError("Trusted default policy revision is unavailable")
         # Authority survives failures in HEAD ancestry or policy discovery.
         result.update({"revision": revision, "ref": ref})
-        base = _review_git("merge-base", revision, "HEAD")
+        head = inputs["head"] if inputs is not None else "HEAD"
+        base = _review_git("merge-base", revision, head)
         result["base"] = base
         changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base, "--").split(b"\0"))
         changed.update(_review_git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-        names = _review_source_paths(base, tree_links=inputs["tree_links"] if inputs is not None else None)
+        names = _review_source_paths(base, head=head, tree_links=inputs["tree_links"] if inputs is not None else None)
         if inputs is not None:
             inputs.update({"base": base, "names": names, "changed": changed})
         sources = set(names)
@@ -9070,14 +9072,15 @@ def _review_shadow_risk(
     reasons: list[str] = []
     sensitive = False
     unknown = policy["status"] != "verified" or not base
+    head = inputs["head"] if inputs is not None else "HEAD"
     try:
         if inputs is not None and inputs.get("base") == base:
             changed = inputs["changed"]
             sources = set(inputs["names"])
         else:
-            changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base or "HEAD", "--").split(b"\0"))
+            changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base or head, "--").split(b"\0"))
             changed.update(_review_git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-            sources = set(_review_source_paths(base or "HEAD"))
+            sources = set(_review_source_paths(base or head, head=head))
         for raw in sorted(changed):
             if not raw or os.fsdecode(raw) not in sources:
                 continue
@@ -9094,7 +9097,7 @@ def _review_shadow_risk(
                 reasons.append(f"Non-regular changed input: {name}")
                 continue
             # Inspect both removed and added operations, including deletion/rename sources.
-            before = _review_git_bytes("ls-tree", "-z", base or "HEAD", "--", name)
+            before = _review_git_bytes("ls-tree", "-z", base or head, "--", name)
             content = path.read_bytes() if path.is_file() else b""
             if before:
                 metadata = before.split(b"\t", 1)[0].split()
@@ -9168,11 +9171,11 @@ def _validate_explicit_review_ref(ref: Any) -> None:
         raise ValueError("base_ref must be a nonempty Git ref, not an option or whitespace")
 
 
-def _review_explicit_base(ref: str) -> tuple[str, str]:
+def _review_explicit_base(ref: str, *, head: str = "HEAD") -> tuple[str, str]:
     """Resolve once, then derive ancestry from the immutable tip."""
     _validate_explicit_review_ref(ref)
     tip = _review_git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-    base = _review_git("merge-base", tip, "HEAD")
+    base = _review_git("merge-base", tip, head)
     if not tip or not base:
         raise ValueError("Explicit review base has no resolvable commit or merge-base")
     return base, tip
@@ -9352,7 +9355,9 @@ def _review_observation_graph(root: Path, revisions: set[str]) -> tuple[dict[str
     return links, names, digest.hexdigest()
 
 
-def _review_submodule_snapshot(root: Path, revisions: set[str], seen: set[str], now_ns: int) -> dict[str, Any]:
+def _review_submodule_snapshot(
+    root: Path, revisions: set[str], seen: set[str], now_ns: int, *, allow_missing_history: bool = False,
+) -> dict[str, Any]:
     """Validate the child's own Git entry before any Git discovery can walk upward."""
     if root.resolve() != root.absolute():
         raise _ReviewObservationUnavailable("submodule_checkout_replaced")
@@ -9382,10 +9387,14 @@ def _review_submodule_snapshot(root: Path, revisions: set[str], seen: set[str], 
         raise _ReviewObservationUnavailable("submodule_checkout_replaced")
     _review_observation_local_objects(root)
     head = os.fsdecode(_review_observation_git(root, "rev-parse", "--verify", "HEAD^{commit}").strip())
-    # Foreign replacement repositories must contain every parent gitlink commit being observed.
-    for revision in sorted(revisions):
-        _review_observation_git(root, "cat-file", "-e", f"{revision}^{{commit}}")
-    links, names, graph = _review_observation_graph(root, revisions | {head})
+    # Cache observation requires every gitlink. A fresh binding can still cover
+    # the live checkout when a shallow clone lacks an older parent revision.
+    available = {head}
+    for revision in sorted(revisions - {head}):
+        if _review_observation_git(root, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}",
+                                   missing_ok=allow_missing_history):
+            available.add(revision)
+    links, names, graph = _review_observation_graph(root, available)
     config = _review_observation_git(root, "config", "--null", "--show-origin", "--list")
     metadata = {gitdir / "HEAD", gitdir / "index", common / "config", gitdir / "config.worktree",
                 common / "packed-refs", common / "info/attributes", common / "info/exclude", root / ".gitmodules"}
@@ -9455,7 +9464,8 @@ def _review_submodule_content(
             revisions = revisions | {indexed[name]}
         child = root / name
         try:
-            snapshot = _review_submodule_snapshot(child, revisions, seen, now_ns)
+            snapshot = _review_submodule_snapshot(child, revisions, seen, now_ns,
+                                                  allow_missing_history=not require_snapshot)
         except (OSError, _ReviewObservationUnavailable, RuntimeError, subprocess.TimeoutExpired):
             # Stable unsupported layouts retain the fresh parent Git target. A transient
             # failure after a successful observation must never publish a partial digest.
@@ -9505,13 +9515,13 @@ def _review_target_observation(
         for name in _REVIEW_BASE_CANDIDATE_REFS:
             revision = _review_git_optional(["rev-parse", "--verify", f"{name}^{{commit}}"])
             if revision:
-                default = [name, revision, _review_git("merge-base", revision, "HEAD")]
+                default = [name, revision, _review_git("merge-base", revision, head)]
                 break
         bases = {default[2]} if default else set()
         anchor: list[Any] = ["default", default]
         ref_inputs = [default[:2]]
         if "base_ref" in binding:
-            base, tip = _review_explicit_base(binding["base_ref"])
+            base, tip = _review_explicit_base(binding["base_ref"], head=head)
             anchor.append(["explicit", binding["base_ref"], tip, base])
             ref_inputs.append([binding["base_ref"], tip])
             bases.add(base)
@@ -9529,8 +9539,8 @@ def _review_target_observation(
         children = [[name, sorted(revisions), _review_observe_submodule(root / name, revisions, {gitdir}, now_ns)]
                     for name, revisions in sorted(links.items())]
         names: set[str] = set()
-        for revision in sorted(bases) or ["HEAD"]:
-            names.update(_review_source_paths(revision))
+        for revision in sorted(bases):
+            names.update(_review_source_paths(revision, head=head))
         home = Path.home()
         xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
         outside = [home / ".gitconfig", xdg / "git" / "config", xdg / "git" / "attributes", xdg / "git" / "ignore",
@@ -9773,26 +9783,28 @@ def _review_target_compute(
     require_submodule_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Bind bytes, modes, index, local inputs and merge state without decoding Git paths."""
-    # Reuse only observations from this calculation; every caller starts fresh.
-    inputs: _ReviewTargetInputs = {"base": None, "names": [], "changed": set(), "tree_links": {}}
+    # Pin ancestry and inventory to the same commit even if the branch moves and moves back.
+    head = _review_git_optional(["rev-parse", "--verify", "HEAD^{commit}"])
+    inputs: _ReviewTargetInputs = {"head": head, "base": None, "names": [], "changed": set(), "tree_links": {}}
     binding = {} if binding is None else binding
     explicit = "base_ref" in binding
-    explicit_base, explicit_tip = _review_explicit_base(binding["base_ref"]) if explicit else ("", "")
+    explicit_base, explicit_tip = _review_explicit_base(binding["base_ref"], head=head) if explicit else ("", "")
     trusted_policy = _review_trusted_policy(inputs=inputs)
     security_policy = _review_security_policy(trusted_policy)
     try:
-        head = _review_git("rev-parse", "HEAD")
+        if not head:
+            raise ValueError("Cannot verify review target: git rev-parse failed")
         base = explicit_base if explicit else trusted_policy.get("base", "")
         base_ref = binding["base_ref"] if explicit else trusted_policy.get("ref", "")
         if inputs["base"] == base:
             names, tree_links = inputs["names"], inputs["tree_links"]
         else:
             tree_links = {}
-            names = _review_source_paths(base or "HEAD", tree_links=tree_links)
+            names = _review_source_paths(base or head, head=head, tree_links=tree_links)
         pathspec = _review_source_pathspec(names)
         manifest = [_review_file_entry(name) for name in names]
         dirty = _review_source_status(names)
-        diff = _review_git_bytes("diff", "--binary", base or "HEAD", "--", *pathspec)
+        diff = _review_git_bytes("diff", "--binary", base or head, "--", *pathspec)
         index = _review_git_bytes("ls-files", "--stage", "-z", "--", *pathspec)
         conflicts = bool(_review_git_bytes("ls-files", "-u", "-z"))
         fingerprint = json.dumps(manifest, sort_keys=True).encode() + index + diff
@@ -9810,7 +9822,7 @@ def _review_target_compute(
                 "diff_digest": hashlib.sha256(diff).hexdigest(),
                 "policy_hash": _review_policy(trusted_policy=trusted_policy,
                                               include_verification_summary=include_verification_summary),
-                "required_files": _review_changed_paths(base or "HEAD", names),
+                "required_files": _review_changed_paths(base or head, names),
                 "context_files": names, "conflicts": conflicts}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         if explicit:
