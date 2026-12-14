@@ -1,6 +1,7 @@
 """Independent public report contract for the measured, model-free paired study."""
 
 import copy
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -60,6 +61,33 @@ def harness_api():
 
 @pytest.fixture(scope="module")
 def study(tmp_path_factory):
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        shared = tmp_path_factory.getbasetemp().parent / "paired-validation-shared"
+        shared.mkdir(parents=True, exist_ok=True)
+        work = shared / "work"
+        output = work / "report.json"
+        env = private_environment(work / "controller")
+        if not HARNESS.is_file():
+            return None, output, work, env
+        meta = shared / "study-result.json"
+        with (shared / "study.lock").open("w") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if not meta.exists():
+                work.mkdir(parents=True, exist_ok=True)
+                completed = subprocess.run(
+                    [sys.executable, str(HARNESS), "run", "--baseline", BASELINE[:12],
+                     "--work-root", str(work), "--output", str(output), "--samples", "2"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=3300, check=False,
+                )
+                meta.write_text(json.dumps({
+                    "args": completed.args, "returncode": completed.returncode,
+                    "stdout": completed.stdout, "stderr": completed.stderr,
+                }))
+            payload = json.loads(meta.read_text())
+        result = subprocess.CompletedProcess(
+            payload["args"], payload["returncode"], payload["stdout"], payload["stderr"],
+        )
+        return result, output, work, env
     work = tmp_path_factory.mktemp("paired-validation")
     output = work / "report.json"
     env = private_environment(work / "controller")
@@ -218,6 +246,13 @@ def assert_distributions(report):
             confirmed = max(s["elapsed_ms"] for s in pair["candidate"]["samples"]) < min(
                 s["elapsed_ms"] for s in pair["baseline"]["samples"])
             assert speedup["strict_separation_confirmed"] is confirmed
+            assert candidate_ms < baseline_ms, (
+                f"warmed candidate ({candidate_ms:.1f} ms) was not faster than baseline ({baseline_ms:.1f} ms) "
+                f"for {life}/{op}"
+            )
+            assert max(s["subprocesses"] for s in pair["candidate"]["samples"]) < min(
+                s["subprocesses"] for s in pair["baseline"]["samples"]
+            ), f"warmed candidate did not reduce subprocesses for {life}/{op}"
 
 
 @pytest.mark.timeout(func_only=True)

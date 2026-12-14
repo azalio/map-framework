@@ -249,3 +249,136 @@ def test_capture_refuses_drift_during_shard_merge(tmp_path, monkeypatch, replay)
     assert result["status"] == "error", result
     assert checkpoint == [ledger.read_bytes()]
     assert published() == before
+
+
+def test_external_symlink_git_config_is_cacheable_and_local_symlink_preserves_dirty_digest(tmp_path, monkeypatch):
+    from tests.review_submodule_fixtures import git_path
+
+    repo = make_repository(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    real_gitconfig = dotfiles / "gitconfig"
+    real_gitconfig.write_text("[user]\n\tname = Dotfiles User\n")
+    (home / ".gitconfig").unlink()
+    (home / ".gitconfig").symlink_to(real_gitconfig)
+    xdg_git = home / ".config" / "git"
+    xdg_git.mkdir(parents=True)
+    real_ignore = dotfiles / "ignore"
+    real_ignore.write_text("*.ignored-ext\n")
+    (xdg_git / "ignore").symlink_to(real_ignore)
+
+    calls = TargetCalls(monkeypatch)
+    assert runner._review_target_signature({}) is not None
+    warmed = calls.warm()
+    before = calls.calls
+    assert runner._review_target({}) == warmed == calls.fresh()
+    assert calls.calls == before
+
+    # Editing the resolved target of an external symlinked ignore/config file must invalidate the cache.
+    real_ignore.write_text("*.other-ext\n")
+    after_ignore = runner._review_target({})
+    assert calls.calls > before
+    assert after_ignore == calls.fresh()
+
+    calls.warm()
+    before = calls.calls
+    real_gitconfig.write_text("[user]\n\tname = Dotfiles User 2\n")
+    after_cfg = runner._review_target({})
+    assert calls.calls > before
+    assert after_cfg == calls.fresh()
+
+    # Child-local metadata symlink still triggers cache fallback, yet fresh target hashing still binds dirty child bytes.
+    exclude = git_path(repo.child, "info/exclude")
+    moved = exclude.with_name("local-exclude")
+    exclude.rename(moved)
+    exclude.symlink_to(moved.name)
+    assert runner._review_target_observation({}) == {"signature": None, "reason": "submodule_metadata_unsupported"}
+    (repo.child / "file.txt").write_text("dirty = 1\n")
+    admitted = runner._review_target({})
+    ready = deliver_all(bind(prepare()["monitor"]))
+    ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
+    before_ledger = ledger.read_bytes()
+    (repo.child / "file.txt").write_text("dirty = 2\n")
+    changed = runner._review_target({})
+    assert changed["local_digest"] != admitted["local_digest"]
+    assert changed["reusable"] is False
+    captured = runner.capture_review_output("monitor", json.dumps(final_envelope(ready)),
+                                            "delivery-round", branch="feature")
+    assert captured["status"] == "error", captured
+    assert ledger.read_bytes() == before_ledger
+
+
+@pytest.mark.parametrize("direction", ["file_to_dir", "dir_to_file"])
+def test_submodule_file_dir_transition_remains_cacheable(tmp_path, monkeypatch, direction):
+    repo = make_repository(tmp_path, monkeypatch)
+    child = repo.child
+    if direction == "file_to_dir":
+        (child / "lib").write_text("file v1\n")
+        commit_all(child, "child lib file")
+        git_at(repo.parent, "checkout", "-q", "main")
+        git_at(repo.parent, "add", "sm")
+        git_at(repo.parent, "commit", "-qm", "base pins file")
+        git_at(repo.parent, "checkout", "-q", "feature")
+        git_at(repo.parent, "merge", "--no-edit", "-q", "main")
+        (child / "lib").unlink()
+        (child / "lib").mkdir()
+        (child / "lib" / "code.py").write_text("dir v1\n")
+        commit_all(child, "child lib dir")
+        git_at(repo.parent, "add", "sm")
+        git_at(repo.parent, "commit", "-qm", "head pins dir")
+        target_file = child / "lib" / "code.py"
+    else:
+        (child / "lib").mkdir()
+        (child / "lib" / "code.py").write_text("dir v1\n")
+        commit_all(child, "child lib dir")
+        git_at(repo.parent, "checkout", "-q", "main")
+        git_at(repo.parent, "add", "sm")
+        git_at(repo.parent, "commit", "-qm", "base pins dir")
+        git_at(repo.parent, "checkout", "-q", "feature")
+        git_at(repo.parent, "merge", "--no-edit", "-q", "main")
+        (child / "lib" / "code.py").unlink()
+        (child / "lib").rmdir()
+        (child / "lib").write_text("file v1\n")
+        commit_all(child, "child lib file")
+        git_at(repo.parent, "add", "sm")
+        git_at(repo.parent, "commit", "-qm", "head pins file")
+        target_file = child / "lib"
+
+    calls = TargetCalls(monkeypatch)
+    assert runner._review_target_signature({}) is not None
+    warmed = calls.warm()
+    before = calls.calls
+    assert runner._review_target({}) == warmed == calls.fresh()
+    assert calls.calls == before
+    target_file.write_text("edited after transition\n")
+    updated = runner._review_target({})
+    assert calls.calls > before
+    assert updated == calls.fresh()
+    assert updated["local_digest"] != warmed["local_digest"]
+
+
+@pytest.mark.parametrize("mutation", ["unchanged", "child_edit", "untracked_add", "config_edit", "head_commit"])
+def test_observation_plan_matches_full_observation_and_uses_single_cache_file(tmp_path, monkeypatch, mutation):
+    repo = make_repository(tmp_path, monkeypatch, nested=True)
+    calls = TargetCalls(monkeypatch)
+    calls.warm()
+    entries = list((repo.parent / ".map/.review-target-cache").glob("*.json"))
+    assert len(entries) == 1
+    plan = json.loads(entries[0].read_text())["observation_plan"]
+    assert isinstance(plan, dict) and "parent" in plan and "children" in plan
+
+    if mutation == "child_edit":
+        (repo.nested / "leaf.txt").write_text("edited nested\n")
+    elif mutation == "untracked_add":
+        (repo.child / "brand-new.txt").write_text("new untracked\n")
+    elif mutation == "config_edit":
+        git_at(repo.child, "config", "cache.note", "mutated")
+    elif mutation == "head_commit":
+        git_at(repo.child, "commit", "-q", "--allow-empty", "-m", "new child head")
+
+    ts = 10**18
+    with_plan = runner._review_target_observation({}, observation_time_ns=ts, plan_hint=plan)
+    without_plan = runner._review_target_observation({}, observation_time_ns=ts)
+    assert with_plan == without_plan
+    assert with_plan["signature"] is not None
