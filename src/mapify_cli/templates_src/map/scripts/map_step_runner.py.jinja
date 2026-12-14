@@ -8904,11 +8904,23 @@ def _review_control_path(name: str) -> bool:
     return name == ".map/config.yaml" or name.startswith(".map/scripts/")
 
 
-def _review_source_paths(base: str) -> list[str]:
+def _review_source_paths(base: str, *, tree_links: dict[str, set[str]] | None = None) -> list[str]:
     """Include tracked controls, never branch artifacts or untracked .map noise."""
     tracked = set(_review_git_bytes("ls-files", "-z", "--cached").split(b"\0"))
     for revision in {base, "HEAD"}:
-        tracked.update(_review_git_bytes("ls-tree", "-r", "--name-only", "-z", revision).split(b"\0"))
+        if tree_links is None:
+            tracked.update(_review_git_bytes("ls-tree", "-r", "--name-only", "-z", revision).split(b"\0"))
+            continue
+        # Retain gitlinks from the same trees as the inventory, even after git rm --cached.
+        for record in _review_git_bytes("ls-tree", "-r", "-z", revision).split(b"\0"):
+            if not record:
+                continue
+            header, raw_name = record.split(b"\t", 1)
+            tracked.add(raw_name)
+            if header.startswith(b"160000 "):
+                name = os.fsdecode(raw_name)
+                if not name.startswith(".map/") or _review_control_path(name):
+                    tree_links.setdefault(name, set()).add(os.fsdecode(header.split()[-1]))
     local = set(_review_git_bytes("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))
     return sorted(os.fsdecode(name) for name in tracked | local if name and (
         not name.startswith(b".map/") or (name in tracked and _review_control_path(os.fsdecode(name)))
@@ -8963,6 +8975,7 @@ class _ReviewTargetInputs(TypedDict):
     base: str | None
     names: list[str]
     changed: set[bytes]
+    tree_links: dict[str, set[str]]
 
 
 _REVIEW_PROMPT_POLICY: ContextVar[dict[str, Any] | None] = ContextVar("review_prompt_policy", default=None)
@@ -9014,7 +9027,7 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
         result["base"] = base
         changed = set(_review_git_bytes("diff", "--no-renames", "--name-only", "-z", base, "--").split(b"\0"))
         changed.update(_review_git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-        names = _review_source_paths(base)
+        names = _review_source_paths(base, tree_links=inputs["tree_links"] if inputs is not None else None)
         if inputs is not None:
             inputs.update({"base": base, "names": names, "changed": changed})
         sources = set(names)
@@ -9423,10 +9436,10 @@ def _review_observe_submodule(root: Path, revisions: set[str], seen: set[str], n
 
 
 def _review_submodule_content(
-    root: Path, index: bytes, seen: set[str], now_ns: int, *, require_snapshot: bool,
+    root: Path, index: bytes, tree_links: dict[str, set[str]], seen: set[str], now_ns: int, *, require_snapshot: bool,
 ) -> list[list[str]]:
-    """Bind dirty indexed checkouts separately from the stat-based cache signature."""
-    changed = []
+    """Bind dirty checkouts reachable from the index, HEAD or review base."""
+    indexed = {}
     for record in index.split(b"\0"):
         if not record.startswith(b"160000 "):
             continue
@@ -9434,10 +9447,15 @@ def _review_submodule_content(
         _, revision, stage = header.split(b" ")
         if stage != b"0":
             continue  # The parent index already binds every conflict stage.
-        name, expected = os.fsdecode(raw_name), os.fsdecode(revision)
+        indexed[os.fsdecode(raw_name)] = os.fsdecode(revision)
+    changed = []
+    for name in sorted(indexed.keys() | tree_links.keys()):
+        revisions = tree_links.get(name, set())
+        if name in indexed:
+            revisions = revisions | {indexed[name]}
         child = root / name
         try:
-            snapshot = _review_submodule_snapshot(child, {expected}, seen, now_ns)
+            snapshot = _review_submodule_snapshot(child, revisions, seen, now_ns)
         except (OSError, _ReviewObservationUnavailable, RuntimeError, subprocess.TimeoutExpired):
             # Stable unsupported layouts retain the fresh parent Git target. A transient
             # failure after a successful observation must never publish a partial digest.
@@ -9447,11 +9465,12 @@ def _review_submodule_content(
         descendants = []
         if snapshot["links"]:
             child_index = _review_observation_git(child, "ls-files", "--stage", "-z")
-            descendants = _review_submodule_content(child, child_index, seen | {snapshot["gitdir"]}, now_ns,
-                                                    require_snapshot=require_snapshot)
+            descendants = _review_submodule_content(child, child_index, snapshot["links"],
+                                                    seen | {snapshot["gitdir"]}, now_ns, require_snapshot=require_snapshot)
         status = _review_observation_git(child, "status", "--porcelain=v1", "-z", "--no-renames",
                                          "--untracked-files=all", "--ignore-submodules=none")
-        if not status and not descendants and snapshot["head"] == expected:
+        expected = {indexed[name]} if name in indexed else revisions
+        if not status and not descendants and snapshot["head"] in expected:
             continue  # Preserve clean local_digest values for installed, in-progress rounds.
         # HEAD and the staged graph cover unchanged blobs. Only changed and untracked
         # files need their working bytes read, with no child paths added to review scope.
@@ -9755,7 +9774,7 @@ def _review_target_compute(
 ) -> dict[str, Any]:
     """Bind bytes, modes, index, local inputs and merge state without decoding Git paths."""
     # Reuse only observations from this calculation; every caller starts fresh.
-    inputs: _ReviewTargetInputs = {"base": None, "names": [], "changed": set()}
+    inputs: _ReviewTargetInputs = {"base": None, "names": [], "changed": set(), "tree_links": {}}
     binding = {} if binding is None else binding
     explicit = "base_ref" in binding
     explicit_base, explicit_tip = _review_explicit_base(binding["base_ref"]) if explicit else ("", "")
@@ -9765,7 +9784,11 @@ def _review_target_compute(
         head = _review_git("rev-parse", "HEAD")
         base = explicit_base if explicit else trusted_policy.get("base", "")
         base_ref = binding["base_ref"] if explicit else trusted_policy.get("ref", "")
-        names = inputs["names"] if inputs.get("base") == base else _review_source_paths(base or "HEAD")
+        if inputs["base"] == base:
+            names, tree_links = inputs["names"], inputs["tree_links"]
+        else:
+            tree_links = {}
+            names = _review_source_paths(base or "HEAD", tree_links=tree_links)
         pathspec = _review_source_pathspec(names)
         manifest = [_review_file_entry(name) for name in names]
         dirty = _review_source_status(names)
@@ -9774,7 +9797,7 @@ def _review_target_compute(
         conflicts = bool(_review_git_bytes("ls-files", "-u", "-z"))
         fingerprint = json.dumps(manifest, sort_keys=True).encode() + index + diff
         # Git's short diff reports the same dirty marker for distinct child edits.
-        changed_children = _review_submodule_content(Path.cwd().resolve(), index, set(), time.time_ns(),
+        changed_children = _review_submodule_content(Path.cwd().resolve(), index, tree_links, set(), time.time_ns(),
                                                      require_snapshot=require_submodule_snapshot)
         if changed_children:
             fingerprint += json.dumps(changed_children, sort_keys=True).encode()
@@ -9782,7 +9805,7 @@ def _review_target_compute(
                 "trusted_policy": trusted_policy, "shadow_risk": _review_shadow_risk(base, trusted_policy, inputs=inputs),
                 "security_gate_policy": security_policy,
                 "base_tip": explicit_tip if explicit else trusted_policy.get("revision", ""),
-                "reusable": bool(base) and not dirty and not conflicts,
+                "reusable": bool(base) and not dirty and not changed_children and not conflicts,
                 "local_digest": hashlib.sha256(fingerprint).hexdigest(),
                 "diff_digest": hashlib.sha256(diff).hexdigest(),
                 "policy_hash": _review_policy(trusted_policy=trusted_policy,
@@ -12219,25 +12242,29 @@ def capture_review_output(
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
     if shard:
+        captured = row.setdefault("shard_receipts", {}).setdefault(key, {})
+        missing = [sid for sid in shard_ids if sid != shard and sid not in captured]
+        incoming = data
+        if not missing:
+            # Validate the merge before publishing a new shard or replacing an accepted one.
+            data = _review_merge_shard_outputs(reviewer, [
+                (sid, incoming if sid == shard else json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8")))
+                for sid in shard_ids], row)
+            if not _review_binding_current(row):
+                raise ValueError("Review snapshot or policy changed during shard merge")
         shard_dir = root / "review-shards" / round_id.encode().hex() / (ordering or "default") / shard
         shard_dir.mkdir(parents=True, exist_ok=True)
         shard_artifact = shard_dir / f"shard-{reviewer}.json"
-        _write_json_file(shard_artifact, data)
-        row.setdefault("shard_receipts", {}).setdefault(key, {})[shard] = {
+        _write_json_file(shard_artifact, incoming)
+        captured[shard] = {
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
-        captured = row["shard_receipts"][key]
-        missing = [sid for sid in shard_ids if sid not in captured]
         shard_state = {"shard": shard, "shards_captured": sorted(captured), "shards_missing": missing, "merged": not missing}
         if missing:
             # Intent: a partial set of shards never produces the canonical capture, so completeness stays INCOMPLETE.
             row.get("receipts", {}).pop(key, None)
             _write_json_file(root / "review-verdict-ledger.json", ledger)
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
-        data = _review_merge_shard_outputs(reviewer, [
-            (sid, json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8"))) for sid in shard_ids], row)
-        if not _review_binding_current(row):
-            raise ValueError("Review snapshot or policy changed during shard merge")
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)

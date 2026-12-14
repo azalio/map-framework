@@ -189,8 +189,9 @@ def test_gitlink_in_head_or_base_remains_observed_when_absent_from_index(tmp_pat
     assert not git_at(repository.parent, "ls-files", "--stage", "--", "sm")
     assert bool(git_at(repository.parent, "ls-tree", "HEAD", "--", "sm")) is (origin == "head")
     assert bool(git_at(repository.parent, "ls-tree", base, "--", "sm")) is (origin == "base")
+    (repository.child / "file.txt").write_text("value = 8\n")
     calls = TargetCalls(monkeypatch)
-    calls.warm()
+    admitted = calls.warm()
     before = calls.calls
     signature = runner._review_target_signature({})
     (repository.child / "file.txt").write_text("value = 9\n")
@@ -198,6 +199,22 @@ def test_gitlink_in_head_or_base_remains_observed_when_absent_from_index(tmp_pat
     target = runner._review_target({})
     assert calls.calls > before
     assert target == calls.fresh()
+    assert target["local_digest"] != admitted["local_digest"]
+
+
+def test_parent_ignore_does_not_make_a_dirty_child_reusable(tmp_path, monkeypatch):
+    repository = make_repository(tmp_path, monkeypatch)
+    git_at(repository.parent, "config", "submodule.cache-child.ignore", "all")
+    calls = TargetCalls(monkeypatch)
+    clean = calls.warm()
+    assert clean["reusable"] is True
+    (repository.child / "file.txt").write_text("dirty\n")
+    assert not git_at(repository.parent, "status", "--porcelain")
+    dirty = calls.warm()
+    assert dirty == calls.fresh()
+    assert dirty["required_files"] == clean["required_files"]
+    assert dirty["local_digest"] != clean["local_digest"]
+    assert dirty["reusable"] is False
 
 
 def observation():

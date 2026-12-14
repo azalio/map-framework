@@ -15,6 +15,12 @@ GIT_REPOSITORY_ENV = (
 )
 
 
+def inherited_git_settings() -> set[str]:
+    """Keep repository selectors and command-line config out of fixture Git calls."""
+    return {*GIT_REPOSITORY_ENV, "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM",
+            *(key for key in os.environ if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))}
+
+
 def git_at(directory: Path, *args: str, data: bytes | None = None) -> str:
     result = subprocess.run(["git", *args], cwd=directory, input=data, capture_output=True, check=True)
     return os.fsdecode(result.stdout).strip()
@@ -51,7 +57,7 @@ def make_repository(root: Path, monkeypatch: Any, *, nested: bool = False, name:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for key in (*GIT_REPOSITORY_ENV, "GIT_CONFIG_PARAMETERS"):
+    for key in inherited_git_settings():
         monkeypatch.delenv(key, raising=False)
     source = root / "child-source"
     init_repository(source)

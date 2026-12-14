@@ -13,9 +13,9 @@ import pytest
 
 from tests.review_paraphrase_helpers import with_paraphrase
 from tests.review_submodule_fixtures import (
-    GIT_REPOSITORY_ENV,
     commit_all,
     git_at,
+    inherited_git_settings,
     init_repository,
     make_repository,
 )
@@ -36,11 +36,8 @@ def private_environment(root):
     if not config.exists():
         config.write_text("")
     env = dict(os.environ)
-    for key in tuple(env):
-        if key in {*GIT_REPOSITORY_ENV, "CLAUDE_PROJECT_DIR",
-                   "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "MAP_UPDATE_PARENT_LEASE"} or key.startswith(
-                       ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
-            env.pop(key)
+    for key in inherited_git_settings() | {"CLAUDE_PROJECT_DIR", "MAP_UPDATE_PARENT_LEASE"}:
+        env.pop(key, None)
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
                XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
                CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"),
@@ -144,9 +141,13 @@ def test_fixture_owns_git_objects(tmp_path, monkeypatch, build):
     external = tmp_path / "external-objects"
     external.mkdir()
     monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(external))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgSign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "invalid")
     build(tmp_path, monkeypatch)
     assert not list(external.iterdir())
     assert "GIT_OBJECT_DIRECTORY" not in os.environ
+    assert not {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"} & os.environ.keys()
     assert git_at(tmp_path / "parent", "cat-file", "-t", "HEAD") == "commit"
 
 

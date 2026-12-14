@@ -114,7 +114,8 @@ def test_transient_snapshot_loss_cannot_cache_an_incomplete_digest(tmp_path, mon
     assert not runner._review_target_cache_path({}).exists()
 
 
-def test_capture_refuses_drift_during_shard_merge(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replay", [False, True])
+def test_capture_refuses_drift_during_shard_merge(tmp_path, monkeypatch, replay):
     from tests.test_review_changed_scope import (
         capture_shard,
         current_row,
@@ -135,6 +136,22 @@ def test_capture_refuses_drift_during_shard_merge(tmp_path, monkeypatch):
         assert capture_shard(current_row(), shard)["status"] == "success"
     directory = repository.parent / ".map/feature"
     ledger = directory / "review-verdict-ledger.json"
+    canonical = directory / "review-agent-monitor.json"
+    last = shards[-1]
+    if replay:
+        assert capture_shard(current_row(), last)["merged"] is True
+        receipt = current_row()["shard_receipts"]["default:monitor"][last["id"]]
+        replacement = json.loads((directory / receipt["artifact"]).read_bytes())
+        replacement["summary"] = "replacement"
+        assert canonical.exists()
+    else:
+        assert not canonical.exists()
+
+    def published():
+        return {path: path.read_bytes() for path in [canonical, *(directory / "review-shards").rglob("*.json")]
+                if path.exists()}
+
+    before = published()
     original = runner._review_merge_shard_outputs
     checkpoint = []
 
@@ -145,7 +162,11 @@ def test_capture_refuses_drift_during_shard_merge(tmp_path, monkeypatch):
         return merged
 
     monkeypatch.setattr(runner, "_review_merge_shard_outputs", merge_then_edit)
-    result = capture_shard(current_row(), shards[-1])
+    if replay:
+        result = runner.capture_review_output("monitor", json.dumps(replacement), "r",
+                                              branch="feature", shard=last["id"])
+    else:
+        result = capture_shard(current_row(), last)
     assert result["status"] == "error", result
     assert checkpoint == [ledger.read_bytes()]
-    assert not (directory / "review-agent-monitor.json").exists()
+    assert published() == before

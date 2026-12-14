@@ -10,6 +10,7 @@ import platform
 import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -66,7 +67,7 @@ def study(tmp_path_factory):
     if not HARNESS.is_file():
         return None, output, work, env
     result = subprocess.run(
-        [sys.executable, str(HARNESS), "run", "--baseline", BASELINE,
+        [sys.executable, str(HARNESS), "run", "--baseline", BASELINE[:12],
          "--work-root", str(work), "--output", str(output), "--samples", "2"],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=3300, check=False,
     )
@@ -372,13 +373,30 @@ def test_worker_handles_large_stderr_and_bounded_wait(tmp_path):
     api = harness_api()
     script = tmp_path / ".map/scripts/map_step_runner.py"
     script.parent.mkdir(parents=True)
-    script.write_text("import sys, time\nsys.stderr.write('d' * 1_000_000)\n"
-                      "def _review_target_compute(*args): pass\ndef _review_target(*args): time.sleep(60)\n")
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "sys.stderr.write('d' * 1_000_000)\n"
+        "def _review_target_compute(*args): pass\n"
+        "def _review_target(*args):\n"
+        "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'])\n"
+        "    with open('child.pid', 'w') as f: f.write(str(child.pid))\n"
+        "    time.sleep(60)\n"
+    )
     worker = api.Worker(tmp_path)
     try:
         worker.request("load", contexts=[], timeout=10)
+        start = time.monotonic()
         with pytest.raises(TimeoutError):
             worker.request("warm_control", timeout=0.25)
+        assert time.monotonic() - start < 2.25
         assert worker.process.poll() is not None
+        pid = int((tmp_path / "child.pid").read_text())
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() - start < 2.25, "worker child survived timeout"
+            time.sleep(0.01)
     finally:
         worker.close()

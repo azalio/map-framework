@@ -11,13 +11,14 @@ import json
 import math
 import os
 import platform
+import selectors
+import signal
 import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -168,29 +169,58 @@ class Worker:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
-                text=True,
-                bufsize=1,
+                bufsize=0,
+                start_new_session=True,
             )
 
-    def _exchange(self, message: str) -> str:
+    def _exchange(self, message: str, deadline: float) -> bytes:
+        """Bound writes and partial replies even if a descendant inherits a pipe."""
         assert self.process.stdin is not None and self.process.stdout is not None
-        self.process.stdin.write(message + "\n")
-        self.process.stdin.flush()
-        return self.process.stdout.readline()
+        writer = self.process.stdin.fileno()
+        reader = self.process.stdout.fileno()
+        os.set_blocking(writer, False)
+        os.set_blocking(reader, False)
+        pending = memoryview((message + "\n").encode())
+        reply = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(writer, selectors.EVENT_WRITE)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError
+                try:
+                    if pending:
+                        pending = pending[os.write(writer, pending):]
+                        if not pending:
+                            selector.unregister(writer)
+                            selector.register(reader, selectors.EVENT_READ)
+                    else:
+                        chunk = os.read(reader, 65536)
+                        if not chunk:
+                            return b""
+                        reply.extend(chunk)
+                        if reply.endswith(b"\n"):
+                            return bytes(reply)
+                except BlockingIOError:
+                    continue
+
+    def _kill_group(self) -> None:
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait(timeout=2)
 
     def request(self, command: str, *, timeout: float = 600, **kwargs: Any) -> Any:
         message = json.dumps(dict(command=command, **kwargs))
-        # Bound the entire exchange, including partial lines and large requests.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            try:
-                line = pool.submit(self._exchange, message).result(timeout=timeout)
-            except TimeoutError as exc:
-                self.failed = True
-                self.process.kill()
-                self.process.wait(timeout=30)
-                raise TimeoutError(f"benchmark worker timed out on {command}") from exc
-            except BrokenPipeError:
-                line = ""
+        try:
+            line = self._exchange(message, time.monotonic() + timeout)
+        except TimeoutError as exc:
+            self.failed = True
+            self._kill_group()
+            raise TimeoutError(f"benchmark worker timed out on {command}") from exc
+        except BrokenPipeError:
+            line = b""
         if not line:
             self.failed = True
             self.process.wait(timeout=30)
@@ -209,8 +239,7 @@ class Worker:
         try:
             self.process.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=30)
+            self._kill_group()
             raise
         finally:
             if self.process.stdout is not None:
@@ -471,6 +500,12 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
     )
     sequence = 0
     try:
+        baseline = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}"],
+            cwd=ROOT,
+            env=controller_env,
+            stderr=subprocess.PIPE,
+        ).decode().strip()
         archive = subprocess.check_output(
             ["git", "archive", baseline, "src"],
             cwd=ROOT,
