@@ -269,7 +269,6 @@ ROSTERS = {
         {
             "monitor": MONITOR_CLEAN,
             "predictor": PREDICTOR_LOW_RISK,
-            "evaluator": EVALUATOR_HIGH,
             "user_experience": _role_clear("user_experience"),
             "maintainer": _role_clear("maintainer"),
         },
@@ -346,6 +345,8 @@ def test_envelope_ledger_gate_fresh_shell(project, case):
         # The ledger projects only the score fields; the paraphrase is not a score.
         expected_scores = {k: v for k, v in envelopes["evaluator"].items() if k not in {"paraphrase", "discarded_candidates"}}
         assert _find_key(ledger_doc, "evaluator_scores") == expected_scores
+    else:
+        assert _find_key(ledger_doc, "evaluator_scores") is None
 
 
 def _adversarial_report(root: Path, findings: list[dict]) -> dict:
@@ -474,7 +475,7 @@ def test_current_review_closeout_does_not_consume_previous_run(
             (directory / "review-agent-adversarial.json").write_text(json.dumps(report), encoding="utf-8")
     else:
         envelopes = {"monitor": MONITOR_CLEAN} if current == "monitor" else {
-            "predictor": PREDICTOR_LOW_RISK, "evaluator": EVALUATOR_HIGH,
+            "predictor": PREDICTOR_LOW_RISK,
             "user_experience": _role_clear("user_experience"), "maintainer": _role_clear("maintainer"),
         }
         _run_block(project, _capture_script(capture, envelopes))

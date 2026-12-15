@@ -10521,7 +10521,8 @@ class TestCreateReviewBundle:
         )
 
         assert result["status"] == "success"
-        for role in ("monitor", "predictor", "evaluator"):
+        assert "evaluator" not in result["prompts"]
+        for role in ("monitor", "predictor"):
             prompt_info = result["prompts"][role]
             prompt = prompt_info["prompt"]
             assert prompt_info["truncated"] is False
@@ -10560,7 +10561,7 @@ class TestCreateReviewBundle:
             git_diff_text="diff --git a/app.py b/app.py\n+small change\n",
         )
 
-        for role in ("monitor", "predictor", "evaluator"):
+        for role in ("monitor", "predictor"):
             prompt_info = result["prompts"][role]
             prompt = prompt_info["prompt"]
             assert prompt_info["truncated"] is False
@@ -10613,9 +10614,9 @@ class TestCreateReviewBundle:
         assert set(result["prompts"]) == {
             "monitor",
             "predictor",
-            "evaluator",
             *map_step_runner.BASE_ROLE_REVIEWERS,
         }
+        assert "evaluator" not in result["prompts"]
         assert "security" not in result["prompts"]
 
     def test_build_review_prompts_adds_complexity_lens_when_minimality_enabled(
@@ -10636,8 +10637,7 @@ class TestCreateReviewBundle:
         lens = result["prompts"]["complexity_lens"]
         assert lens["subagent_type"] == "evaluator"
         assert lens["truncated"] is False
-        for role in ("monitor", "evaluator"):
-            assert "cite the supported workload" in result["prompts"][role]["prompt"]
+        assert "cite the supported workload" in result["prompts"]["monitor"]["prompt"]
         assert "published interface and actual consumers" in lens["prompt"]
         prompt = lens["prompt"]
         for token in (
@@ -10786,10 +10786,6 @@ class TestCreateReviewBundle:
             "predictor": [
                 "landmine_evidence",
                 "risk_assessment",
-            ],
-            "evaluator": [
-                "recommendation",
-                "overall_score",
             ],
         }
         for role, fields in role_field_checks.items():
@@ -19529,7 +19525,8 @@ class TestRoleReviewers:
             git_diff_text="diff --git a/x b/x",
         )
         prompts = result["prompts"]
-        assert {"monitor", "predictor", "evaluator"} <= set(prompts)
+        assert {"monitor", "predictor"} <= set(prompts)
+        assert "evaluator" not in prompts
         assert "security" not in prompts
         for role in map_step_runner.BASE_ROLE_REVIEWERS:
             assert role in prompts, f"{role} must run in the default fan-out"

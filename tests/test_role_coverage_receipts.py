@@ -133,8 +133,7 @@ def test_role_receipts_reach_ledger_without_fabricating_coverage(admitted_role_r
     workspace, admission = admitted_role_review
     receipt = envelope("maintainer", covered=admission["required_files"])["receipt"]
     core = {"monitor": {"verdict": "approved", "issues": []},
-            "predictor": {"risk_assessment": "low", "predicted_state": {"breaking_changes": []}},
-            "evaluator": {"overall_score": 10, "recommendation": "proceed"}}
+            "predictor": {"risk_assessment": "low", "predicted_state": {"breaking_changes": []}}}
     for role, output in core.items():
         assert runner.capture_review_output(role, json.dumps(with_paraphrase({**output, "receipt": receipt})),
                                             "receipt")["status"] == "success"

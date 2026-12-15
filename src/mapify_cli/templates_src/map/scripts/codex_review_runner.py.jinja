@@ -25,11 +25,9 @@ from codex_review_host import (
 
 [% set monitor_rubric %][% include "agents/monitor.md.jinja" %][% endset -%]
 [% set predictor_rubric %][% include "agents/predictor.md.jinja" %][% endset -%]
-[% set evaluator_rubric %][% include "agents/evaluator.md.jinja" %][% endset -%]
 ROLE_RUBRICS = {
     "monitor": json.loads(r'''<% monitor_rubric | tojson %>'''),
     "predictor": json.loads(r'''<% predictor_rubric | tojson %>'''),
-    "evaluator": json.loads(r'''<% evaluator_rubric | tojson %>'''),
 }
 
 GUIDANCE = """

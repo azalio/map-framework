@@ -250,7 +250,7 @@ If nothing should be cut, the entire output is:
 Lean already. Ship.
 ```
 
-Boundaries: complexity only. Correctness, security, and performance findings stay in the normal Monitor/Evaluator pass. A single smoke test or assert-based self-check is the minimum and must not be flagged for deletion. The lens samples and verifies `map:simplification:` marker claims; the marker is evidence, not an exemption. `net: -N` is post-hoc and advisory only: do not feed it into Actor retry context, do not use it for PROCEED/REVISE/BLOCK, and do not let it incentivize deleting necessary code.
+Boundaries: complexity only. Correctness, security, and performance findings stay in the normal Monitor/Predictor/role pass. A single smoke test or assert-based self-check is the minimum and must not be flagged for deletion. The lens samples and verifies `map:simplification:` marker claims; the marker is evidence, not an exemption. `net: -N` is post-hoc and advisory only: do not feed it into Actor retry context, do not use it for PROCEED/REVISE/BLOCK, and do not let it incentivize deleting necessary code.
 
 ## Role Reviewers
 
@@ -637,7 +637,7 @@ python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor
 MONITOR_EOF
 ```
 
-Repeat for `review-agent-predictor.json`, `review-agent-evaluator.json`,
+Repeat for `review-agent-predictor.json`,
 `review-agent-user_experience.json` and `review-agent-maintainer.json`. In
 adversarial or compare-orderings mode persist the complete tagged aggregate to
 `review-agent-adversarial.json`, not its findings array. The producer emits
@@ -670,8 +670,9 @@ Every reviewer output opens with `paraphrase={"change": "...", "existing_system"
 what the change proposes and how the existing system works, in the reviewer's own
 words, 2-5 sentences and at most 1200 characters each. The schema lives once in
 `REVIEWER_PARAPHRASE_SCHEMA` and is embedded in every reviewer skeleton in
-`AGENT_OUTPUT_SCHEMAS` (Monitor, Predictor, Evaluator, the role reviewers including
-`security`, and the `blind` / `edge_case` / `acceptance` hunters).
+`AGENT_OUTPUT_SCHEMAS` (Monitor, Predictor, the role reviewers including
+`security`, the `blind` / `edge_case` / `acceptance` hunters, and legacy
+`evaluator` envelopes).
 
 - `detect_truncated_agent_output --agent <kind>` reports a missing, empty or overlong
   paraphrase, and `build_json_retry_prompt` asks for it, so the live reviewer gets the

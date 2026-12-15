@@ -126,7 +126,7 @@ Monitor (validate correctness)
     ↓ validation_result
 PREDICTOR (assess impact) ← YOU ARE HERE
     ↓ prediction_output
-[Evaluator — only in /map-debug and /map-review]
+[Evaluator — only in /map-debug]
 ```
 
 ### Upstream (Actor → Monitor → Predictor)

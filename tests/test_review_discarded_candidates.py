@@ -222,7 +222,6 @@ def test_compare_orderings_preserves_both_predictor_candidate_lists(evidence_rev
         payload = with_paraphrase({"risk_assessment": risk, "receipt": receipt,
             "discarded_candidates": [{**_candidate(), "failure_scenario": ordering}]})
         runner.capture_review_output("predictor", json.dumps(payload), "order", ordering=ordering)
-        runner.capture_review_output("evaluator", json.dumps(with_paraphrase({"overall_score": 9, "receipt": receipt})), "order", ordering=ordering)
         for role in runner.BASE_ROLE_REVIEWERS:
             runner.capture_review_output(role, json.dumps(with_paraphrase({"all_clear": True, "findings": [],
                 "checks_performed": ["source"], "receipt": receipt})), "order", ordering=ordering)
@@ -253,7 +252,7 @@ def test_role_contract_gap_cannot_be_restored_as_a_proved_finding(evidence_revie
         "current_code": "return 10 / value", "proposed_code": "return 0 if value == 0 else 10 / value",
         "why_better": "Restores zero handling"}  # cost deliberately absent
     envelopes = {"monitor": {"issues": [], "discarded_candidates": [_candidate()]},
-                 "predictor": {"risk_assessment": "low"}, "evaluator": {"overall_score": 9},
+                 "predictor": {"risk_assessment": "low"},
                  "user_experience": {"all_clear": True, "findings": []},
                  "maintainer": {"all_clear": False, "findings": [incomplete]}}
     for reviewer, payload in envelopes.items():

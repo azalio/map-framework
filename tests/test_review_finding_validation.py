@@ -243,8 +243,7 @@ def test_predictor_citation_updates_the_published_finding(evidence_review, legac
         assert runner.create_review_bundle()["status"] == "success"
         receipt = {"covered_files": admission["required_files"], "skipped_files": [],
                    "denied_access": [], "check_evidence": []}
-        reports = {"monitor": {"issues": [], "verdict": "approved"}, "predictor": issue,
-                   "evaluator": {"overall_score": 9, "recommendation": "proceed", "scores": {}}}
+        reports = {"monitor": {"issues": [], "verdict": "approved"}, "predictor": issue}
         for reviewer in runner.NORMAL_REVIEWERS:
             report = reports.get(reviewer, {"findings": [], "all_clear": True, "checks_performed": ["divide"]})
             payload = with_paraphrase({**report, "receipt": receipt})

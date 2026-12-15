@@ -165,6 +165,52 @@ def worker(module, driver, operation, provider):
             saved.write_text(json.dumps(data))
             output = {"sessions": len(results), "warm_computations": counted.calls - before,
                       "target": data["target"], "results": results}
+        elif operation == "upgrade_cross_policy":
+            data = json.loads(saved.read_text())
+            ledger_before = ledger.read_bytes()
+            ledger_row = json.loads(ledger_before)["convergence"]["rounds"][-1]
+            assert "evaluator" in ledger_row["binding"]["scheduled_reviewers"]
+            assert module._validate_review_run(ledger_row["binding"]) is None
+            assert (
+                module._review_policy(
+                    ledger_row["binding"],
+                    trusted_policy=data["target"]["trusted_policy"],
+                )
+                != ledger_row["policy_hash"]
+            )
+            for context in data["contexts"]:
+                restored = status(module, context["state"])
+                assert restored["status"] == "error"
+                assert (
+                    "Review snapshot, policy or bundle changed during context delivery"
+                    in str(restored.get("message", ""))
+                )
+            assert counted.calls > 0, "old schema/runtime cache must recover by recomputing"
+            current_target = module._review_target({})
+            assert current_target == counted.original({})
+            assert current_target["policy_hash"] != data["target"]["policy_hash"]
+            assert {k: v for k, v in current_target.items() if k != "policy_hash"} == {
+                k: v for k, v in data["target"].items() if k != "policy_hash"
+            }
+            assert ledger.read_bytes() == ledger_before
+            abandoned = module.abandon_review_round(
+                ROUND, "reviewer policy upgraded", branch="feature"
+            )
+            assert abandoned["status"] == "success", abandoned
+            fresh = module.begin_review_run(
+                round_id="post-upgrade",
+                provider=provider,
+                branch="feature",
+                mode="normal",
+            )
+            assert fresh["status"] == "success", fresh
+            assert "evaluator" not in fresh["scheduled_reviewers"]
+            output = {
+                "cross_policy_refused": True,
+                "computations": counted.calls,
+                "target": current_target,
+                "fresh_reviewers": fresh["scheduled_reviewers"],
+            }
         elif operation == "stale":
             data = json.loads(saved.read_text())
             before = ledger.read_bytes()
@@ -250,6 +296,58 @@ def test_generated_and_installed_cache_parity(tmp_path, monkeypatch):
         assert metadata and metadata["generated_by"] == "mapify-cli"
         assert payload == (rendered / "map/scripts" / name).read_text()
         assert installed.stat().st_mode & 0o111
+    recovered = child(root, "upgrade_cross_policy")
+    assert recovered["cross_policy_refused"] is True
+    assert recovered["computations"] > 0
+    assert recovered["target"]["policy_hash"] != initial["target"]["policy_hash"]
+    assert {k: v for k, v in recovered["target"].items() if k != "policy_hash"} == {
+        k: v for k, v in initial["target"].items() if k != "policy_hash"
+    }
+    assert "evaluator" not in recovered["fresh_reviewers"]
+
+
+def test_current_runtime_recovers_from_v1_cache_and_warms(tmp_path, monkeypatch):
+    from tests.review_submodule_fixtures import commit_all, git_at, init_repository
+
+    old = archive_baseline(tmp_path / "baseline")
+    root = tmp_path / "v1-cache-recovery"
+    root.mkdir()
+    init_repository(root)
+    (root / ".gitignore").write_text(".map/\n.claude/\n")
+    install(root)
+    (root / "code.txt").write_text("old = 1\n")
+    commit_all(root, "installed base")
+    git_at(root, "checkout", "-qb", "feature")
+    (root / "code.txt").write_text("old = 2\n")
+    commit_all(root, "change")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    initial = child(root, "old_pending")
+    assert initial["target"]["required_files"] == ["code.txt"]
+    assert "evaluator" not in initial["admitted"]["scheduled_reviewers"]
+    cache_dir = root / ".map/.review-target-cache"
+    for cache_file in cache_dir.glob("*.json"):
+        cache_file.unlink()
+    v1_scripts = old / "src/mapify_cli/templates/map/scripts"
+    seed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import map_step_runner; map_step_runner._review_target({})",
+            str(v1_scripts),
+        ],
+        cwd=root,
+        env=private_environment(root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    v1_files = list(cache_dir.glob("*.json"))
+    assert v1_files and all(
+        json.loads(path.read_text())["schema"] == "review_target_cache.v1"
+        for path in v1_files
+    )
     recovered = child(root, "upgrade")
     assert recovered["target"] == initial["target"] and recovered["warm_computations"] == 0
     assert recovered["sessions"] == initial["sessions"]

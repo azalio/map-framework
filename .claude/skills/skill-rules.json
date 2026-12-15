@@ -318,7 +318,7 @@
       "skillClass": "task",
       "enforcement": "manual",
       "priority": "high",
-      "description": "Interactive code review using Monitor, Predictor, Evaluator agents.",
+      "description": "Interactive code review using Monitor, Predictor, and role reviewer agents.",
       "promptTriggers": {
         "keywords": [
           "map-review",

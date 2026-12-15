@@ -1,7 +1,7 @@
 ---
 name: map-review
 description: |
-  Interactive 4-section code review using Monitor, Predictor, and Evaluator agents plus the user and maintainer role reviewers on current changes. Use when reviewing a diff, PR, or staged work before merge. Do NOT use to plan or implement; use map-plan or map-efficient.
+  Interactive 4-section code review using Monitor and Predictor agents plus the user and maintainer role reviewers on current changes. Use when reviewing a diff, PR, or staged work before merge. Do NOT use to plan or implement; use map-plan or map-efficient.
 ---
 ## MAP update preflight
 
@@ -11,7 +11,7 @@ For `updated`, re-read this invoked skill's installed `SKILL.md`, skip its alrea
 
 # MAP Review Workflow
 
-Interactive, structured code review of current changes using Monitor, Predictor, and Evaluator agents, plus two default role reviewers — `user_experience` (did the already-shipped path get worse?) and `maintainer` (what rot survives the merge?). Strict sensitive/unknown admission adds `security` (independent trust-boundary review).
+Interactive, structured code review of current changes using Monitor and Predictor agents, plus two default role reviewers — `user_experience` (did the already-shipped path get worse?) and `maintainer` (what rot survives the merge?). Strict sensitive/unknown admission adds `security` (independent trust-boundary review).
 
 Task: `$ARGUMENTS`
 
@@ -48,7 +48,7 @@ parallel_tool_policy: single_review_fanout
 3. **Detect review mode** (Step A.0b): empty review-bundle.md ⇒ `lightweight` (single Monitor, stricter evidence; unknown impact retains full scope). "twin of X" / "sibling controller" in PR/commit/diff ⇒ `sibling-aware` (read X first, compare). MAP-full bundle ⇒ `full` (default).
 4. Build the review bundle before launching reviewer agents.
 5. Build bounded review prompts before launching reviewer agents.
-6. Launch reviewer agents exactly once per review run: dispatch the admitted roster (default full: monitor + predictor + evaluator + `user_experience` + `maintainer`; strict sensitive/unknown adds `security`). Strict sensitive/unknown admission overrides lightweight/quick reductions; shadow preserves the existing roster. Dispatch security only when admitted. Read review-reference.md § Sensitive and Unknown Review Gates before dispatch.
+6. Launch reviewer agents exactly once per review run: dispatch the admitted roster (default full: monitor + predictor + `user_experience` + `maintainer`; strict sensitive/unknown adds `security`). Strict sensitive/unknown admission overrides lightweight/quick reductions; shadow preserves the existing roster. Dispatch security only when admitted. Read review-reference.md § Sensitive and Unknown Review Gates before dispatch.
 7. **Monitor `valid=false` requires verification, not immediate publication** — Step A.3 verifies evidence and bug-introduced-here BEFORE Phase B. Bare claims become `needs_investigation`, not published issues.
 8. Present options neutrally as A/B/C. Append `(Recommended)` after the option label, not by position.
 
@@ -115,12 +115,6 @@ Inspect the supplied base versions and attribution rather than running shell. On
   "none"). Complete `design_change` needs no ready patch; see [the architectural contract](review-reference.md#the-output-contract).
   Incomplete findings are recorded as `contract_incomplete` and named in `not_verified` in both modes;
   above MINOR they also require escalation. They are not proved defects and must not disappear.
-
-Evaluator:
-- evidence: array of {file_path, line_range, quote, relevance}; populate this before scores.
-- `scores.functionality`, `code_quality`, `performance`, `security`, `testability`, `completeness`.
-- `overall_score` and `recommendation`.
-- Evaluator scores the change from its own evidence. Its recommendation applies to the whole change.
 
 ## Review Section Protocol
 
@@ -293,7 +287,7 @@ Skipped, interrupted or stale checks cannot pass. If a check changes reviewed in
 never approve from its old receipt. Preserve runner IDs/output in prompts.
 
 Mode semantics:
-- **`full`** (default): five reviewers TOTAL — Monitor, Predictor, Evaluator + both roles (`complexity_lens` is advisory, extra), all four sections.
+- **`full`** (default): four reviewers TOTAL — Monitor, Predictor + both roles (`complexity_lens` is advisory, extra), all four sections.
 - **`lightweight`**: Monitor only, two sections (Code Quality + Tests), every
   finding must carry `reach_evidence`. Fewer reviewers/sections do not narrow
   admitted required_files; unknown impact retains full-scope fallback. Omit optional
@@ -407,10 +401,12 @@ Apply the following compatibility checks without discarding unresolved claims; f
    their absence of tests is not a "missing test" finding unless the
    surrounding logic actually depends on the guard for correctness.
 6. **Compare recommendations** after collection. Read Monitor’s verdict and
-   reported severities alongside Evaluator’s overall recommendation in the ledger.
-   If the overall assessments differ, report both. Cite any Monitor finding
-   whose impact the coordinator checked against the code. Keep each reviewer’s original
-   assessment. If a response is missing, continue with the evidence received.
+   reported severities alongside Predictor’s risk assessment and the role
+   reviewers’ findings (plus any legacy Evaluator recommendation when resuming an
+   older ledger). If assessments differ, report each one. Cite any Monitor
+   finding whose impact the coordinator checked against the code. Keep each
+   reviewer’s original assessment. If a response is missing, continue with the
+   evidence received.
 
 ### Hard Stop Check
 
@@ -440,7 +436,7 @@ Branch on `CROSS_AI_STATUS` (detail in review-reference.md):
 Cross-AI is a second opinion, not a gate: present its verdict, never assign it. The stage gate rests on the in-session reviewer ledger.
 
 ## Phase B: Adversarial Review (--adversarial only)
-When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then this), skip the Monitor/Predictor/Evaluator fan-out and the 4-section interactive walkthrough. Instead run the five independent reviewers with isolated contexts, then aggregate. See [adversarial-reference.md](adversarial-reference.md) for the detailed step-by-step commands.
+When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then this), skip the Monitor/Predictor/role fan-out and the 4-section interactive walkthrough. Instead run the five independent reviewers with isolated contexts, then aggregate. See [adversarial-reference.md](adversarial-reference.md) for the detailed step-by-step commands.
 
 ### Quick reference
 

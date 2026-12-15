@@ -363,7 +363,7 @@ def test_only_minor_findings_yield_proceed():
     [
         (_monitor_with_critical(), _evaluator_high_score(), "rejected (1 issue)", "proceed"),
         (_monitor_no_issues(), {**_evaluator_low_score(), "recommendation": "improve"}, "approved (0 issues)", "improve"),
-        (_monitor_no_issues(), None, "approved (0 issues)", "unavailable"),
+        (_monitor_no_issues(), None, "approved (0 issues)", None),
         (None, _evaluator_high_score(), "unavailable", "proceed"),
     ],
 )
@@ -378,7 +378,10 @@ def test_ledger_reports_independent_assessments(
     report = (branch_workspace / "review-verdict-ledger.md").read_text()
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
     assert f"Monitor verdict: {monitor_summary}" in report
-    assert f"Evaluator recommendation: {recommendation}" in report
+    if recommendation is not None:
+        assert f"Evaluator recommendation: {recommendation}" in report
+    else:
+        assert "Evaluator recommendation:" not in report
     if monitor and monitor["issues"]:
         finding, = [f for f in ledger["findings_registry"] if f["source_agent"] == "monitor"]
         assert finding["reported_severity"] == "CRITICAL"
@@ -1946,7 +1949,7 @@ def test_role_resolution_cannot_close_another_role_finding(branch_workspace, own
     runner = cast(Any, map_step_runner)
     runner.begin_review_run(round_id="first")
     envelopes = {"monitor": _monitor_no_issues(), "predictor": _predictor_low_risk(),
-                 "evaluator": _evaluator_high_score(), "maintainer": {"all_clear": True, "findings": []},
+                 "maintainer": {"all_clear": True, "findings": []},
                  "user_experience": {"all_clear": True, "findings": []}}
     finding = {"severity": "critical", "category": "correctness", "claim": "Broken workflow",
                "proof": "call trace", "cost": "user loses state", "counterfactual": "old path retained state",
@@ -2342,10 +2345,10 @@ def test_same_mode_review_reruns_do_not_overwrite_archived_inputs(branch_workspa
 @pytest.mark.parametrize(
     ("arguments", "mode", "reviewers"),
     [
-        ("check user's config", "normal", ["monitor", "predictor", "evaluator", "user_experience", "maintainer"]),
-        ('review the "new config', "normal", ["monitor", "predictor", "evaluator", "user_experience", "maintainer"]),
+        ("check user's config", "normal", ["monitor", "predictor", "user_experience", "maintainer"]),
+        ('review the "new config', "normal", ["monitor", "predictor", "user_experience", "maintainer"]),
         ("check user's config --adversarial --quick", "adversarial", ["blind", "acceptance", "user_experience", "maintainer"]),
-        ('review "new config --compare-orderings', "compare_orderings", ["monitor", "predictor", "evaluator", "user_experience", "maintainer"]),
+        ('review "new config --compare-orderings', "compare_orderings", ["monitor", "predictor", "user_experience", "maintainer"]),
     ],
     ids=["apostrophe", "unbalanced-quote", "prose-quick-flags", "prose-compare-flag"],
 )
@@ -2411,7 +2414,7 @@ def test_compare_orderings_preserves_both_collections(branch_workspace, missing_
             (directory / "review-agent-adversarial.json").write_text(json.dumps(report), encoding="utf-8")
         else:
             envelopes = {
-                "monitor": _monitor_no_issues(), "predictor": _predictor_low_risk(), "evaluator": _evaluator_high_score(),
+                "monitor": _monitor_no_issues(), "predictor": _predictor_low_risk(),
                 "user_experience": {"all_clear": True, "findings": []},
                 "maintainer": {"all_clear": True, "findings": []},
             }
@@ -3415,3 +3418,334 @@ print(json.dumps({"revision": revision, "expected": 17, "observed": json.loads(o
         assert observation["revision"] == revision and revision in md
         assert observation["expected"] == 17 and observation["observed"] == payload.get("total", 0)
         assert ledger["code_approval"]["approved"] is (outcome == "compatible")
+
+
+def _capture_full_roster_clean(
+    runner: Any,
+    admission: dict[str, Any],
+    built_prompts: dict[str, dict[str, Any]],
+    round_id: str,
+    *,
+    ordering: str = "",
+    monitor_payload: dict[str, Any] | None = None,
+) -> None:
+    receipt = {
+        "covered_files": admission["required_files"],
+        "skipped_files": [],
+        "denied_access": [],
+        "check_evidence": [],
+    }
+    base_payloads: dict[str, dict[str, Any]] = {
+        "monitor": monitor_payload if monitor_payload is not None else _monitor_no_issues(),
+        "predictor": _predictor_low_risk(),
+        "evaluator": _evaluator_high_score(),
+        "user_experience": {
+            "reviewer": "user_experience",
+            "all_clear": True,
+            "all_clear_rationale": "Checked shipped surface; no UX regression",
+            "findings": [],
+            "checks_performed": ["surface diff"],
+        },
+        "maintainer": {
+            "reviewer": "maintainer",
+            "all_clear": True,
+            "all_clear_rationale": "Checked ownership and naming; no rot introduced",
+            "findings": [],
+            "checks_performed": ["ownership trace"],
+        },
+        "security": {
+            "reviewer": "security",
+            "all_clear": True,
+            "all_clear_rationale": "Checked trust boundaries on all required files",
+            "findings": [],
+            "checks_performed": ["trust boundary trace"],
+        },
+    }
+    for role in admission["scheduled_reviewers"]:
+        extra: dict[str, Any] = {}
+        entry = built_prompts.get(role, {})
+        if "context_transport" in entry:
+            state = runner.bind_review_context(
+                role,
+                entry["context_transport"]["context_id"],
+                f"agent-{round_id}-{ordering or 'default'}-{role}",
+                round_id,
+                ordering=ordering,
+            )
+            assert state["status"] == "context_pending", (role, ordering, state)
+            while state["status"] == "context_pending":
+                missing = state["remaining"][0]
+                req = {
+                    "type": "context_request",
+                    "context_id": state["context_id"],
+                    "resource_id": missing["resource_id"],
+                    "offset": missing["offset"],
+                }
+                chunk = runner.serve_review_context(
+                    role,
+                    json.dumps(req),
+                    round_id,
+                    session_id=state["session_id"],
+                    agent_id=state["agent_id"],
+                    delivery="chunk",
+                )
+                assert chunk["status"] == "context_response", (role, ordering, chunk)
+                state = runner.ack_review_context(
+                    state["session_id"], state["agent_id"], json.dumps(chunk), round_id
+                )
+                assert state["status"] in {"context_pending", "context_ready"}, (role, ordering, state)
+            extra["context_receipt"] = {
+                "session_id": state["session_id"],
+                "finalization_token": state["finalization_token"],
+            }
+        payload = with_paraphrase(
+            {
+                **base_payloads[role],
+                "receipt": receipt,
+                "discarded_candidates": [],
+                **extra,
+            }
+        )
+        captured = runner.capture_review_output(role, json.dumps(payload), round_id, ordering=ordering)
+        assert captured["status"] == "success", (role, ordering, captured)
+
+
+@pytest.mark.parametrize(
+    ("mode_key", "expected_sessions"),
+    [
+        ("full", 4),
+        ("sibling-aware", 4),
+        ("compare_orderings", 8),
+        ("strict", 5),
+    ],
+)
+def test_ac1_new_review_modes_exclude_evaluator(review_git_workspace, mode_key, expected_sessions):
+    workspace = review_git_workspace
+    runner = cast(Any, map_step_runner)
+    profile = Path(".claude/agents/review-reader.md")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\nRead only.\n")
+
+    if mode_key == "strict":
+        subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+        Path(".map").mkdir(exist_ok=True)
+        Path(".map/config.yaml").write_text("review:\n  security_gates: strict\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-f", ".map/config.yaml"], check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "enable strict security gate"], check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "test-branch"], check=True, capture_output=True)
+        subprocess.run(["git", "merge", "--ff-only", "main"], check=True, capture_output=True)
+        Path("writer.py").write_text("import subprocess\nsubprocess.run('true', shell=True)\n", encoding="utf-8")
+    else:
+        Path("writer.py").write_text("VALUE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "writer.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "change writer"], check=True, capture_output=True)
+
+    round_id = f"ac1-{mode_key}"
+    if mode_key == "sibling-aware":
+        admission = runner.begin_review_run(
+            mode="sibling-aware", sibling_hint="twin of other.py", provider="claude", round_id=round_id
+        )
+    elif mode_key == "compare_orderings":
+        admission = runner.begin_review_run(
+            arguments="--compare-orderings", provider="claude", round_id=round_id
+        )
+    else:
+        admission = runner.begin_review_run(provider="claude", round_id=round_id)
+
+    assert admission["status"] == "success", admission
+    assert "evaluator" not in admission["scheduled_reviewers"]
+    assert admission["reviewer_sessions"] == expected_sessions
+    assert runner.create_review_bundle()["status"] == "success"
+
+    built = runner.build_review_prompts(review_bundle_text="bundle")
+    assert built["status"] == "success", built
+    assert "evaluator" not in built["prompts"]
+
+    rejected = runner.capture_review_output(
+        "evaluator",
+        json.dumps(with_paraphrase({**_evaluator_high_score(), "discarded_candidates": []})),
+        round_id,
+        ordering="default" if mode_key == "compare_orderings" else "",
+    )
+    assert rejected["status"] == "error"
+    assert "not part of the admitted reviewer roster" in rejected["message"]
+
+    orderings = ("default", "reverse") if mode_key == "compare_orderings" else ("",)
+    for ordering in orderings:
+        _capture_full_roster_clean(runner, admission, built["prompts"], round_id, ordering=ordering)
+
+    result = runner.write_review_verdict_ledger(current_run=True)
+    assert result["status"] == "success", result
+    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text(encoding="utf-8"))
+    md = (workspace / "review-verdict-ledger.md").read_text(encoding="utf-8")
+    assert ledger["completeness"]["status"] == "COMPLETE", ledger["completeness"]
+    assert ledger["evaluator_scores"] is None
+    assert "Evaluator recommendation:" not in md
+    assert ledger["computed_verdict"] == "PROCEED"
+    assert ledger["code_approval"]["approved"] is True
+
+
+def test_ac1_computed_verdict_and_explicit_legacy_rejection(review_git_workspace):
+    workspace = review_git_workspace
+    runner = cast(Any, map_step_runner)
+    profile = Path(".claude/agents/review-reader.md")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\nRead only.\n")
+    Path("writer.py").write_text("VALUE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "update writer"], check=True, capture_output=True)
+
+    rejected = runner.begin_review_run(
+        scheduled_reviewers=list(runner.LEGACY_NORMAL_REVIEWERS),
+        provider="claude",
+        round_id="reject-legacy",
+    )
+    assert rejected["status"] == "error"
+    assert not (workspace / "review-mode.json").exists()
+    assert not (workspace / "review-verdict-ledger.json").exists()
+
+    admission = runner.begin_review_run(provider="claude", round_id="ac1-block")
+    assert admission["status"] == "success", admission
+    assert runner.create_review_bundle()["status"] == "success"
+    built = runner.build_review_prompts(review_bundle_text="bundle")
+    assert built["status"] == "success", built
+    _capture_full_roster_clean(
+        runner, admission, built["prompts"], "ac1-block", monitor_payload=_monitor_with_critical()
+    )
+
+    result = runner.write_review_verdict_ledger(current_run=True)
+    assert result["status"] == "success", result
+    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text(encoding="utf-8"))
+    assert ledger["completeness"]["status"] == "COMPLETE"
+    assert ledger["evaluator_scores"] is None
+    assert ledger["computed_verdict"] == "BLOCK"
+
+
+def test_ac2_legacy_evaluator_ledger_and_round_compatibility(review_git_workspace):
+    jsonschema = pytest.importorskip("jsonschema")
+    from mapify_cli.schemas import REVIEW_VERDICT_LEDGER_SCHEMA
+
+    workspace = review_git_workspace
+    runner = cast(Any, map_step_runner)
+
+    # _validate_review_run accepts legacy normal rosters in normal/compare_orderings, never adversarial.
+    for mode in ("normal", "compare_orderings"):
+        for roster in (list(runner.LEGACY_NORMAL_REVIEWERS), [*runner.LEGACY_NORMAL_REVIEWERS, "security"]):
+            assert runner._validate_review_run({
+                "schema_version": runner.REVIEW_RUN_SCHEMA,
+                "review_mode": mode,
+                "scheduled_reviewers": roster,
+                "arguments": "",
+                "mode": "full",
+            }) is None
+    assert runner._validate_review_run({
+        "schema_version": runner.REVIEW_RUN_SCHEMA,
+        "review_mode": "adversarial",
+        "scheduled_reviewers": [*runner.ADVERSARIAL_REVIEWERS, "evaluator"],
+        "arguments": "--adversarial",
+        "mode": "full",
+    }) is not None
+
+    # Historical ledger with evaluator_scores passes schema validation.
+    historical = runner.normalize_review_verdict(
+        monitor_result=_monitor_no_issues(),
+        predictor_result=_predictor_low_risk(),
+        evaluator_result=_evaluator_high_score(),
+        role_inputs_supplied=True,
+        branch="test-branch",
+    )
+    jsonschema.validate(instance=historical, schema=REVIEW_VERDICT_LEDGER_SCHEMA)
+
+    # Seed an authentic in-progress legacy round created before #794.
+    profile = Path(".claude/agents/review-reader.md")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\nRead only.\n")
+    Path("writer.py").write_text("VALUE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "change writer"], check=True, capture_output=True)
+
+    initial = runner.begin_review_run(provider="claude", round_id="legacy-round")
+    assert initial["status"] == "success", initial
+
+    ledger_path = workspace / "review-verdict-ledger.json"
+    mode_path = workspace / "review-mode.json"
+    ledger_data = json.loads(ledger_path.read_text(encoding="utf-8"))
+    mode_data = json.loads(mode_path.read_text(encoding="utf-8"))
+    row = ledger_data["convergence"]["rounds"][-1]
+    row["binding"]["scheduled_reviewers"] = list(runner.LEGACY_NORMAL_REVIEWERS)
+    mode_data["scheduled_reviewers"] = list(runner.LEGACY_NORMAL_REVIEWERS)
+    legacy_policy_hash = runner._review_policy(row["binding"], trusted_policy=row["target"]["trusted_policy"])
+    row["policy_hash"] = legacy_policy_hash
+    ledger_path.write_text(json.dumps(ledger_data), encoding="utf-8")
+    mode_path.write_text(json.dumps(mode_data), encoding="utf-8")
+
+    holds_path = workspace / "approval_holds.json"
+    if holds_path.exists():
+        holds_data = json.loads(holds_path.read_text(encoding="utf-8"))
+        for hold in holds_data.get("holds", {}).values():
+            if "review_binding" in hold:
+                hold["review_binding"]["policy_hash"] = legacy_policy_hash
+        holds_path.write_text(json.dumps(holds_data), encoding="utf-8")
+
+    assert runner.create_review_bundle()["status"] == "success"
+    admitted_row = runner._review_admitted_row("test-branch")
+    assert admitted_row["binding"]["scheduled_reviewers"] == list(runner.LEGACY_NORMAL_REVIEWERS)
+
+    # Resume cleanly without passing scheduled_reviewers (SKILL.md Step A.0b) and with explicit legacy roster.
+    resumed_auto = runner.begin_review_run(provider="claude", resume_admitted_mode=True)
+    assert resumed_auto["status"] == "success", resumed_auto
+    assert resumed_auto["resumed"] is True
+    assert resumed_auto["round_id"] == "legacy-round"
+    assert resumed_auto["scheduled_reviewers"] == list(runner.LEGACY_NORMAL_REVIEWERS)
+
+    resumed_explicit = runner.begin_review_run(
+        provider="claude", scheduled_reviewers=list(runner.LEGACY_NORMAL_REVIEWERS)
+    )
+    assert resumed_explicit["status"] == "success", resumed_explicit
+    assert resumed_explicit["resumed"] is True
+
+    # Negative check: mismatched mode/arguments against a pending legacy round still fail.
+    mismatch = runner.begin_review_run(provider="claude", arguments="--adversarial")
+    assert mismatch["status"] == "error"
+
+    # Prompt builder still emits evaluator prompt for the active legacy round.
+    built = runner.build_review_prompts(review_bundle_text="bundle")
+    assert built["status"] == "success", built
+    assert "evaluator" in built["prompts"]
+
+    _capture_full_roster_clean(runner, resumed_auto, built["prompts"], "legacy-round")
+    final = runner.write_review_verdict_ledger(current_run=True)
+    assert final["status"] == "success", final
+
+    completed_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    completed_md = (workspace / "review-verdict-ledger.md").read_text(encoding="utf-8")
+    assert completed_ledger["completeness"]["status"] == "COMPLETE"
+    assert completed_ledger["code_approval"]["approved"] is True
+    assert completed_ledger["evaluator_scores"]["recommendation"] == "proceed"
+    assert "- Evaluator recommendation: proceed" in completed_md
+    jsonschema.validate(instance=completed_ledger, schema=REVIEW_VERDICT_LEDGER_SCHEMA)
+
+    # Next round after a snapshot change archives legacy evaluator capture and omits evaluator.
+    Path("writer.py").write_text("VALUE = 3\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "next change"], check=True, capture_output=True)
+    next_round = runner.begin_review_run(provider="claude")
+    assert next_round["status"] == "success", next_round
+    assert next_round["scheduled_reviewers"] == list(runner.NORMAL_REVIEWERS)
+    assert "evaluator" not in next_round["scheduled_reviewers"]
+    assert not (workspace / "review-agent-evaluator.json").exists()
+
+
+def test_codex_review_runner_excludes_evaluator_from_role_rubrics():
+    import importlib.util
+
+    driver_path = SCRIPTS_PATH / "codex_review_runner.py"
+    spec = importlib.util.spec_from_file_location("codex_review_runner_checked", driver_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    assert set(module.ROLE_RUBRICS) == {"monitor", "predictor"}
+    assert "evaluator" not in module.ROLE_RUBRICS
+
