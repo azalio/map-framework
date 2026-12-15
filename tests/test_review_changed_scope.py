@@ -520,6 +520,8 @@ def test_admission_over_budget_fails_fast_without_consuming_a_round(repo, monkey
 
 def test_budget_comes_from_trusted_config_and_env_overrides_it(repo, monkeypatch):
     del repo
+    # Exercise trusted configuration before explicitly enabling the local override.
+    monkeypatch.delenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", raising=False)
     trust_on_main({".map/config.yaml": f"review:\n  context_budget_bytes: {runner.REVIEW_CONTEXT_RESERVE_BYTES + 20_000}\n"})
     big_change()
     result = runner.begin_review_run(branch="feature", provider="codex", round_id="cfg", base_ref="main")

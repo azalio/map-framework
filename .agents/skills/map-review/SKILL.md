@@ -354,7 +354,7 @@ and `.map/<branch>/codex-review-progress.json` for the matching round and genera
 Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)
 before retrying or extending a limit. Never abandon a round just because time ran out.
 
-After a clean pause with time left and unchanged inputs, rerun the driver and omit
+After a clean pause with time left and unchanged inputs, rerun the same command and omit
 `--review-preferences`. The exact preferences are saved on first collection, alongside
 native thread IDs, pending chunks and acknowledged offsets. Use the recorded offsets
 and never invent ACKs. Explicitly different preferences are rejected and omission reuses the saved text.

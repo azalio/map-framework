@@ -521,54 +521,49 @@ class CodexReviewHost:
             if budget is not None and budget.job is not None and budget.job.phase == "delivery":
                 budget.progress(finalized=True)
         with _wait_deadline(self, "turn") as deadline:
-            return self._collect_turn(deadline)
-
-    def _collect_turn(self, deadline: Callable[[], float]) -> str:
-        driver = supervisor.current()
-        budget = getattr(self, "budget", None)
-        final = ""
-        answer_id = ""
-        prefix = ""
-        while True:
-            event = _next_event(self, deadline)
-            self.handle(event)
-            with supervisor.work(budget, "transcript", self.legacy_deadline):
-                self._drain_rollout(deadline)
-            deadline()
-            params = event.get("params", {})
-            if params.get("threadId") != self.thread_id:
-                continue
-            item = params.get("item", {})
-            if (event.get("method") == "item/completed" and item.get("type") == "agentMessage"
-                    and params.get("turnId") == self.active_turn and item.get("delivery") is None
-                    and item.get("phase") in (None, "final_answer")):
-                final = item.get("text", "")
-                # Bare deltas carry no offsets and can replay. Only a strictly
-                # growing snapshot of the same final answer proves new bytes.
-                if (budget is not None and budget.job is not None and budget.job.phase == "review"
-                        and not self.record_events and isinstance(item.get("id"), str) and item["id"]
-                        and (not answer_id or answer_id == item["id"]) and isinstance(final, str)
-                        and len(final) > len(prefix) and final.startswith(prefix)):
-                    answer_id, prefix = item["id"], final
-                    budget.progress()
-            if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
-                if params["turn"].get("status") == "failed":
-                    raise failed_turn(params["turn"].get("error") or {})
-                if params.get("turn", {}).get("status") != "completed":
-                    raise HostError("Codex review turn did not complete")
-                if self.rollout is not None:
-                    with supervisor.work(budget, "flush", self.legacy_deadline):
-                        flush_deadline = time.monotonic() + 5
-                        while not self.rollout_complete and time.monotonic() < flush_deadline:
-                            self._drain_rollout(deadline)
-                            if not self.rollout_complete:
-                                time.sleep(min(0.02, max(0, deadline() - time.monotonic())))
-                            deadline()
-                    if not self.rollout_complete:
-                        raise HostError("Codex transcript did not confirm turn completion")
-                if driver:
-                    driver.turn = {}
-                return final
+            final = ""
+            answer_id = ""
+            prefix = ""
+            while True:
+                event = _next_event(self, deadline)
+                self.handle(event)
+                with supervisor.work(budget, "transcript", self.legacy_deadline):
+                    self._drain_rollout(deadline)
+                deadline()
+                params = event.get("params", {})
+                if params.get("threadId") != self.thread_id:
+                    continue
+                item = params.get("item", {})
+                if (event.get("method") == "item/completed" and item.get("type") == "agentMessage"
+                        and params.get("turnId") == self.active_turn and item.get("delivery") is None
+                        and item.get("phase") in (None, "final_answer")):
+                    final = item.get("text", "")
+                    # Bare deltas carry no offsets and can replay. Only a strictly
+                    # growing snapshot of the same final answer proves new bytes.
+                    if (budget is not None and budget.job is not None and budget.job.phase == "review"
+                            and not self.record_events and isinstance(item.get("id"), str) and item["id"]
+                            and (not answer_id or answer_id == item["id"]) and isinstance(final, str)
+                            and len(final) > len(prefix) and final.startswith(prefix)):
+                        answer_id, prefix = item["id"], final
+                        budget.progress()
+                if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
+                    if params["turn"].get("status") == "failed":
+                        raise failed_turn(params["turn"].get("error") or {})
+                    if params.get("turn", {}).get("status") != "completed":
+                        raise HostError("Codex review turn did not complete")
+                    if self.rollout is not None:
+                        with supervisor.work(budget, "flush", self.legacy_deadline):
+                            flush_deadline = time.monotonic() + 5
+                            while not self.rollout_complete and time.monotonic() < flush_deadline:
+                                self._drain_rollout(deadline)
+                                if not self.rollout_complete:
+                                    time.sleep(min(0.02, max(0, deadline() - time.monotonic())))
+                                deadline()
+                        if not self.rollout_complete:
+                            raise HostError("Codex transcript did not confirm turn completion")
+                    if driver:
+                        driver.turn = {}
+                    return final
 
     def probe(self, context_id: str) -> dict[str, Any]:
         if not context_id:

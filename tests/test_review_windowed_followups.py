@@ -228,8 +228,10 @@ def test_vc32_rename_to_a_skipped_generated_file_leaves_a_stub_for_the_old_side(
     assert old["status"] == "renamed_to" and old["renamed_to"] == "zz_generated_big.go" and old["base_content"] == ""
 
 
-def test_vc33_unstaged_move_reports_deleted_and_added_causes(repo):
+def test_vc33_unstaged_move_reports_deleted_and_added_causes(repo, monkeypatch):
     del repo
+    # The fixture exceeds the default context budget, independent of local overrides.
+    monkeypatch.delenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", raising=False)
     commit_big_base()
     Path("big.py").rename("big2.py")
     result = runner.begin_review_run(branch="feature", provider="claude", round_id="mv", base_ref="main")
