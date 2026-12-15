@@ -79,7 +79,8 @@ def check_round(provider, arguments, monkeypatch, label):
             built = runner.build_review_prompts(branch="feature", shard=shard, pack_sources=codex,
                                                 role_rubrics=codex_rubrics() if codex else None)
             assert_fits(built, budget, (label, shard, "normal"))
-            assert {"monitor", "predictor", "evaluator", "user_experience", "maintainer"} <= set(built["prompts"])
+            assert {"monitor", "predictor", "user_experience", "maintainer"} <= set(built["prompts"])
+            assert "evaluator" not in built["prompts"]
         else:
             built = runner.build_adversarial_review_prompts(branch="feature", reviewers=reviewers,
                                                             pack_sources=codex, shard=shard)

@@ -361,6 +361,27 @@ def worker(root: Path) -> None:
                 "cache_snapshot_scope": "canonical SHA256 of existing relative cache-file paths and byte hashes",
                 "manual_state_edits": [],
             }
+        if command == "control_policy_mismatch":
+            with Computations(module) as counted:
+                result = status(module, contexts[0]["state"])
+            assert result["status"] == "error", result
+            assert (
+                "Review snapshot, policy or bundle changed during context delivery"
+                in str(result.get("message", ""))
+            )
+            assert counted.calls > 0
+            target = module._review_target({})
+            fresh = module._review_target_compute({})
+            assert target == fresh
+            return {
+                "status": "policy_mismatch_refused",
+                "error_message": str(result["message"]),
+                "full_computations": counted.calls,
+                "target_sha256": digest(target),
+                "fresh_target_sha256": digest(fresh),
+                "cache_snapshot_scope": "canonical SHA256 of existing relative cache-file paths and byte hashes",
+                "manual_state_edits": [],
+            }
         assert command == "sample"
         operation = request["operation"]
         context = contexts[-1]
@@ -613,8 +634,19 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
     finally:
         for active in workers.values():
             active.close()
-    # Ordinary old installation/restart, then ordinary restore. No state surgery.
+    # Ordinary old installation/restart across policy change fails closed and preserves state.
+    baseline_root = Path(fixtures["baseline"]["root"])
+    baseline_ledger = json.loads(
+        (baseline_root / ".map/feature/review-verdict-ledger.json").read_text()
+    )
     candidate = Path(fixtures["candidate"]["root"])
+    candidate_ledger = json.loads(
+        (candidate / ".map/feature/review-verdict-ledger.json").read_text()
+    )
+    assert (
+        baseline_ledger["convergence"]["rounds"][-1]["policy_hash"]
+        != candidate_ledger["convergence"]["rounds"][-1]["policy_hash"]
+    )
     control: dict[str, Any] = {}
     # Keep the exact timed bytes. A restore stamps a fresh installed_at header.
     measured = work / "measured-candidate.py"
@@ -628,17 +660,55 @@ def run_study(baseline: str, work: Path, samples: int) -> dict[str, Any]:
         rollback = Worker(candidate)
         try:
             rollback.request("load", contexts=prepared["candidate"]["contexts"])
-            control.update(rollback.request("control"))
+            control.update(rollback.request("control_policy_mismatch"))
         finally:
             rollback.close()
         snapshot(control, candidate, "replayed")
     finally:
         install(candidate)
     snapshot(control, candidate, "after")
+    control["policy_hash_changed"] = True
     restored = runtime(candidate)
     assert restored["template_sha256"] == runtimes["candidate"]["template_sha256"]
     control["restored_runtime"] = restored
     controls["old_runtime_rollback"] = control
+
+    cache_dir = baseline_root / ".map/.review-target-cache"
+    if cache_dir.exists():
+        for cache_file in cache_dir.glob("*.json"):
+            cache_file.unlink()
+    v2_scripts = ROOT / "src/mapify_cli/templates/map/scripts"
+    seed = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import map_step_runner; map_step_runner._review_target({})",
+            str(v2_scripts),
+        ],
+        cwd=baseline_root,
+        env=private_env(baseline_root),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    v2_files = list(cache_dir.glob("*.json"))
+    assert v2_files and all(
+        json.loads(path.read_text())["schema"] == "review_target_cache.v2"
+        for path in v2_files
+    )
+    same_policy: dict[str, Any] = {}
+    snapshot(same_policy, baseline_root, "before")
+    baseline_worker = Worker(baseline_root)
+    try:
+        baseline_worker.request("load", contexts=prepared["baseline"]["contexts"])
+        same_policy.update(baseline_worker.request("control"))
+    finally:
+        baseline_worker.close()
+    snapshot(same_policy, baseline_root, "after")
+    controls["same_policy_cache_rollback"] = same_policy
     controls["setup_failure"] = setup_failure_control(work / "failed-setup")
     comparisons: dict[str, Any] = {}
     for life in LIFETIMES:
@@ -914,7 +984,7 @@ def validate_report(report: Any) -> None:
         )
         require(setup["exception"] == "CalledProcessError")
         require(setup["report_written"] is False)
-        for name in ("unobservable_fallback", "old_runtime_rollback"):
+        for name in ("unobservable_fallback", "same_policy_cache_rollback"):
             control = controls[name]
             require(
                 control["status"] == "context_ready"
@@ -929,10 +999,7 @@ def validate_report(report: Any) -> None:
                 control["cache_snapshot_scope"]
                 == "canonical SHA256 of existing relative cache-file paths and byte hashes"
             )
-            moments: tuple[str, ...] = ("before", "after")
-            if name == "old_runtime_rollback":
-                moments = ("before", "downgraded", "replayed", "after")
-            for moment in moments:
+            for moment in ("before", "after"):
                 image = control[moment]
                 require(
                     isinstance(image, dict)
@@ -945,11 +1012,43 @@ def validate_report(report: Any) -> None:
                 require(isinstance(cache_files, dict) and bool(cache_files))
                 require(image["cache"] == digest(cache_files))
                 require(control["cache_files_before"].items() <= cache_files.items())
+        rollback = controls["old_runtime_rollback"]
         require(
-            controls["old_runtime_rollback"]["runtime_template_sha256"]
+            rollback["status"] == "policy_mismatch_refused"
+            and (
+                "Review snapshot, policy or bundle changed during context delivery"
+                in rollback["error_message"]
+            )
+            and rollback["policy_hash_changed"] is True
+            and rollback["full_computations"] > 0
+        )
+        require(
+            rollback["target_sha256"] == rollback["fresh_target_sha256"]
+            and len(rollback["target_sha256"]) == 64
+        )
+        require(rollback["manual_state_edits"] == [])
+        require(
+            rollback["cache_snapshot_scope"]
+            == "canonical SHA256 of existing relative cache-file paths and byte hashes"
+        )
+        for moment in ("before", "downgraded", "replayed", "after"):
+            image = rollback[moment]
+            require(
+                isinstance(image, dict)
+                and set(image) == {"admitted", "ledger", "cache"}
+            )
+            require(all(len(value) == 64 for value in image.values()))
+            for field in ("admitted", "ledger"):
+                require(image[field] == rollback["before"][field])
+            cache_files = rollback[f"cache_files_{moment}"]
+            require(isinstance(cache_files, dict) and bool(cache_files))
+            require(image["cache"] == digest(cache_files))
+            require(rollback["cache_files_before"].items() <= cache_files.items())
+        require(
+            rollback["runtime_template_sha256"]
             == report["runtimes"]["baseline"]["template_sha256"]
         )
-        restored = controls["old_runtime_rollback"]["restored_runtime"]
+        restored = rollback["restored_runtime"]
         require(all(restored[k] == report["runtimes"]["candidate"][k] for k in ("path", "template_sha256")))
         require(len(restored["sha256"]) == 64)
     except (

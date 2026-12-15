@@ -338,6 +338,12 @@ def test_benchmark_result_contract(study, tmp_path):
     value["fixtures"]["candidate"]["material_sha256"] = (
         "0" * 64 if report["fixtures"]["baseline"]["material_sha256"] != "0" * 64 else "1" * 64)
     invalid.append(value)
+    value = copy.deepcopy(report)
+    value["controls"]["old_runtime_rollback"]["status"] = "context_ready"
+    invalid.append(value)
+    value = copy.deepcopy(report)
+    value["controls"]["same_policy_cache_rollback"]["status"] = "error"
+    invalid.append(value)
     for value in invalid:
         with pytest.raises(ValueError):
             api.validate_report(value)
@@ -368,20 +374,34 @@ def test_baseline_failure_and_fallback_controls(study):
     assert setup["outcome"] == "setup_error" and setup["returncode"] != 0
     assert setup["executed_cases"] == 0 and setup["exception"] == "CalledProcessError"
     assert setup["report_written"] is False
-    for name in ("unobservable_fallback", "old_runtime_rollback"):
+    for name in ("unobservable_fallback", "same_policy_cache_rollback"):
         control = controls[name]
         assert control["status"] == "context_ready" and control["full_computations"] > 0
         assert control["target_sha256"] == control["fresh_target_sha256"]
         assert len(control["target_sha256"]) == 64
         assert set(control["before"]) == {"admitted", "ledger", "cache"}
         assert set(control["after"]) == set(control["before"])
-        for moment in (("downgraded", "replayed", "after") if name == "old_runtime_rollback" else ("after",)):
-            assert control["cache_files_before"].items() <= control[f"cache_files_{moment}"].items()
-            for field in ("admitted", "ledger"):
-                assert control["before"][field] == control[moment][field]
+        assert control["cache_files_before"].items() <= control["cache_files_after"].items()
+        for field in ("admitted", "ledger"):
+            assert control["before"][field] == control["after"][field]
         assert all(len(sha) == 64 for image in (control["before"], control["after"]) for sha in image.values())
         assert control["manual_state_edits"] == []
-    assert controls["old_runtime_rollback"]["runtime_template_sha256"] == report["runtimes"]["baseline"]["template_sha256"]
+    rollback = controls["old_runtime_rollback"]
+    assert rollback["status"] == "policy_mismatch_refused"
+    assert "Review snapshot, policy or bundle changed during context delivery" in rollback["error_message"]
+    assert rollback["policy_hash_changed"] is True
+    assert rollback["full_computations"] > 0
+    assert rollback["target_sha256"] == rollback["fresh_target_sha256"]
+    assert len(rollback["target_sha256"]) == 64
+    assert set(rollback["before"]) == {"admitted", "ledger", "cache"}
+    assert set(rollback["after"]) == set(rollback["before"])
+    for moment in ("downgraded", "replayed", "after"):
+        assert rollback["cache_files_before"].items() <= rollback[f"cache_files_{moment}"].items()
+        for field in ("admitted", "ledger"):
+            assert rollback["before"][field] == rollback[moment][field]
+    assert all(len(sha) == 64 for image in (rollback["before"], rollback["after"]) for sha in image.values())
+    assert rollback["manual_state_edits"] == []
+    assert rollback["runtime_template_sha256"] == report["runtimes"]["baseline"]["template_sha256"]
 
 
 def test_fresh_sample_counts_missing_cache(tmp_path, monkeypatch):

@@ -67,6 +67,7 @@ def test_sensitive_forces_full_security_roster(sensitive_repo, arguments, mode, 
                                      scheduled_reviewers=roster)
     assert result["status"] == "success", result
     assert "security" in result["scheduled_reviewers"]
+    assert "evaluator" not in result["scheduled_reviewers"]
     expected = runner.ADVERSARIAL_REVIEWERS if "--adversarial" in arguments else runner.NORMAL_REVIEWERS
     assert set(result["scheduled_reviewers"]) == set(expected) | {"security"}
 
@@ -78,6 +79,7 @@ def test_unknown_forces_full_security_roster(strict_repo):
     assert result["target"]["shadow_risk"]["tier"] == "unknown"
     assert set(result["scheduled_reviewers"]) == set(runner.NORMAL_REVIEWERS) | {"security"}
     assert "security" in result["scheduled_reviewers"]
+    assert "evaluator" not in result["scheduled_reviewers"]
 
 
 def test_consent_is_durable_bound_and_never_agent_decidable(sensitive_repo):
@@ -182,8 +184,6 @@ def test_security_findings_consume_complete_rounds_but_missing_coverage_stays_pe
                 payload.update(verdict="approved", issues=[])
             elif role == "predictor":
                 payload.update(risk_assessment="low", predicted_state={"breaking_changes": []})
-            elif role == "evaluator":
-                payload.update(overall_score=10, recommendation="proceed")
             elif role == "security":
                 payload["all_clear_rationale"] = f"Security collection in attempt {number}"
                 # A minor finding alone may leave the findings verdict PROCEED;
@@ -688,8 +688,7 @@ def test_complete_review_waits_without_spending_rounds(sensitive_repo, rationale
     receipt = {"covered_files": admitted["required_files"], "skipped_files": [],
                "denied_access": [], "check_evidence": []}
     outputs = {"monitor": {"verdict": "approved", "issues": []},
-               "predictor": {"risk_assessment": "low", "predicted_state": {"breaking_changes": []}},
-               "evaluator": {"overall_score": 10, "recommendation": "proceed"}}
+               "predictor": {"risk_assessment": "low", "predicted_state": {"breaking_changes": []}}}
     assert "security" in admitted["scheduled_reviewers"]
     security_output = {}
     for role in admitted["scheduled_reviewers"]:
@@ -729,6 +728,7 @@ def test_untracked_profile_never_lowers_strict_review(strict_repo):
     result = runner.begin_review_run(branch="feature", scheduled_reviewers=["monitor"])
     assert result["target"]["shadow_risk"]["tier"] == "sensitive"
     assert set(result["scheduled_reviewers"]) == set(runner.NORMAL_REVIEWERS) | {"security"}
+    assert "evaluator" not in result["scheduled_reviewers"]
 
 
 @pytest.mark.parametrize("head_mode", ["shadow", "strict"])

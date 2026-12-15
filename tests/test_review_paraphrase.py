@@ -32,7 +32,6 @@ DEFECTS = ["missing", "null", "string", "empty_change", "blank_existing", "missi
 CORE = {
     "monitor": {"verdict": "approved", "issues": []},
     "predictor": {"risk_assessment": "low", "predicted_state": {"breaking_changes": []}},
-    "evaluator": {"overall_score": 10, "recommendation": "proceed"},
 }
 
 

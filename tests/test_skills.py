@@ -2206,7 +2206,6 @@ class TestEvidenceFirstPromptContracts:
                     "evidence: array of {file_path, line_range, quote, relevance}",
                     "populate this before verdict fields",
                     "populate this before risk_assessment",
-                    "populate this before scores",
                 ],
             ),
             (
