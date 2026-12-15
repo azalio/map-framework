@@ -280,12 +280,38 @@ no double-spend.
 | Every case reports `not_trigger` | Skill name must match exactly (`map-plan`, not `map_plan`); confirm the selected provider's skill tree is seeded in the temp cwd. |
 | Optimize "No improvement found" | Baseline description already optimal for this eval-set — not an error. |
 
+## Prompt Template Audit and Candidate Gate
+
+Run a static anti-pattern audit across `templates_src/skills/**/*.md.jinja` and
+`templates_src/agents/*.md.jinja`, then verify one atomic template edit against
+baseline evaluation results:
+
+```bash
+# Scan templates_src/ with git blame provenance (deterministic Markdown or JSON)
+uv run python -m mapify_cli.skill_ir --prompt-audit src/mapify_cli/templates_src --format json
+uv run mapify skill-eval prompt-audit --format markdown --candidates-out /tmp/candidates.json
+
+# Verify one atomic templates_src/ hunk + check-render parity against baselines
+uv run mapify skill-eval prompt-gate \
+  --diff-file /tmp/candidate.diff \
+  --baseline-trajectory /tmp/base-traj.jsonl \
+  --candidate-trajectory /tmp/cand-traj.jsonl \
+  --held-out-fixture f5-held-out \
+  --baseline-review-quality /tmp/base-rq.json \
+  --candidate-review-quality /tmp/cand-rq.json \
+  --format json
+```
+
+- Findings attach `git blame` commit metadata (or downgrade to `unknown` + `low`/`flag` when git history is unavailable).
+- Protected `keep list` rules (safety rules, mutation boundaries, secret protection, recursion guards, human-approval holds) never appear as `propose` deletions.
+- `prompt-gate` requires a single-file, single-hunk diff under `templates_src/`, passing `check-render` parity, non-regressing `hard_pass` and required-defect recall, fixture median drop `<= 0.10`, and held-out median drop `<= 0.15` (per [whole-skill-optimization-flow.md](whole-skill-optimization-flow.md) and [REVIEW_QUALITY.md](REVIEW_QUALITY.md)).
+
 ## Source map
 
 - Skill: `.claude/skills/map-skill-eval/SKILL.md`
-- CLI: `src/mapify_cli/__init__.py` (`skill_eval_app`: `run` / `optimize` / `view`)
+- CLI: `src/mapify_cli/__init__.py` (`skill_eval_app`: `run` / `optimize` / `view` / `trajectory` / `prompt-audit` / `prompt-gate`)
 - Engine: `src/mapify_cli/skills_eval/` — `eval_schema.py`, `runner.py`, `dispatcher.py`,
   `aggregator.py`, `assertions.py`, `proposer.py`, `description_optimizer.py`, `apply_patcher.py`,
-  `viewer.py`
+  `viewer.py`, `prompt_candidate_gate.py`, plus `src/mapify_cli/prompt_audit.py`
 - Fixtures: `tests/skills_eval/fixtures/` (+ `README.md` on authoring)
-- Tests: `tests/test_skills_eval_*.py`
+- Tests: `tests/test_skills_eval_*.py`, `tests/test_prompt_audit.py`

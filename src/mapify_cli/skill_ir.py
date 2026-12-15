@@ -17,6 +17,40 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mapify_cli.prompt_audit import (
+    BlameProvenance,
+    KeepListProtection,
+    PromptAuditFinding,
+    PromptAuditReport,
+    PromptCandidateHunk,
+    audit_prompt_templates,
+    render_prompt_audit_json,
+    render_prompt_audit_markdown,
+)
+
+__all__ = [
+    "FORBIDDEN_INSTRUCTION_PATTERNS",
+    "SUPPORTED_FRONTMATTER_FIELDS",
+    "BlameProvenance",
+    "KeepListProtection",
+    "PromptAuditFinding",
+    "PromptAuditReport",
+    "PromptCandidateHunk",
+    "SkillAuditFinding",
+    "SkillIR",
+    "SkillIRParseError",
+    "audit_prompt_templates",
+    "audit_skill_file",
+    "audit_skill_tree",
+    "ir_to_dict",
+    "iter_skill_files",
+    "main",
+    "parse_frontmatter",
+    "parse_skill_file",
+    "render_prompt_audit_json",
+    "render_prompt_audit_markdown",
+]
+
 SUPPORTED_FRONTMATTER_FIELDS = frozenset(
     {
         "agent",
@@ -377,9 +411,113 @@ def _finding_to_dict(finding: SkillAuditFinding) -> dict[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit MAP provider skill templates")
-    parser.add_argument("roots", nargs="+", type=Path, help="skill roots to audit")
-    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument(
+        "roots",
+        nargs="*",
+        type=Path,
+        help="skill roots to audit (or single templates_src root with --prompt-audit)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+    )
+    parser.add_argument(
+        "--prompt-audit",
+        action="store_true",
+        help="Scan templates_src/skills and templates_src/agents for prompt anti-patterns",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Repository root used for git blame and repo-relative path validation",
+    )
+    parser.add_argument(
+        "--no-blame",
+        action="store_true",
+        help="Skip git blame lookups and mark provenance as unknown",
+    )
+    parser.add_argument(
+        "--emit-candidates",
+        type=Path,
+        default=None,
+        help="Optional path to write atomic one-hunk candidate specs JSON",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional output path for the prompt-audit report",
+    )
+    parser.add_argument(
+        "--fail-on-propose",
+        action="store_true",
+        help="Exit 1 when --prompt-audit emits at least one propose finding",
+    )
+    parser.add_argument(
+        "--include-timestamp",
+        action="store_true",
+        help="Include UTC generated_at timestamp in prompt-audit output",
+    )
     args = parser.parse_args(argv)
+
+    if args.prompt_audit:
+        if len(args.roots) > 1:
+            parser.error("--prompt-audit accepts at most one templates_src root")
+        if args.roots:
+            templates_src_root = args.roots[0]
+        else:
+            from mapify_cli.delivery.template_renderer import (
+                _default_templates_src_root,
+            )
+
+            templates_src_root = _default_templates_src_root()
+
+        try:
+            report = audit_prompt_templates(
+                templates_src_root,
+                repo_root=args.repo_root,
+                enable_blame=not args.no_blame,
+                include_timestamp=args.include_timestamp,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        rendered = (
+            render_prompt_audit_json(report)
+            if args.format == "json"
+            else render_prompt_audit_markdown(report)
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+
+        if args.emit_candidates is not None:
+            args.emit_candidates.parent.mkdir(parents=True, exist_ok=True)
+            args.emit_candidates.write_text(
+                json.dumps(
+                    [c.to_dict() for c in report.candidates],
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        if args.fail_on_propose and any(
+            f.action == "propose" for f in report.findings
+        ):
+            return 1
+        return 0
+
+    if not args.roots:
+        parser.error("the following arguments are required: roots")
+    if args.format == "markdown":
+        parser.error("--format markdown is only supported with --prompt-audit")
 
     all_irs: list[SkillIR] = []
     all_findings: list[SkillAuditFinding] = []

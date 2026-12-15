@@ -2840,6 +2840,14 @@ python -m mapify_cli.skill_ir \
 
 The audit reads Claude and Codex `SKILL.md` files, records provider, name, invocation mode, allowed tools, bundled supporting-file links, extracted safety constraints, and a SHA-256 content hash. It exits non-zero when a template introduces unsupported frontmatter, links to a missing bundled reference, or contains hidden instruction-override wording. This catches provider-surface drift before `mapify init` installs the skills into user repositories.
 
+To audit source Jinja templates (`templates_src/skills/` and `templates_src/agents/`) for unreasoned uppercase boosters, stale references, contradictions, and unattributed guard clusters with `git blame` provenance and protected `keep list` rules:
+
+```bash
+python -m mapify_cli.skill_ir --prompt-audit src/mapify_cli/templates_src --format json
+# Or via skill-eval CLI (plus single-hunk candidate verification):
+mapify skill-eval prompt-audit --format markdown
+```
+
 ---
 
 ## 🔒 Security Model: Three-Layer Defense
