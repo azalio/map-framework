@@ -356,7 +356,7 @@ def _cached_review_rules(path: Path, script: str, expected_sha: str, *stat_key: 
                 declarations[node.name] = _codex_review_setup(node)
                 # Only delivery controls are omitted. Prompt, recheck and roster arguments remain bound.
                 timing = {"timeout", "delivery_timeout", "review_timeout", "inactivity_timeout",
-                          "host_timeout", "overall_timeout"}
+                          "host_timeout", "overall_timeout", "extend_reason"}
                 keywords = [(arg, default) for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
                             if arg.arg not in timing]
                 node.args.kwonlyargs = [arg for arg, _ in keywords]

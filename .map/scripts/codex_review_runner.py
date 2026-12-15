@@ -35,8 +35,10 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any
 
+import codex_review_checkpoint as checkpoint
 import codex_review_supervisor as supervisor
 import map_step_runner as runner
 from codex_review_budget import Budget, BudgetExpired, Limits
@@ -111,7 +113,11 @@ class Delivery:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.pending_file = self.directory / "codex-pending.json"
         self.pending: dict[str, Any] | None = None
-        saved = json.loads(self.pending_file.read_text()) if self.pending_file.exists() else {}
+        saved = {}
+        if self.pending_file.exists():
+            row = runner._read_review_ledger(self.directory.parents[1])["convergence"]["rounds"][-1]
+            session = runner._review_delivery_session(row, state["session_id"], state["agent_id"])
+            saved = checkpoint.read_journal(self.pending_file, session, state["session_id"])
         self.read_cursor: dict[str, Any] | None = saved.get("read")
         self.read_ranges: dict[str, list[list[list[int]]]] = saved.get("read_ranges", {})
         self.transfers = 0
@@ -150,6 +156,12 @@ class Delivery:
             fields["timeout_seconds"] = round(self.timeout_seconds, 3)
         return fields
 
+    def _journal(self) -> None:
+        digest = checkpoint.save_journal(self.pending_file, self.state,
+                                         {**(self.pending or {}), "read": self.read_cursor, "read_ranges": self.read_ranges})
+        if self.budget is not None and self.budget.job is not None:
+            self.budget.job.journal_sha256 = digest
+
     def refresh(self) -> dict[str, Any]:
         self.state = require_success(runner.review_context_status(self.state["session_id"], self.round_id, branch=self.branch))
         return self.state
@@ -181,6 +193,7 @@ class Delivery:
             text = json.dumps(payload, ensure_ascii=True)
             self.pending = {"call_id": params["callId"], "text": text, "host_completed": False,
                             "finalization_token": state["finalization_token"]}
+            self._journal()
             return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
         pending = state.get("pending_chunk")
         missing = pending or (state["remaining"][0] if state["remaining"] else {})
@@ -216,7 +229,7 @@ class Delivery:
         if read:
             self.read_cursor = {**read, "limit": chunk_bytes}
             self.pending["read"] = self.read_cursor
-        runner._write_json_file(self.pending_file, {**self.pending, "read_ranges": self.read_ranges})
+        self._journal()
         return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
 
     def reject(self, message: str) -> dict[str, Any]:
@@ -265,6 +278,7 @@ class Delivery:
                     or item.get("contentItems") != [{"type": "inputText", "text": self.pending["text"]}]):
                 raise HostError("Codex did not acknowledge the exact context result")
             self.pending["host_completed"] = True
+            self._journal()
             return
         # Code Mode can truncate or discard a nested tool's result. Its internal
         # completion alone is not proof that the exact bytes reached the model.
@@ -282,6 +296,10 @@ class Delivery:
         if not intact:
             self.resize_pending = "chunk" in self.pending
             return
+        # Record both exact host completion and the intact outer echo before
+        # touching the authoritative ledger. An interrupted ACK is replayable.
+        self.pending["delivered"] = True
+        self._journal()
         if "finalization_token" in self.pending:
             self.finalization_token = self.pending["finalization_token"]
             self.pending = None
@@ -300,12 +318,14 @@ class Delivery:
                         or any(resource["resource_id"] == chunk["resource_id"]
                                and resource["offset"] == chunk["next_offset"] > chunk["offset"]
                                for resource in self.state["remaining"]))
+        self.pending = None
         if self.read_cursor is None and not self.read_ranges:
             self.pending_file.unlink(missing_ok=True)
+            if self.budget is not None and self.budget.job is not None:
+                self.budget.job.journal_sha256 = ""
         else:
-            runner._write_json_file(self.pending_file, {"read": self.read_cursor, "read_ranges": self.read_ranges})
+            self._journal()
         self.transfers += 1
-        self.pending = None
         if advanced and self.budget is not None:
             self.budget.progress()
 
@@ -361,6 +381,8 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
         state = require_success(runner.bind_review_context(role, context_id, identity, row["round_id"],
                                                           ordering=ordering, branch=branch))
         require_success(runner._record_codex_host_capability(state["session_id"], proof, row["round_id"], branch=branch))
+        if budget is not None:
+            budget.bind(state)
         delivery = Delivery(branch, row["round_id"], state, budget,
                             timeout_seconds=getattr(host, "timeout", None),
                             started_monotonic=getattr(host, "started_at", None))
@@ -424,6 +446,8 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
         else:
             # Every reviewer kind, hunters included, has its own schema; the gate checks the paraphrase too.
             with supervisor.work(budget, "validate_report"):
+                if budget is not None and budget.job is not None and budget.job.phase == "delivery":
+                    budget.progress(finalized=True)
                 checked = runner.detect_truncated_agent_output(response, agent_kind="review-monitor" if role == "monitor" else role)
                 receipt_errors = runner._review_coverage_receipt_errors(envelope.get("receipt"))
             if receipt_errors:
@@ -528,19 +552,27 @@ def _candidate_recheck_messages(selected: list[dict[str, Any]], shards: list[dic
 def run(branch: str | None = None, *, timeout: float | None = None, review_preferences: str | None = None,
         recheck_candidates: list[str] | None = None, delivery_timeout: float | None = None,
         review_timeout: float | None = None, inactivity_timeout: float | None = None,
-        host_timeout: float | None = None, overall_timeout: float | None = None) -> dict[str, Any]:
+        host_timeout: float | None = None, overall_timeout: float | None = None,
+        extend_reason: str | None = None) -> dict[str, Any]:
     try:
         limits = Limits.parse(timeout=timeout, delivery_timeout=delivery_timeout, review_timeout=review_timeout,
                               inactivity_timeout=inactivity_timeout, host_timeout=host_timeout,
                               overall_timeout=overall_timeout)
     except ValueError as exc:
         raise HostError(str(exc)) from exc
+    requested = {name: value for name, value in {
+        "delivery": delivery_timeout, "review": review_timeout, "inactivity": inactivity_timeout,
+        "host": host_timeout, "overall": overall_timeout, "timeout": timeout,
+    }.items() if value is not None}
+    if extend_reason is not None and (not isinstance(extend_reason, str) or not extend_reason.strip()
+                                     or len(extend_reason) > 1024 or not requested):
+        raise HostError("Supply an absolute timeout increase and a nonempty --extend-reason (max 1024 characters)")
     budget = Budget(limits)
     branch = runner._sanitize_branch(branch) if branch else runner.get_branch_name()
     directory = runner._review_branch_dir(branch)
     if not directory.is_dir():
         raise HostError("Admit a Codex review before starting the Codex runner")
-    with ((directory / ".codex-review-driver.lock").open("a") as lock,
+    with ((directory / ".codex-review-driver.lock").open("a") as lock, ExitStack() as lifetime,
           supervisor.supervising(budget, directory, lock.fileno()) as control):
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -555,6 +587,8 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
             control.round_id = row["round_id"]
             if runner._review_round_terminal(row):
                 raise HostError("Review round is terminal; do not dispatch new readers")
+        account = checkpoint.Account(control, branch)
+        lifetime.enter_context(account.active(branch, requested, extend_reason))
         selected = []
         registry = {item["id"]: item for item in ledger.get("discarded_candidates", [])}
         for identifier in dict.fromkeys(recheck_candidates or []):
@@ -605,6 +639,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
             deferred = []
             for ordering, shard, role in pending:
                 budget.select(runner._review_session_key(ordering or "default", role, shard))
+                account.transition()
                 job = {"reviewer": role, "ordering": ordering, "shard": shard}
                 print(json.dumps({"status": "reviewing", **job}), flush=True)
                 try:
@@ -646,6 +681,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                                                                         ordering=ordering, branch=branch, shard=shard))
                         del groups[ordering, shard]
             if deferred:
+                account.transition()
                 if len(deferred) < len(pending):
                     delay = 1
                 print(json.dumps({"status": "waiting_for_reader", "remaining": len(deferred),
@@ -675,6 +711,8 @@ if __name__ == "__main__":
         parser.add_argument(f"--{name}-timeout", type=float, action=_UniqueTimeout,
                             help=f"Progress mode {name} limit in seconds (default: {getattr(Limits, name)})")
     parser.add_argument("--review-preferences")
+    parser.add_argument("--extend-reason", action=_UniqueTimeout,
+                        help="Record a reason for increasing an existing absolute review limit")
     parser.add_argument("--recheck-candidate", dest="recheck_candidates", action="append", default=[], help="Re-evaluate a ledger RVC ID in the pending round; repeat for a bounded batch")
     args = parser.parse_args()
     try:

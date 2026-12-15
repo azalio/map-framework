@@ -58,6 +58,10 @@ class Job:
     inactivity: float = 0
     host_time: float = 0
     last_progress_utc: float | None = None
+    session_id: str = ""
+    context_id: str = ""
+    agent_id: str = ""
+    journal_sha256: str = ""
 
 
 class Budget:
@@ -73,6 +77,7 @@ class Budget:
         self._operation_start = 0.0
         self._startup: float | None = None
         self._last = self.clock()
+        self.on_transition: Callable[[], None] | None = None
 
     @property
     def job(self) -> Job | None:
@@ -101,6 +106,21 @@ class Budget:
         if key is not None:
             self.jobs.setdefault(key, Job())
             self.check()
+
+    def bind(self, session: dict[str, str]) -> None:
+        """A new independently probed reader must earn finalization again."""
+        self.check()
+        job = self.job
+        if job is None or job.session_id == session["session_id"]:
+            return
+        job.session_id = session["session_id"]
+        job.context_id = session["context_id"]
+        job.agent_id = session["agent_id"]
+        job.journal_sha256 = ""
+        job.phase = "delivery"
+        self.check()
+        if self.on_transition:
+            self.on_transition()
 
     def _balances(self) -> dict[str, float]:
         self._charge()
@@ -157,6 +177,8 @@ class Budget:
             job.phase = "review"
         job.inactivity = 0.0
         job.last_progress_utc = time.time()
+        if finalized and self.on_transition:
+            self.on_transition()
 
     @contextmanager
     def startup(self) -> Iterator[None]:

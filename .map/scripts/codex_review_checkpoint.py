@@ -1,0 +1,357 @@
+"""Atomic round accounting under the Codex driver lease.
+
+Only the ledger owns accepted bytes and review receipts. A checkpoint binds
+time to that admission. A journal can require a replay but never grant an ACK.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import codex_review_supervisor as supervisor
+import map_step_runner as runner
+from codex_review_budget import BudgetExpired, Job, Limits
+from codex_review_host import HostError
+
+SCHEMA = "codex_review_budget.v1"
+
+
+def _digest(data: Any) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def _require(condition: Any) -> None:
+    if not condition:
+        raise ValueError("Invalid or mismatched Codex review checkpoint. Restore the original round state.")
+
+
+def _read(path: Path) -> dict[str, Any]:
+    data = runner._review_json(path.read_text(encoding="utf-8"))
+    _require(data.pop("checksum", None) == _digest(data))
+    return data
+
+
+def _limits(value: Any) -> Limits:
+    _require(isinstance(value, dict) and value.keys() == asdict(Limits()).keys())
+    for name, seconds in value.items():
+        if name != "timeout" or seconds is not None:
+            _require(_number(seconds) and seconds > 0)
+    return Limits(**value)
+
+
+def _validate_job(value: Any) -> Job:
+    _require(isinstance(value, dict) and value.keys() == asdict(Job()).keys())
+    job = Job(**value)
+    _require(job.phase in ("delivery", "review"))
+    _require(all(_number(getattr(job, key)) for key in ("delivery", "review", "host_time", "inactivity")))
+    _require(job.last_progress_utc is None or _number(job.last_progress_utc))
+    identity = job.session_id, job.context_id, job.agent_id
+    _require(all(isinstance(field, str) for field in identity) and (all(identity) or not any(identity)))
+    _require(job.phase == "delivery" or job.session_id)
+    _require(isinstance(job.journal_sha256, str) and len(job.journal_sha256) in (0, 64))
+    return job
+
+
+def _binding(row: dict[str, Any]) -> str:
+    return _digest([row[name] for name in ("round_id", "binding", "target", "policy_hash")])
+
+
+def _account_directory(directory: Path, account: str) -> Path:
+    _require(isinstance(account, str) and uuid.UUID(hex=account).hex == account)
+    root = directory / "review-context-delivery"
+    target = root / account
+    _require(not root.is_symlink() and not target.is_symlink())
+    return target
+
+
+def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> None:
+    _require(record.get("schema") == SCHEMA and record.get("round_id") == row["round_id"])
+    _require(record.get("binding") == _binding(row))
+    _require(record["account"] == row["codex_budget_id"])
+    _require(isinstance(record["generation"], str) and uuid.UUID(hex=record["generation"]).hex == record["generation"])
+    _require(_limits(record["limits"]).mode == record["mode"])
+    _require(_number(record["overall"]) and _number(record["updated_utc"]))
+    _require(record["status"] in ("paused", "running"))
+    _require(isinstance(record["reasons"], list) and all(isinstance(item, str) for item in record["reasons"]))
+    _require(isinstance(record["jobs"], dict) and isinstance(record["extensions"], list))
+    _require(record["active"] is None or record["active"] in record["jobs"])
+    if record["status"] == "running":
+        _require(type(record["owner"]) is int and record["owner"] > 0)
+    else:
+        _require(record["owner"] is None and record["active"] is None)
+    for entry in record["extensions"]:
+        _require(isinstance(entry, dict) and _number(entry["utc"]))
+        _require(isinstance(entry["reason"], str) and entry["reason"].strip())
+        _require(_limits(entry["old"]).mode == _limits(entry["new"]).mode == record["mode"])
+    seal = _account_directory(directory, record["account"]) / "generation.json"
+    _require(not seal.is_symlink() and seal.is_file() and runner._review_json(seal.read_text()) == {
+        "generation": record["generation"], "checksum": _digest(record)})
+    for key, value in record["jobs"].items():
+        job = _validate_job(value)
+        if not job.session_id:
+            continue
+        sid = row.get("context_active", {}).get(key)
+        session = runner._review_delivery_session(row, sid)
+        if (job.session_id, job.context_id, job.agent_id) != (sid, session["context_id"], session["agent_id"]):
+            # A pre-upgrade manifest will go through the existing fresh-reader path.
+            manifest = row["context_manifests"][session["context_id"]]
+            if manifest.get("runner_schema") == runner.REVIEW_CONTEXT_RUNNER_SCHEMA:
+                raise HostError("Reviewer context changed; cannot transfer review accounting")
+            continue
+        journal = directory / "review-context-delivery" / sid / "codex-pending.json"
+        if journal.exists():
+            saved = read_journal(journal, session, sid)
+            if record["status"] == "paused" and job.journal_sha256:
+                _require(_digest(saved) == job.journal_sha256)
+        elif record["status"] == "paused":
+            _require(not job.journal_sha256)
+
+
+class Account:
+    def __init__(self, control: supervisor.Driver, branch: str):
+        self.control = control
+        self.budget = control.budget
+        self.directory = runner._review_branch_dir(branch)
+        self.path = self.directory / "codex-review-budget.json"
+        self.extensions: list[dict[str, Any]] = []
+        self.binding = ""
+        self.account = ""
+        self.checksum = ""
+        self.control.generation = uuid.uuid4().hex
+
+    def _restore(self, record: dict[str, Any], requested: dict[str, float], reason: str | None) -> None:
+        budget = self.budget
+        old = record["limits"]
+        new = {**old, **requested}
+        if _limits(new).mode != record["mode"] or (record["mode"] == "legacy" and requested.keys() - {"timeout"}):
+            raise ValueError("Cannot change the timing mode of an admitted round")
+        budget.jobs = {key: _validate_job(data) for key, data in record["jobs"].items()}
+        self.extensions = record["extensions"]
+        uncertain = record["status"] == "running"
+        spent = record["overall"]
+        if uncertain:
+            # Holding this lease proves the old generation has stopped. Its
+            # unknown elapsed time cannot become new credit on restart.
+            active = budget.jobs.get(record["active"])
+            if record["mode"] == "legacy":
+                raise ValueError("Uncertain legacy review interruption. The aggregate cap cannot be extended "
+                                 "with --timeout. Abandon and re-admit the review.")
+            spent = max(spent, old["overall"])
+            required = ["overall"]
+            if active and record["mode"] == "progress":
+                required += [active.phase, "inactivity"]
+                for key in required[1:]:
+                    setattr(active, key, max(getattr(active, key), old[key]))
+            if not reason or any(new[key] <= old[key] for key in required):
+                raise ValueError("Uncertain review interruption. Reconcile with --extend-reason and larger limits for "
+                                 + ", ".join(required) + ", or abandon and re-admit.")
+        for name in record["reasons"]:
+            key = "timeout" if name == "legacy" else name
+            if key in ("host", "timeout") and new[key] == old[key]:
+                raise ValueError(f"Exhausted {name} limit. Specify --extend-reason and a larger {name} limit.")
+        if new != old:
+            if not reason or any(old[name] is None or seconds < old[name] for name, seconds in requested.items()):
+                raise ValueError("Only a recorded increase with --extend-reason can change admitted limits")
+            self.extensions.append({"old": old, "new": new, "reason": reason, "utc": time.time(),
+                                    "reconciles": record["generation"] if uncertain else None})
+        elif reason and not any(entry["reason"] == reason and entry["new"] == new for entry in self.extensions):
+            raise ValueError("An extension requires an increased absolute limit")
+        budget.limits = _limits(new)
+        budget.overall += spent
+        budget.check()
+
+    def _archive_previous(self, previous: list[dict[str, Any]]) -> None:
+        """Only the ledger can identify the former owner of the branch checkpoint."""
+        prior = next((row for row in reversed(previous) if "codex_budget_id" in row), None)
+        if prior is None or not runner._review_round_terminal(prior):
+            raise ValueError("Review budget belongs to a different admission")
+        archive = _account_directory(self.directory, prior["codex_budget_id"])
+        archive.mkdir(parents=True, exist_ok=True)
+        target = archive / self.path.name
+        # Checkpoints publish by atomic replacement. Keep the old inode intact,
+        # even for unreadable JSON. A crash before replacement is replayable.
+        try:
+            os.link(self.path, target, follow_symlinks=False)
+        except FileExistsError:
+            if target.is_symlink() or not target.samefile(self.path):
+                raise ValueError("Refusing to overwrite an existing archived review budget") from None
+
+    @runner._review_transaction
+    def begin(self, requested: dict[str, float], reason: str | None, *, branch: str) -> dict[str, Any]:
+        ledger = runner._read_review_ledger(self.directory)
+        rounds = ledger["convergence"]["rounds"]
+        row = rounds[-1]
+        if row["round_id"] != self.control.round_id or runner._review_round_terminal(row):
+            raise ValueError("Review round is terminal or no longer active")
+        self.binding = _binding(row)
+        _require(not self.path.is_symlink())
+        if "codex_budget_id" in row:
+            if not self.path.is_file():
+                raise ValueError("Missing review budget. Restore the original checkpoint or abandon and re-admit.")
+            record = _read(self.path)
+            _validate(record, row, self.directory)
+            runner._require_review_delivery_current(row, branch)
+            self.account = row["codex_budget_id"]
+            self.checksum = _digest(record)
+            self._restore(record, requested, reason)
+        else:
+            if reason:
+                raise ValueError("No previous budget to extend for this review")
+            runner._require_review_delivery_current(row, branch)
+            if self.path.exists():
+                _require(self.path.is_file())
+                self._archive_previous(rounds[:-1])
+            self.account = uuid.uuid4().hex
+            row["codex_budget_id"] = self.account
+            runner._write_json_file(self.directory / "review-verdict-ledger.json", ledger)
+        self.save()
+        return {"status": "success"}
+
+    def fence(self, ledger: dict[str, Any]) -> None:
+        """Called inside the ledger write transaction, before publication."""
+        row = ledger["convergence"]["rounds"][-1]
+        if (row["round_id"] != self.control.round_id or row.get("codex_budget_id") != self.account
+                or runner._review_round_terminal(row)):
+            raise ValueError("Review generation is no longer active")
+        self.check_current()
+        self.budget.check()
+
+    def check_current(self) -> None:
+        if self.checksum:
+            seal = runner._review_json(self.seal.read_text())
+            if (seal["checksum"] != self.checksum or _digest(_read(self.path)) != self.checksum):
+                raise ValueError("Review checkpoint changed during collection")
+
+    @property
+    def seal(self) -> Path:
+        return _account_directory(self.directory, self.account) / "generation.json"
+
+    def save(self, *, paused: bool = False, reasons: tuple[str, ...] = ()) -> None:
+        self.check_current()
+        budget = self.budget
+        budget.remaining()
+        record = {"schema": SCHEMA, "round_id": self.control.round_id, "account": self.account,
+                  "binding": self.binding, "generation": self.control.generation,
+                  "owner": None if paused else os.getpid(), "status": "paused" if paused else "running",
+                  "active": None if paused else budget.key, "mode": budget.limits.mode,
+                  "limits": asdict(budget.limits), "overall": budget.overall, "updated_utc": time.time(),
+                  "jobs": {key: asdict(job) for key, job in budget.jobs.items()},
+                  "extensions": self.extensions, "reasons": list(reasons)}
+        digest = _digest(record)
+        runner._write_json_file(self.path, {**record, "checksum": digest})
+        # Fail closed on a torn publication or rollback of a previously valid
+        # checkpoint. The seal lives under the ledger's immutable account ID.
+        runner._write_json_file(self.seal, {"generation": self.control.generation, "checksum": digest})
+        self.checksum = digest
+
+    def transition(self) -> None:
+        with supervisor.work(self.budget, "checkpoint"):
+            self.save()
+
+    @contextmanager
+    def active(self, branch: str, requested: dict[str, float], reason: str | None) -> Iterator[None]:
+        with supervisor.work(self.budget, "restore"):
+            result = self.begin(requested, reason, branch=branch)
+            if result["status"] != "success":
+                raise HostError(result["message"])
+        self.budget.on_transition = self.transition
+        token = runner._review_publish_guard.set(self.fence)
+        reasons: tuple[str, ...] = ()
+        timeout = None
+        try:
+            yield
+        except BudgetExpired as exc:
+            timeout = exc
+            reasons = exc.reasons
+            raise
+        finally:
+            runner._review_publish_guard.reset(token)
+            self.budget.on_transition = None
+            if self.control.cleanup == "complete":
+                try:
+                    with self.control.final_accounting():
+                        self.save(paused=True, reasons=reasons)
+                except (BudgetExpired, OSError, ValueError):
+                    self.control.cleanup = "blocked"
+                    if timeout is None:
+                        raise
+                    timeout.cleanup = "blocked"
+
+
+def save_journal(path: Path, state: dict[str, Any], fields: dict[str, Any]) -> str:
+    record = {**fields, "schema": "codex_delivery.v1",
+              **{name: state[name] for name in ("session_id", "context_id", "agent_id")}}
+    digest = _digest(record)
+    runner._write_json_file(path, {**record, "checksum": digest})
+    return digest
+
+
+def _position(value: Any) -> bool:
+    return (isinstance(value, list) and len(value) == 2 and type(value[0]) is int and value[0] > 0
+            and type(value[1]) is int and value[1] >= 0)
+
+
+def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any]:
+    """Recover optional cursors. Required progress always comes from the ledger."""
+    data = runner._review_json(path.read_text(encoding="utf-8"))
+    if "schema" in data or "checksum" in data:
+        _require(data.pop("checksum", None) == _digest(data) and data.get("schema") == "codex_delivery.v1")
+        _require(data.get("session_id") == sid and data.get("agent_id") == session["agent_id"]
+                 and data.get("context_id") == session["context_id"])
+    else:
+        # Legacy cursors are replayable. Unconfirmed bytes confer no credit.
+        _require("read" in data or "chunk" in data)
+    cursor = data.get("read")
+    if cursor is not None:
+        _require(isinstance(cursor, dict) and isinstance(cursor.get("arguments"), dict))
+        args = cursor["arguments"]
+        _require(isinstance(args.get("resource_id"), str) and args["resource_id"])
+        _require(set(args) in ({"resource_id"}, {"resource_id", "start_line", "end_line"}))
+        if "start_line" in args:
+            _require(type(args["start_line"]) is int and type(args["end_line"]) is int
+                     and 1 <= args["start_line"] <= args["end_line"])
+        _require(type(cursor.get("offset")) is int and cursor["offset"] >= 0)
+        _require(type(cursor.get("limit")) is int and 4 <= cursor["limit"] <= 65536)
+        _require("position" not in cursor or _position(cursor["position"]))
+    ranges = data.get("read_ranges", {})
+    _require(isinstance(ranges, dict))
+    for intervals in ranges.values():
+        _require(isinstance(intervals, list))
+        previous = None
+        for interval in intervals:
+            _require(isinstance(interval, list) and len(interval) == 2 and all(map(_position, interval)))
+            start, end = interval
+            _require(start < end and (previous is None or previous < start))
+            previous = end
+    chunk = data.get("chunk")
+    if chunk is not None:
+        _require(isinstance(chunk, dict) and isinstance(chunk.get("content"), str))
+        _require(type(data.get("host_completed")) is bool and type(data.get("delivered", False)) is bool)
+        if cursor is None:
+            _require(chunk["session_id"] == sid and chunk["context_id"] == session["context_id"])
+            resource = chunk["resource_id"]
+            content = chunk["content"].encode("utf-8")
+            metadata = session["required"][resource]
+            _require(type(chunk["offset"]) is int and type(chunk["next_offset"]) is int
+                     and 0 <= chunk["offset"] < chunk["next_offset"] <= metadata["bytes"]
+                     and chunk["next_offset"] - chunk["offset"] == len(content)
+                     and chunk["sha256"] == metadata["sha256"]
+                     and chunk["chunk_sha256"] == hashlib.sha256(content).hexdigest())
+            pending = session.get("pending")
+            offset = session["offsets"].get(resource, 0)
+            _require((offset == chunk["offset"] and pending == runner._review_chunk_key(chunk))
+                     or (offset >= chunk["next_offset"] and pending is None))
+    return data

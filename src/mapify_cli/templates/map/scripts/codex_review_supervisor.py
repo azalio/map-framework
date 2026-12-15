@@ -35,14 +35,28 @@ class Driver:
         self.lease = lease
         self.reader: Reader | None = None
         self.round_id = ""
+        self.generation = ""
         self.turn: dict[str, str] = {}
         self.cleanup = "complete"
+        self.cleanup_until: float | None = None
         self.timeout: dict[str, Any] | None = None
+
+    def cleanup_deadline(self) -> float:
+        if self.cleanup_until is None:
+            self.cleanup_until = time.monotonic() + CLEANUP_SECONDS
+        return self.cleanup_until
+
+    @contextmanager
+    def final_accounting(self) -> Iterator[None]:
+        """Bound the final write even after an operation clock has expired."""
+        with _timer(self.cleanup_deadline(), None, cleanup=True):
+            yield
 
     def snapshot(self) -> dict[str, Any]:
         budget = self.budget
         job = budget.job
-        return {"round_id": self.round_id, "job": budget.key, "operation": budget.operation,
+        return {"round_id": self.round_id, "generation": self.generation,
+                "job": budget.key, "operation": budget.operation,
                 "phase": job.phase if job else None, "overall": budget.overall,
                 "phase_elapsed": getattr(job, job.phase) if job else None}
 
@@ -84,7 +98,7 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
 
             writer = threading.Thread(target=publish, daemon=True)
             writer.start()
-            if not published.wait(CLEANUP_SECONDS):
+            if not published.wait(max(0, driver.cleanup_deadline() - time.monotonic())):
                 driver.cleanup = "blocked"
         exc.cleanup = driver.cleanup
         raise
@@ -113,7 +127,7 @@ def work(budget: Budget | None, name: str, legacy: float | None = None) -> Itera
 
 
 @contextmanager
-def _timer(finish: float, legacy: float | None) -> Iterator[None]:
+def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Iterator[None]:
     # A raising signal handler interrupts even a blocking flock or pipe write.
     # Preserve a caller's earlier alarm, including an embedding test deadline.
     prior = signal.getsignal(signal.SIGALRM)
@@ -128,6 +142,8 @@ def _timer(finish: float, legacy: float | None) -> Iterator[None]:
         nonlocal previous
         now = time.monotonic()
         if now >= finish:
+            if cleanup:
+                raise BudgetExpired(("cleanup",))
             driver = current()
             if driver:
                 driver.budget.check(legacy)
@@ -205,7 +221,7 @@ class Reader:
         reasons = list(error.reasons) if isinstance(error, BudgetExpired) else []
         if reasons:
             driver.timeout = _pending(driver.snapshot(), reasons)
-        limit = time.monotonic() + CLEANUP_SECONDS
+        limit = driver.cleanup_deadline() if reasons else time.monotonic() + CLEANUP_SECONDS
         if not self.stopped:
             with suppress(OSError):
                 self.control.sendall((json.dumps({"stop": True, "reasons": reasons}) + "\n").encode())

@@ -1011,8 +1011,14 @@ def _validate_exact_string_fields(
     return {key: item[key].strip() for key in sorted(required_keys)}, None
 
 
+_review_publish_guard: ContextVar[Callable[[dict], None] | None] = ContextVar("review_publish_guard", default=None)
+
+
 def _write_json_file(path: Path, payload: dict | list) -> None:
     """Atomically write JSON payload to disk."""
+    guard = _review_publish_guard.get()
+    if guard and path.name == "review-verdict-ledger.json" and isinstance(payload, dict):
+        guard(payload)
     atomic_write_text(
         path,
         json.dumps(payload, indent=2, ensure_ascii=True) + "\n",
@@ -9242,11 +9248,25 @@ def _review_transaction(function: Callable[..., dict[str, Any]]) -> Callable[...
     return locked
 
 
+def _review_json(text: str) -> dict[str, Any]:
+    """Use one unambiguous representation for normal reads and recovery."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate key in review state")
+        return data
+
+    value = json.loads(text, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid review state object")
+    return value
+
+
 def _read_review_ledger(directory: Path) -> dict[str, Any]:
     path = directory / "review-verdict-ledger.json"
     if not path.exists():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _review_json(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") != "review_verdict_ledger.v1":
         raise ValueError("Invalid prior review ledger; refusing to reset history")
     convergence = data.get("convergence")
