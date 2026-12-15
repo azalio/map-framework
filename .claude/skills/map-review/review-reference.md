@@ -61,6 +61,16 @@ After Step A.0b execution checks complete, `map_step_runner.py run_review_mutati
 - **Isolated snapshot and frozen resource**: executes clean baseline and paired mutant trials inside a disposable temporary copy outside the repository so the working tree and Git index stay untouched. The JSON report is frozen as round resource `mutation_report` (delivered to non-blind reviewers and recorded in `review-verdict-ledger.{json,md}`).
 - **Evidence semantics and non-blocking fallbacks**: a `survived` mutant provides concrete `reach_evidence` (exact replacement and `file:line`) of a test gap, while `detected` records the test/assertion catching both mutant replays. Missing tests, no eligible mutations, missing `pytest`/`go` toolchain, build/syntax errors, timeouts, or snapshot drift record `not_applicable` or `inconclusive` — never `detected` and never a blocker — so the review continues using the remaining checks.
 
+## Deterministic Diff-Hygiene Sensor
+
+During Step A.1b `create_review_bundle`, `map_review_diff_hygiene_sensor.py` inspects the admitted `attribution.files` (`attribution.base` vs current admitted snapshot including uncommitted and untracked working-tree work) with zero LLM calls and freezes the result as snapshot-bound round resource `sensor:diff-hygiene` (delivered to `Monitor` and `maintainer` when signals exist, lazily fetchable for all non-`diff_only` roles, and recorded in `review-verdict-ledger.{json,md}`).
+
+- **Test deletions and moves**: flags deleted test files and deleted test functions (`test_*`, `Test*`, `it(...)`) while honoring Git `-M50%` renames, working-tree test file moves, and cross-file test function migrations in the same diff.
+- **Test weakening (`assertion_ratchet` & `fatal_to_log_downgrade`)**: flags net drops or full removal of `assert` / `t.Fatal` / `t.Error` / `require.*` counts inside modified or migrated tests, plus downgrades to `print` / `logging` / `t.Log`.
+- **Suppression escapes (diff-ratchet, non-test lines only)**: detects newly introduced `# noqa`, `# type: ignore`, `# pylint: disable`, `//nolint`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `#[allow(...)]`, `: any`, and `as any` inside modified non-test hunks while ignoring untouched legacy lines, string literals, and test/fixture paths.
+- **New mock-echo tests**: flags newly added tests that configure mocks/stubs without invoking production code or assert only mock call presence or zero errors without verifying a return value, side effect, or expected production exception.
+- **Advisory evidence**: every signal carries exact `file:line`, `base -> current` counts, and ready `reach_evidence`; signals never act as a blind blocker for legitimate deletions or justified suppressions.
+
 ## Sensitive and Unknown Review Gates
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.

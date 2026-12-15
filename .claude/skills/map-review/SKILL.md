@@ -312,7 +312,7 @@ BUNDLE_JSON=$(python3 .map/scripts/map_step_runner.py create_review_bundle)
 BUNDLE_JSON_PATH=$(printf '%s' "$BUNDLE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['bundle_path_json'])")
 ```
 
-This creates `.map/<branch>/review-bundle.json` and `.map/<branch>/review-bundle.md`. These are PRIMARY review context. The bundle includes prior-stage consumption status; missing inputs are review evidence, not invisible setup noise.
+This creates `.map/<branch>/review-bundle.json` and `.map/<branch>/review-bundle.md`. These are PRIMARY review context. The bundle includes prior-stage consumption status; missing inputs are review evidence, not invisible setup noise. It also runs the deterministic diff-hygiene sensor over admitted `required_files` against `attribution.base` (0 LLM calls) and freezes `sensor:diff-hygiene` as snapshot-bound advisory evidence for `Monitor`, `maintainer`, and Step A.3 ([details](review-reference.md#deterministic-diff-hygiene-sensor)).
 
 ### Step A.1c: Prepare detached review context (optional, `--detached` only)
 
@@ -444,7 +444,7 @@ Preserve legacy findings visibly as `insufficient_evidence` until checked, never
 Apply the following compatibility checks without discarding unresolved claims; first compare every reviewer `paraphrase` with the PR/task intent per review-reference.md § Reviewer paraphrase check (a misread → `paraphrase_mismatch` objection on its findings, never a dismissal):
 
 1. **Evidence check.** Severity ≥ MEDIUM must carry `reach_evidence`
-   (grep proving path is reached, failing test name, linter line, or a `survived` `mutation_report` entry with exact replacement and `file:line`; `detected` cites the catching check).
+   (grep proving path is reached, failing test name, linter line, a `survived` `mutation_report` entry with exact replacement and `file:line`, or a verified `sensor:diff-hygiene` signal with exact `file:line` and `base -> current` counts; `detected` cites the catching check).
    No evidence ⇒ downgrade to `needs_investigation`, do NOT publish.
 2. **Pre-existing check.** If `was_present_before_pr=true`, route to
    backlog/follow-up file, NOT to the walkthrough's REVISE list. PR
