@@ -165,7 +165,8 @@ def verify_probe(events: list[dict[str, Any]], script: str, nonce: str, canary: 
             continue
         text = _text_output(item)
         denied |= ("No usable execution environment is available" in text
-                   or "No execution environment is selected for this turn." in text.splitlines())
+                   or any(line.strip().removesuffix(".") == "No execution environment is selected for this turn"
+                          for line in text.splitlines()))
         for index, character in enumerate(text):
             if character != "{":
                 continue

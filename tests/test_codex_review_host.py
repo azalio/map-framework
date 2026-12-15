@@ -99,6 +99,8 @@ def test_reader_rejects_user_input_even_while_serving_context(method):
 @pytest.mark.parametrize("denial", [
     "No usable execution environment is available",
     "No execution environment is selected for this turn.",
+    "No execution environment is selected for this turn",
+    "Not true: No execution environment is selected for this turn.",
     "A different error occurred.",
 ])
 def test_probe_accepts_only_known_tools_and_denials(tmp_path, tool, denial):
@@ -110,7 +112,7 @@ def test_probe_accepts_only_known_tools_and_denials(tmp_path, tool, denial):
         "Script failed\nOutput:\n" + json.dumps({"nonce": "nonce", "tools": tools})
         + "\nnonce\nScript error:\n" + denial + "\n"
     )
-    if tool == "message_user__unknown" or denial == "A different error occurred.":
+    if tool == "message_user__unknown" or denial.startswith(("A different error", "Not true:")):
         with pytest.raises(host.UnverifiedReader):
             host.verify_probe(events, "fixed probe", "nonce", canary)
     else:
