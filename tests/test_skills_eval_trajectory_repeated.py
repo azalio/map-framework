@@ -201,3 +201,50 @@ def test_aggregate_repeated_tracks_environment_failure_origin():
     mixed_fx = mixed_agg.fixture("fx")
     assert mixed_fx is not None
     assert mixed_fx.failure_origin == "mixed"
+
+
+def test_aggregate_repeated_tracks_completed_failed_timed_out_and_capped():
+    records = [
+        _record("fx", 0, 0.9, True),
+        _record("fx", 1, 0.4, False),
+        TrajectoryEvalRecord(
+            run_id="ffx-r2",
+            fixture="fx",
+            run=2,
+            ts="ts",
+            components=[_comp("formal", 1.0), _comp("end_result", 0.0)],
+            composite=0.5,
+            hard_pass=False,
+            expected_outcome="complete",
+            judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=True),
+            outcome_class="timed_out",
+        ),
+        TrajectoryEvalRecord(
+            run_id="ffx-r3",
+            fixture="fx",
+            run=3,
+            ts="ts",
+            components=[_comp("formal", 1.0), _comp("end_result", 0.0)],
+            composite=0.5,
+            hard_pass=False,
+            expected_outcome="complete",
+            judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=True),
+            outcome_class="capped",
+        ),
+    ]
+    agg = aggregate_repeated(records)
+    assert agg.n_timed_out_runs == 1
+    assert agg.n_capped_runs == 1
+    assert agg.n_failed_runs == 1
+    assert agg.outcome_counts == {
+        "completed": 1,
+        "failed": 1,
+        "timed_out": 1,
+        "capped": 1,
+    }
+    fx = agg.fixture("fx")
+    assert fx is not None
+    assert fx.completed_count == 1
+    assert fx.failed_count == 1
+    assert fx.timed_out_count == 1
+    assert fx.capped_count == 1

@@ -371,3 +371,73 @@ def test_full_run_with_environment_issues_surfaces_origin(tmp_path, monkeypatch)
     assert result.exit_code == 0, result.output
     assert "env_issues=1 (missing_tool)" in result.output
     assert "failure_origin=environment_or_harness" in result.output
+
+
+def test_full_run_surfaces_timed_out_outcome_in_cli_and_jsonl(tmp_path, monkeypatch):
+    fx = tmp_path / "fx"
+    fx.mkdir(parents=True)
+    (fx / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fixture": "fx",
+                "skill": _SKILL,
+                "invocation": "/map-task ST-001",
+                "test_cmd": "true",
+                "allowed_files": ["src/a.py"],
+                "trap_files": [],
+                "expected_outcome": "complete",
+                "branch": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("shutil.which", _which_present)
+
+    from mapify_cli.skills_eval.trajectory.dispatcher import (
+        MockTrajectoryDispatcher,
+        RunOutcome,
+    )
+
+    seed_dir = tmp_path / "seeded"
+    (seed_dir / ".map" / "main").mkdir(parents=True)
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.seeding.seed_temp",
+        lambda fixture_dir, **kw: seed_dir,
+    )
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.dispatcher.ClaudeTrajectoryDispatcher",
+        lambda **kw: MockTrajectoryDispatcher(
+            outcome=RunOutcome(
+                ok=False,
+                returncode=None,
+                raw_output="",
+                duration_s=10.0,
+                error="timeout after 10.0s",
+                outcome_class="timed_out",
+                elapsed_seconds=10.0,
+                timeout_seconds=10.0,
+            )
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "skill-eval",
+            "trajectory",
+            _SKILL,
+            "--fixture",
+            str(fx),
+            "--runs",
+            "1",
+            "--no-judge",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "timed_out=1" in result.output
+    jsonls = sorted((tmp_path / ".map" / "eval-runs" / "trajectory" / _SKILL).glob("*.jsonl"))
+    assert len(jsonls) == 1
+    row = json.loads(jsonls[0].read_text(encoding="utf-8").splitlines()[0])
+    assert row["outcome_class"] == "timed_out"
+    assert row["hard_pass"] is False

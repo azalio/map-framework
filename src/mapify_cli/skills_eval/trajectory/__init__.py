@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from mapify_cli.skills_eval.trajectory.eval_schema import (
     COMPONENT_NAMES,
+    RUN_OUTCOME_CLASSES,
     ComponentScore,
     EvidenceLine,
     JudgeMeta,
@@ -31,6 +32,7 @@ from mapify_cli.skills_eval.trajectory.eval_schema import (
 
 __all__: list[str] = [
     "COMPONENT_NAMES",
+    "RUN_OUTCOME_CLASSES",
     "ComponentScore",
     "EvidenceLine",
     "JudgeMeta",

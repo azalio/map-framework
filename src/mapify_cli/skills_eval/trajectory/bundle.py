@@ -15,11 +15,13 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from mapify_cli.skills_eval.trajectory.eval_schema import (
     ARTIFACT_GLOBS,
+    RUN_OUTCOME_CLASSES,
     TrajectoryBundle,
 )
 
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 _MAP_ARTIFACT_FILES: tuple[str, ...] = (
     "step_state.json",
     "run_health_report.json",
+    "auto-route.json",
     "token_accounting.json",
     "retry_quarantine.json",
     "flaky_test_triage.json",
@@ -218,6 +221,76 @@ def _extract_environment_issues(
     ]
 
 
+def _non_neg_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def detect_limit_outcome(
+    run_meta: Mapping[str, Any] | None,
+    map_artifacts: Mapping[str, Any] | None,
+    resiliency_signals: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return ``'timed_out'`` or ``'capped'`` when evidence records a limit stop."""
+    meta = run_meta if isinstance(run_meta, Mapping) else {}
+    artifacts = map_artifacts if isinstance(map_artifacts, Mapping) else {}
+    signals = resiliency_signals if isinstance(resiliency_signals, Mapping) else {}
+
+    rhp = artifacts.get("run_health_report")
+    rhp_map = rhp if isinstance(rhp, Mapping) else {}
+    auto_route = artifacts.get("auto_route")
+    auto_map = auto_route if isinstance(auto_route, Mapping) else {}
+    step_state = artifacts.get("step_state")
+    state_map = step_state if isinstance(step_state, Mapping) else {}
+
+    meta_outcome = str(meta.get("outcome_class") or "").strip().lower()
+    meta_error = meta.get("error")
+    rh_status = str(rhp_map.get("terminal_status") or "").strip().lower()
+    auto_status = str(auto_map.get("chain_status") or "").strip().lower()
+    wf_status = str(state_map.get("workflow_status") or "").strip().upper()
+    st_terminal = str(state_map.get("terminal_status") or "").strip().lower()
+
+    if (
+        meta_outcome == "timed_out"
+        or (isinstance(meta_error, str) and meta_error.strip().lower().startswith("timeout"))
+        or rh_status == "timed_out"
+        or auto_status == "timed_out"
+        or wf_status in {"TIMED_OUT", "TIMEOUT"}
+        or st_terminal == "timed_out"
+    ):
+        return "timed_out"
+
+    if (
+        meta_outcome == "capped"
+        or rh_status == "capped"
+        or auto_status == "capped"
+        or wf_status in {"CAPPED", "MAX_RETRIES", "CIRCUIT_BREAKER"}
+        or st_terminal == "capped"
+    ):
+        return "capped"
+
+    sig_max = _non_neg_int(signals.get("max_retries"))
+    if sig_max > 0 and (
+        _non_neg_int(signals.get("retry_count")) > sig_max
+        or _non_neg_int(signals.get("max_subtask_retry_count")) > sig_max
+    ):
+        return "capped"
+
+    ss_max = _non_neg_int(state_map.get("max_retries"))
+    if ss_max > 0:
+        ss_subtasks = state_map.get("subtask_retry_counts")
+        max_sub = (
+            max((_non_neg_int(v) for v in ss_subtasks.values()), default=0)
+            if isinstance(ss_subtasks, Mapping)
+            else 0
+        )
+        if _non_neg_int(state_map.get("retry_count")) > ss_max or max_sub > ss_max:
+            return "capped"
+
+    return None
+
+
 def collect_bundle(
     cwd: Path,
     *,
@@ -266,6 +339,16 @@ def collect_bundle(
             "by_category": {k: by_category[k] for k in sorted(by_category)},
             "issues": env_issues,
         }
+    run_meta_copy = dict(run_meta or {})
+    limit_outcome = detect_limit_outcome(run_meta_copy, map_artifacts, resiliency)
+    raw_meta_outcome = run_meta_copy.get("outcome_class")
+    if limit_outcome is not None:
+        outcome_class: str | None = limit_outcome
+    elif isinstance(raw_meta_outcome, str) and raw_meta_outcome in RUN_OUTCOME_CLASSES:
+        outcome_class = raw_meta_outcome
+    else:
+        outcome_class = None
+
     # Persist only the scope buckets the schema allows (drop scope_pass — it
     # is a derived signal owned by gates, not part of the bundle contract).
     git_bucket = {
@@ -285,5 +368,6 @@ def collect_bundle(
         map_artifacts=map_artifacts,
         resiliency_signals=resiliency,
         environment_issues=env_issues,
-        run_meta=dict(run_meta or {}),
+        run_meta=run_meta_copy,
+        outcome_class=outcome_class,
     )

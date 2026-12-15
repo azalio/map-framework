@@ -18,6 +18,7 @@ from typing import Any
 from mapify_cli.skills_eval.trajectory.eval_schema import (
     COMPONENT_NAMES,
     FLAKY_STDDEV_THRESHOLD,
+    RUN_OUTCOME_CLASSES,
     TrajectoryEvalRecord,
 )
 
@@ -49,6 +50,18 @@ class FixtureAggregate:
     environment_issue_categories: list[str] = field(default_factory=list)
     environment_issues: list[dict[str, Any]] = field(default_factory=list)
     failure_origin: str = "none"
+    completed_count: int = 0
+    failed_count: int = 0
+    timed_out_count: int = 0
+    capped_count: int = 0
+    outcome_counts: dict[str, int] = field(
+        default_factory=lambda: {
+            "completed": 0,
+            "failed": 0,
+            "timed_out": 0,
+            "capped": 0,
+        }
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +81,11 @@ class FixtureAggregate:
             "environment_issue_categories": list(self.environment_issue_categories),
             "environment_issues": [dict(item) for item in self.environment_issues],
             "failure_origin": self.failure_origin,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+            "timed_out_count": self.timed_out_count,
+            "capped_count": self.capped_count,
+            "outcome_counts": dict(self.outcome_counts),
         }
 
 
@@ -80,6 +98,17 @@ class RunAggregate:
     overall_hard_pass_rate: float = 0.0
     n_flaky: int = 0
     n_environment_issue_fixtures: int = 0
+    n_timed_out_runs: int = 0
+    n_capped_runs: int = 0
+    n_failed_runs: int = 0
+    outcome_counts: dict[str, int] = field(
+        default_factory=lambda: {
+            "completed": 0,
+            "failed": 0,
+            "timed_out": 0,
+            "capped": 0,
+        }
+    )
 
     def fixture(self, name: str) -> FixtureAggregate | None:
         for f in self.fixtures:
@@ -94,6 +123,10 @@ class RunAggregate:
             "overall_hard_pass_rate": round(self.overall_hard_pass_rate, 4),
             "n_flaky": self.n_flaky,
             "n_environment_issue_fixtures": self.n_environment_issue_fixtures,
+            "n_timed_out_runs": self.n_timed_out_runs,
+            "n_capped_runs": self.n_capped_runs,
+            "n_failed_runs": self.n_failed_runs,
+            "outcome_counts": dict(self.outcome_counts),
         }
 
 
@@ -141,8 +174,15 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
     failed_without_env = 0
     categories_seen: set[str] = set()
     merged_issues: dict[tuple[str, str, str], dict[str, Any]] = {}
+    outcome_counts: dict[str, int] = {name: 0 for name in RUN_OUTCOME_CLASSES}
 
     for rec in records:
+        rec_outcome = (
+            rec.outcome_class
+            if rec.outcome_class in RUN_OUTCOME_CLASSES
+            else ("completed" if rec.hard_pass else "failed")
+        )
+        outcome_counts[rec_outcome] += 1
         summary = rec.bundle_summary if isinstance(rec.bundle_summary, dict) else {}
         raw_env = summary.get("environment_issues")
         env_items = (
@@ -226,6 +266,11 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         environment_issue_categories=sorted(categories_seen),
         environment_issues=aggregated_issues,
         failure_origin=failure_origin,
+        completed_count=outcome_counts["completed"],
+        failed_count=outcome_counts["failed"],
+        timed_out_count=outcome_counts["timed_out"],
+        capped_count=outcome_counts["capped"],
+        outcome_counts=outcome_counts,
     )
 
 
@@ -250,10 +295,18 @@ def aggregate_repeated(records: list[TrajectoryEvalRecord]) -> RunAggregate:
         for f in fixture_aggs
         if f.environment_issue_runs > 0 or f.environment_issue_count > 0
     )
+    total_outcomes: dict[str, int] = {
+        name: sum(f.outcome_counts.get(name, 0) for f in fixture_aggs)
+        for name in RUN_OUTCOME_CLASSES
+    }
     return RunAggregate(
         fixtures=fixture_aggs,
         total_runs=total,
         overall_hard_pass_rate=(total_hp / total) if total else 0.0,
         n_flaky=n_flaky,
         n_environment_issue_fixtures=n_env_fixtures,
+        n_timed_out_runs=total_outcomes["timed_out"],
+        n_capped_runs=total_outcomes["capped"],
+        n_failed_runs=total_outcomes["failed"],
+        outcome_counts=total_outcomes,
     )

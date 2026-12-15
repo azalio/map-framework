@@ -962,20 +962,23 @@ invoked; there is no shadow mode, calibration period, or opt-in flag.
   `selected_route` (closed enum: `map-resume`, `map-check`, `map-fast`, `map-plan`,
   `map-efficient`), `evidence` (structured `{signal, value, source}` entries),
   `blocked_by`, `next_command`, `executed`, `chain_status` (closed enum:
-  `recommended_only`, `blocked`, `in_progress`, `completed`, `aborted`), `phases` (ledger,
-  appended only by `record_auto_phase`), and `route_history` (prior `selected_route`
-  values preserved across re-routes). `block_reason` and `abort_reason` are additive
-  string fields (`additionalProperties: true`) — `route_task` sets `block_reason` only
-  when it blocks the chain, and `record_auto_phase` sets/pops `abort_reason` to track
-  whether `chain_status` is currently `aborted`; neither is in the required-field list
-  because most runs never reach either terminal state.
+  `recommended_only`, `blocked`, `in_progress`, `completed`, `aborted`, `timed_out`,
+  `capped`), `phases` (ledger, appended only by `record_auto_phase`), and
+  `route_history` (prior `selected_route` values preserved across re-routes). Additive
+  top-level fields include monotonic `elapsed_seconds`, optional `started_at` and
+  `timeout_seconds`, `block_reason` (set only when `route_task` blocks the chain),
+  `abort_reason` (set on `aborted` / HC-2 cap), and `stop_reason` (set on `aborted`,
+  `timed_out`, and `capped`); neither is in the required-field list because dry-runs
+  and completed chains do not all carry stop reasons.
 - **Single-writer split**: `route_task` creates or overwrites the whole artifact (subject
   to its own guards below) and always initializes `phases` empty — it never appends a
   phase entry. `record_auto_phase` is the ONLY function that appends to `phases[]`; it
-  also owns the `chain_status` transitions into `completed`/`aborted`, the
-  `abort_reason` field, and attaching a compact non-secret `environment_issues`
-  reference (from `.map/<branch>/environment-issues.json`, written via
-  `report_environment_issue`) when the chain stops. Phase completion and route completion are separate: a
+  also owns the `chain_status` transitions into `completed`/`aborted`/`timed_out`/`capped`,
+  `abort_reason`/`stop_reason`, monotonic `elapsed_seconds`, and attaching a compact
+  non-secret `environment_issues` reference (from `.map/<branch>/environment-issues.json`,
+  written via `report_environment_issue`) when the chain stops (preserving
+  `step_state.json` on `timed_out` and `capped` for `/map-resume`). Phase completion and
+  route completion are separate: a
   `completed` phase closes the chain only when it is the last phase of the route's
   `AUTO_ROUTE_PHASE_CHAINS` entry (`map-review` for multi-phase `map-plan`/
   `map-efficient`; the only phase for single-phase `map-resume`/`map-check`/`map-fast`),
@@ -998,12 +1001,14 @@ invoked; there is no shadow mode, calibration period, or opt-in flag.
   `check_plan_resume`'s verdict blocks the chain (`chain_status: "blocked"`,
   `block_reason` set) without archiving or overwriting the pre-existing
   spec/task_plan/blueprint artifacts. Separately, **terminal-chain no-resurrection**:
-  `record_auto_phase` refuses every call once `chain_status` is `aborted`, `blocked`, or
-  `completed`, regardless of phase name, returning the existing
-  `abort_reason`/`block_reason` instead of mutating anything — only a fresh `route_task`
-  call can move a terminal chain forward. `route_task` itself may re-route from any of
-  `recommended_only`, `blocked`, `completed`, or `aborted` (never from `in_progress`),
-  preserving the superseded route in `route_history[]`.
+  `record_auto_phase` refuses every call once `chain_status` is `aborted`, `blocked`,
+  `completed`, `timed_out`, or `capped`, regardless of phase name, returning the existing
+  `abort_reason`/`stop_reason`/`block_reason` instead of mutating anything — only a fresh
+  `route_task` call can move a terminal chain forward. `route_task` itself may re-route
+  from any of `recommended_only`, `blocked`, `completed`, `aborted`, `timed_out`, or
+  `capped` (never from `in_progress`), preserving the superseded route in
+  `route_history[]` and preserving `step_state.json` checkpoints so interrupted chains
+  route back through `map-resume`.
 - **Hold-autonomy policy**: `auto_decide_holds` partitions `APPROVAL_HOLD_KINDS` into two
   disjoint, exhaustive sets — a test asserts the union covers the whole set with an empty
   intersection, so a future sixth hold kind hard-fails instead of being silently
@@ -1621,7 +1626,7 @@ The orchestrator records `execution_driver` in `step_state.json` when it drives 
 
 **Actor context block**: `build_context_block()` in `.map/scripts/map_step_runner.py` builds the `<map_context>` injected into Actor prompts from the task goal, current subtask, dependency results, plan overview, and repo delta. The block is not truncated: every field is emitted in full, and `MAP_CONTEXT_BLOCK_BUDGET_TOKENS` has no effect.
 
-**Run health artifact** (`run_health` stage in manifest): `write_run_health_report()` in `.map/scripts/map_step_runner.py` writes `.map/<branch>/run_health_report.json` as the machine-readable diagnosis snapshot for the current workflow. `/map-efficient`, `/map-debug`, `/map-check`, and `/map-review` call it during closeout with explicit terminal-status mappings. It records `terminal_status`, current step/subtask, completed and pending step counts, artifact presence, retry counters, latest hook-injection status, explicit skipped hook reasons for malformed input or insignificant Bash commands when branch state can be updated safely, Predictor skip/call flags when present, whether final verification evidence exists, a `resiliency_signals.environment_issues` summary from `.map/<branch>/environment-issues.json` (`report_environment_issue`), and an advisory `research` section with persisted research artifact counts, parsed status/confidence/location counts, low-confidence warnings, and research-token share from `token_accounting.json`. The report is a compact index over existing branch artifacts, not a second workflow source of truth. The runner intercepts help before writer dispatch: legacy positional/custom handlers share a usage registry and an exact-token guard; argparse and flag-based handlers retain their own help. Standalone `--help` / `-h` before the first `--` prints usage without creating branch directories or changing state, reports, or manifests; normal argv is not rewritten. `validate_run_health_report()` provides the deterministic CI/operator assertion over that snapshot: schema drift, complete-with-pending-steps, complete-without-verification, retry overflow, and unexplained hook degradation fail with a non-zero CLI exit.
+**Run health artifact** (`run_health` stage in manifest): `write_run_health_report()` in `.map/scripts/map_step_runner.py` writes `.map/<branch>/run_health_report.json` as the machine-readable diagnosis snapshot for the current workflow without altering `step_state.json` checkpoints. `/map-efficient`, `/map-debug`, `/map-check`, and `/map-review` call it during closeout with explicit terminal-status mappings (`pending`, `complete`, `blocked`, `won't_do`, `superseded`, `timed_out`, `capped`). It records `terminal_status`, monotonic `elapsed_seconds` (plus `timeout_seconds` when configured), current step/subtask, completed and pending step counts, artifact presence, retry counters, latest hook-injection status, explicit skipped hook reasons for malformed input or insignificant Bash commands when branch state can be updated safely, Predictor skip/call flags when present, whether final verification evidence exists, a `resiliency_signals.environment_issues` summary from `.map/<branch>/environment-issues.json` (`report_environment_issue`), and an advisory `research` section with persisted research artifact counts, parsed status/confidence/location counts, low-confidence warnings, and research-token share from `token_accounting.json`. The report is a compact index over existing branch artifacts, not a second workflow source of truth. Similarly, autonomous Codex review delivery (`Delivery.respond` for `review_context` in `codex_review_runner.py`) and orchestrator step responses (`map_orchestrator.py`) return monotonic `elapsed_seconds` (and configured `timeout_seconds`) inside dynamic responses without rewriting base prompts or prior conversation history and without emitting remaining-context-window countdowns when compaction is active. The runner intercepts help before writer dispatch: legacy positional/custom handlers share a usage registry and an exact-token guard; argparse and flag-based handlers retain their own help. Standalone `--help` / `-h` before the first `--` prints usage without creating branch directories or changing state, reports, or manifests; normal argv is not rewritten. `validate_run_health_report()` provides the deterministic CI/operator assertion over that snapshot: schema drift, complete-with-pending-steps, complete-without-verification, retry overflow (except when `terminal_status` is `capped`), and unexplained hook degradation fail with a non-zero CLI exit.
 
 #### 1. State Artifact (`state_<branch>.json`)
 

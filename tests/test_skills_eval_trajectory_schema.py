@@ -237,3 +237,59 @@ def test_component_names_canonical_order():
         "pitfalls",
         "reporting_trust",
     )
+
+
+@pytest.mark.parametrize("limit_outcome", ["timed_out", "capped"])
+def test_limit_outcome_schema_validation_and_hard_pass_invariant(limit_outcome: str):
+    b = _bundle()
+    b.outcome_class = limit_outcome
+    b.run_meta = {
+        "ok": False,
+        "returncode": None,
+        "duration_s": 30.0,
+        "error": limit_outcome,
+        "outcome_class": limit_outcome,
+        "elapsed_seconds": 30.0,
+        "timeout_seconds": 60.0,
+    }
+    b_dict = b.to_dict()
+    ok, errors = validate_artifact(b_dict, TRAJECTORY_BUNDLE_SCHEMA)
+    assert ok, errors
+    assert TrajectoryBundle.from_dict(b_dict).outcome_class == limit_outcome
+
+    comps = [_comp("formal", "deterministic", 1.0), _comp("end_result", "deterministic", 0.0)]
+    rec = TrajectoryEvalRecord(
+        run_id="ffx-r0",
+        fixture="fx",
+        run=0,
+        ts="2026-12-15T10:00:00Z",
+        components=comps,
+        composite=0.5,
+        hard_pass=False,
+        expected_outcome="complete",
+        judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=True),
+        outcome_class=limit_outcome,
+    )
+    r_dict = rec.to_dict()
+    ok_r, r_errors = validate_artifact(r_dict, TRAJECTORY_EVAL_SCHEMA)
+    assert ok_r, r_errors
+    assert TrajectoryEvalRecord.from_dict(r_dict).outcome_class == limit_outcome
+
+    with pytest.raises(ValueError, match="hard_pass=True"):
+        TrajectoryEvalRecord(
+            run_id="ffx-r1",
+            fixture="fx",
+            run=1,
+            ts="2026-12-15T10:00:00Z",
+            components=comps,
+            composite=0.9,
+            hard_pass=True,
+            expected_outcome="complete",
+            judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=True),
+            outcome_class=limit_outcome,
+        )
+
+    # Legacy JSONL rows lacking outcome_class default cleanly from hard_pass.
+    legacy = dict(r_dict)
+    legacy.pop("outcome_class")
+    assert TrajectoryEvalRecord.from_dict(legacy).outcome_class == "failed"

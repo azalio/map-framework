@@ -1048,3 +1048,77 @@ def test_validate_auto_route_schema_with_environment_issues():
     bad = json.loads(json.dumps(artifact))
     bad["environment_issues"]["extra"] = True
     assert not MODULE.validate_artifact(bad, MODULE.AUTO_ROUTE_SCHEMA)[0]
+
+
+@pytest.mark.parametrize("limit_status", ["timed_out", "capped"])
+def test_validate_schemas_accept_timed_out_and_capped_with_timing(limit_status):
+    auto_artifact = _minimal_auto_route()
+    auto_artifact["chain_status"] = limit_status
+    auto_artifact["started_at"] = "2026-12-15T10:00:00Z"
+    auto_artifact["elapsed_seconds"] = 42.5
+    auto_artifact["timeout_seconds"] = 300.0
+    auto_artifact["stop_reason"] = f"stopped due to {limit_status}"
+    ok, errors = MODULE.validate_artifact(auto_artifact, MODULE.AUTO_ROUTE_SCHEMA)
+    assert ok, f"AUTO_ROUTE_SCHEMA errors: {errors}"
+
+    state_artifact = {
+        "workflow": "map-efficient",
+        "terminal_status": limit_status,
+        "subtasks": [{"id": "ST-001", "title": "Task", "status": "in_progress"}],
+    }
+    ok, errors = MODULE.validate_artifact(state_artifact, MODULE.STATE_ARTIFACT_SCHEMA)
+    assert ok, f"STATE_ARTIFACT_SCHEMA errors: {errors}"
+
+    artifact_entry = {
+        "kind": "state",
+        "path": ".map/test-branch/step_state.json",
+        "present": True,
+        "size_bytes": 123,
+    }
+    health_artifact = {
+        "schema_version": "1.0",
+        "generated_at": "2026-12-15T10:00:00Z",
+        "workflow": "map-efficient",
+        "branch": "test-branch",
+        "terminal_status": limit_status,
+        "elapsed_seconds": 42.5,
+        "timeout_seconds": 300.0,
+        "completed_step_count": 3,
+        "pending_step_count": 1,
+        "artifacts": {
+            key: artifact_entry
+            for key in (
+                "step_state",
+                "artifact_manifest",
+                "verification_summary",
+                "qa",
+                "pr_draft",
+                "review_bundle",
+                "learning_handoff",
+                "task_plan",
+                "blueprint",
+                "active_issues",
+                "known_issues",
+                "retry_quarantine",
+                "flaky_test_triage",
+            )
+        },
+        "resiliency_signals": {
+            "hook_injection": {"status": "injected"},
+            "hook_injection_counts": {"injected": 1},
+            "retry_count": 1,
+            "max_retries": 5,
+            "subtask_retry_counts": {"ST-001": 1},
+            "max_subtask_retry_count": 1,
+            "guard_rework_counts": {},
+            "predictor_called": False,
+            "predictor_skipped": False,
+            "final_verifier_executed": False,
+        },
+    }
+    ok, errors = MODULE.validate_artifact(health_artifact, MODULE.RUN_HEALTH_REPORT_SCHEMA)
+    assert ok, f"RUN_HEALTH_REPORT_SCHEMA errors: {errors}"
+
+    bad_health = json.loads(json.dumps(health_artifact))
+    bad_health["elapsed_seconds"] = -1.0
+    assert not MODULE.validate_artifact(bad_health, MODULE.RUN_HEALTH_REPORT_SCHEMA)[0]

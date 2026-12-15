@@ -513,7 +513,8 @@ def test_record_auto_phase_links_environment_issues_on_hc2_refusal_and_completio
         "map-plan", "in_progress", branch=branch, reason="third attempt"
     )
     assert refused["status"] == "refused"
-    assert refused["chain_status"] == "aborted"
+    assert refused["chain_status"] == "capped"
+    assert refused["stop_reason"]
     assert refused["environment_issues"]["unique_issue_count"] == 1
     assert refused["environment_issues"]["issue_ids"] == [reported["issue_id"]]
 

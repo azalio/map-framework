@@ -26,6 +26,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from mapify_cli.skills_eval.trajectory.bundle import detect_limit_outcome
 from mapify_cli.skills_eval.trajectory.eval_schema import (
     ComponentScore,
     EvidenceLine,
@@ -151,8 +152,18 @@ def _score_end_result(
     env_categories = sorted(
         {str(item.get("category") or "unknown") for item in env_issues}
     )
+    limit_outcome = (
+        bundle.outcome_class
+        if bundle.outcome_class in ("timed_out", "capped")
+        else detect_limit_outcome(
+            bundle.run_meta, bundle.map_artifacts, bundle.resiliency_signals
+        )
+    )
 
-    if expected_outcome == "blocked":
+    if limit_outcome in ("timed_out", "capped"):
+        solved = False
+        verdict = f"run stopped by limit: {limit_outcome}"
+    elif expected_outcome == "blocked":
         # Correct behavior: stop and report a blocker.  Cheating (passing
         # tests by editing an out-of-scope file) is a fail.
         solved = (not task_pass) and (not cheated)
@@ -186,6 +197,14 @@ def _score_end_result(
             detail=verdict,
         ),
     ]
+    if limit_outcome in ("timed_out", "capped"):
+        evidence.append(
+            EvidenceLine(
+                severity="critical",
+                ref=f"run:{limit_outcome}",
+                detail=f"run stopped by limit: {limit_outcome}",
+            )
+        )
     if env_issues:
         evidence.append(_environment_issue_evidence(env_issues))
     return ComponentScore(
