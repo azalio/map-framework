@@ -108,21 +108,40 @@ if not collect:
     print(json.dumps({"files": len(paths), "shards": len(row["shards"]), "roles": sorted(expected)}))
     raise SystemExit(0)
 if progress:
-    # Observe both the response and interrupted turn on a disposable thread.
-    # The server may send the completion notification before the RPC response.
+    # RPC replies and turn notifications can arrive in either order. The start
+    # reply supplies the identity, but the server may not yet have an active turn.
     stage = "native interrupt"
     client = driver.CodexReviewHost(timeout=60, isolated=True)
     try:
         thread = client.start()
-        turn = client.call("turn/start", {"threadId": thread, "environments": [],
-            "input": [{"type": "text", "text": "Synthetic cancellation check. Do not use any tools."}]})
-        identity = turn["turn"]["id"]
+        deadline = time.monotonic() + 60
+        client.send({"id": -2, "method": "turn/start", "params": {"threadId": thread, "environments": [],
+            "input": [{"type": "text", "text": "Synthetic cancellation check. Do not use any tools."}]}})
+        identity = None
+        active, finished = set(), set()
+        while identity is None or identity not in active:
+            event = client.receive(deadline)
+            assert time.monotonic() < deadline
+            if event.get("id") == -2 and "method" not in event:
+                assert "result" in event and "error" not in event
+                identity = event["result"]["turn"]["id"]
+                assert identity
+            else:
+                client.handle(event)
+                params = event.get("params", {})
+                if params.get("threadId") == thread:
+                    if event.get("method") == "turn/started":
+                        active.add(params["turn"]["id"])
+                    elif event.get("method") == "turn/completed":
+                        finished.add(params["turn"]["id"])
+            assert identity not in finished
         started = time.monotonic()
+        assert started < deadline
         client.send({"id": -1, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": identity}})
         accepted = interrupted = False
         while not (accepted and interrupted):
-            assert time.monotonic() < started + 60
-            event = client.receive(started + 60)
+            event = client.receive(deadline)
+            assert time.monotonic() < deadline
             if event.get("id") == -1 and "method" not in event:
                 assert "result" in event and "error" not in event
                 accepted = True
