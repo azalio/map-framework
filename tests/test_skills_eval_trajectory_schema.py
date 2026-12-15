@@ -140,6 +140,23 @@ def test_bundle_round_trip_and_schema_valid():
     assert TrajectoryBundle.from_dict(d) == b
 
 
+def test_bundle_with_environment_issues_round_trip_and_schema_valid():
+    b = _bundle()
+    b.environment_issues = [
+        {
+            "issue_id": "env-0123456789ab",
+            "category": "missing_tool",
+            "component": "jq",
+            "summary": "jq missing on PATH",
+            "count": 2,
+        }
+    ]
+    d = b.to_dict()
+    ok, errors = validate_artifact(d, TRAJECTORY_BUNDLE_SCHEMA)
+    assert ok, errors
+    assert TrajectoryBundle.from_dict(d) == b
+
+
 def test_bundle_schema_rejects_missing_required():
     b = _bundle()
     d = b.to_dict()

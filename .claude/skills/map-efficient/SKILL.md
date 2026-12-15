@@ -71,7 +71,7 @@ For active serial blockers, use [lossless repair](efficient-reference.md#indepen
 - `.map/<branch>/qa-*.md`
 - `.map/<branch>/pr-draft.md`
 - `.map/<branch>/verification-summary.md/json`
-- `.map/<branch>/run_health_report.json`
+- `.map/<branch>/run_health_report.json`, `.map/<branch>/environment-issues.json`
 
 ## Flag Parsing
 
@@ -494,7 +494,7 @@ Set final status from verifier and gates:
 
 - `complete` only when the task is implemented and verified.
 - `pending` when more code work remains.
-- `blocked` when an external/tooling dependency prevents verification.
+- `blocked` when an external/tooling dependency prevents verification (record it with `report_environment_issue`, never secrets or dumps; see [efficient-reference.md](efficient-reference.md#environment-issue-reporting)).
 - `won't_do` when intentionally abandoned.
 - `superseded` when another branch/workflow owns the resolution.
 

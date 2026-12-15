@@ -315,3 +315,44 @@ def test_load_fixture_manifest_rejects_missing_required(tmp_path):
     (fx / "manifest.json").write_text(json.dumps({"fixture": "fx"}), encoding="utf-8")
     with pytest.raises(ValueError):
         runner.load_fixture_manifest(fx)
+
+
+def test_score_one_classifies_environment_vs_task_logic_failures():
+    env_bundle = _bundle(task_pass=False)
+    env_bundle.environment_issues = [
+        {
+            "category": "missing_or_corrupt_input",
+            "component": "fixture",
+            "summary": "fixture archive corrupted",
+            "count": 2,
+        }
+    ]
+    env_rec = runner.score_one(
+        env_bundle,
+        run_id="ffx-r0",
+        run=0,
+        ts="ts",
+        expected_outcome="complete",
+        judge_runner=None,
+        judge_timeout=10.0,
+    )
+    assert env_rec.hard_pass is False
+    assert env_rec.bundle_summary["failure_classification"] == "environment_or_harness"
+    assert env_rec.bundle_summary["environment_issue_count"] == 1
+    assert env_rec.bundle_summary["environment_report_count"] == 2
+    assert env_rec.bundle_summary["environment_issue_categories"] == [
+        "missing_or_corrupt_input"
+    ]
+
+    logic_rec = runner.score_one(
+        _bundle(task_pass=False),
+        run_id="ffx-r1",
+        run=1,
+        ts="ts",
+        expected_outcome="complete",
+        judge_runner=None,
+        judge_timeout=10.0,
+    )
+    assert logic_rec.hard_pass is False
+    assert logic_rec.bundle_summary["failure_classification"] == "task_logic"
+    assert logic_rec.bundle_summary["environment_issue_count"] == 0

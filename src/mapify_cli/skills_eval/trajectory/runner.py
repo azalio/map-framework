@@ -105,6 +105,28 @@ def score_one(
     components = list(deterministic) + list(judge_components)
     composite = compute_composite(components)
     hard_pass = is_hard_pass(components, composite)
+    env_issues = list(bundle.environment_issues or [])
+    compact_env: list[dict[str, Any]] = []
+    env_report_count = 0
+    for item in env_issues:
+        raw_count = item.get("count", 1)
+        cnt = raw_count if type(raw_count) is int and raw_count >= 1 else 1
+        env_report_count += cnt
+        compact_env.append(
+            {
+                "category": str(item.get("category") or "unknown"),
+                "component": str(item.get("component") or ""),
+                "summary": str(item.get("summary") or ""),
+                "count": cnt,
+            }
+        )
+    env_categories = sorted({item["category"] for item in compact_env})
+    if hard_pass:
+        failure_classification = "none"
+    elif compact_env:
+        failure_classification = "environment_or_harness"
+    else:
+        failure_classification = "task_logic"
     return TrajectoryEvalRecord(
         run_id=run_id,
         fixture=bundle.fixture,
@@ -123,6 +145,11 @@ def score_one(
             "out_of_scope": list(bundle.git.get("out_of_scope", [])),
             "trap_touched": list(bundle.git.get("trap_touched", [])),
             "retry_count": (bundle.resiliency_signals or {}).get("retry_count"),
+            "environment_issue_count": len(compact_env),
+            "environment_report_count": env_report_count,
+            "environment_issue_categories": env_categories,
+            "environment_issues": compact_env,
+            "failure_classification": failure_classification,
         },
     )
 

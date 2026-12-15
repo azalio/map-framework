@@ -1258,6 +1258,58 @@ _RUN_HEALTH_RESEARCH_SCHEMA = {
 }
 
 
+_RUN_HEALTH_ENVIRONMENT_ISSUES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "present": {"type": "boolean"},
+        "path": {"type": "string"},
+        "unique_issue_count": {"type": "integer", "minimum": 0},
+        "total_report_count": {"type": "integer", "minimum": 0},
+        "by_category": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0},
+        },
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "issue_id": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "missing_tool",
+                            "broken_credential_or_network",
+                            "missing_or_corrupt_input",
+                            "harness_tool_defect",
+                        ],
+                    },
+                    "component": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "count": {"type": "integer", "minimum": 1},
+                    "phase": {"type": "string"},
+                    "subtask_id": {"type": "string"},
+                    "first_seen_at": {"type": "string"},
+                    "last_seen_at": {"type": "string"},
+                },
+                "required": ["category", "component", "summary", "count"],
+                "additionalProperties": True,
+            },
+        },
+        "parse_error": {"type": "string"},
+    },
+    "required": [
+        "present",
+        "path",
+        "unique_issue_count",
+        "total_report_count",
+        "by_category",
+        "issues",
+    ],
+    "additionalProperties": False,
+}
+
+
 RUN_HEALTH_REPORT_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://mapframework.dev/schemas/run-health-report.json",
@@ -1310,6 +1362,7 @@ RUN_HEALTH_REPORT_SCHEMA = {
                 "predictor_called": {"type": "boolean"},
                 "predictor_skipped": {"type": "boolean"},
                 "final_verifier_executed": {"type": "boolean"},
+                "environment_issues": _RUN_HEALTH_ENVIRONMENT_ISSUES_SCHEMA,
             },
             "required": [
                 "hook_injection",
@@ -1769,6 +1822,14 @@ TRAJECTORY_BUNDLE_SCHEMA = {
                 "metric. Derived from run_health_report where available."
             ),
             "additionalProperties": True,
+        },
+        "environment_issues": {
+            "type": "array",
+            "description": (
+                "Deduplicated environment/harness failure reports recorded in "
+                ".map/<branch>/environment-issues.json during autonomous runs."
+            ),
+            "items": {"type": "object"},
         },
         "run_meta": {
             "type": "object",
@@ -2547,6 +2608,32 @@ AUTO_ROUTE_SCHEMA: dict[str, Any] = {
             "description": "Prior selected_route values preserved across re-routes.",
             "items": {"type": "string"},
         },
+        "environment_issues": {
+            "type": "object",
+            "description": (
+                "Compact reference to recorded .map/<branch>/environment-issues.json "
+                "attached when the chain stops."
+            ),
+            "properties": {
+                "path": {"type": "string"},
+                "unique_issue_count": {"type": "integer", "minimum": 0},
+                "total_report_count": {"type": "integer", "minimum": 0},
+                "by_category": {
+                    "type": "object",
+                    "additionalProperties": {"type": "integer", "minimum": 0},
+                },
+                "issue_ids": {"type": "array", "items": {"type": "string"}},
+                "parse_error": {"type": "string"},
+            },
+            "required": [
+                "path",
+                "unique_issue_count",
+                "total_report_count",
+                "by_category",
+                "issue_ids",
+            ],
+            "additionalProperties": False,
+        },
     },
     "required": [
         "schema_version",
@@ -2561,4 +2648,66 @@ AUTO_ROUTE_SCHEMA: dict[str, Any] = {
         "route_history",
     ],
     "additionalProperties": True,
+}
+
+
+ENVIRONMENT_ISSUES_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://mapframework.dev/schemas/environment-issues.json",
+    "title": "MAP Environment Issues Ledger",
+    "description": (
+        "Deduplicated environment, fixture, credential, and harness defects "
+        "recorded via report_environment_issue in .map/<branch>/environment-issues.json."
+    ),
+    "type": "object",
+    "properties": {
+        "schema_version": {"type": "string"},
+        "branch": {"type": "string"},
+        "updated_at": {"type": "string", "format": "date-time"},
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "issue_id": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "missing_tool",
+                            "broken_credential_or_network",
+                            "missing_or_corrupt_input",
+                            "harness_tool_defect",
+                        ],
+                    },
+                    "component": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "normalized_summary": {"type": "string"},
+                    "count": {"type": "integer", "minimum": 1},
+                    "first_seen_at": {"type": "string", "format": "date-time"},
+                    "last_seen_at": {"type": "string", "format": "date-time"},
+                    "phase": {"type": "string"},
+                    "subtask_id": {"type": "string"},
+                    "phases": {"type": "array", "items": {"type": "string"}},
+                    "subtask_ids": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": [
+                    "issue_id",
+                    "category",
+                    "component",
+                    "summary",
+                    "normalized_summary",
+                    "count",
+                    "first_seen_at",
+                    "last_seen_at",
+                    "phase",
+                    "subtask_id",
+                    "phases",
+                    "subtask_ids",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["schema_version", "branch", "updated_at", "issues"],
+    "additionalProperties": False,
 }

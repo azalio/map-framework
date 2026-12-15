@@ -5975,6 +5975,10 @@ def _run_health_artifact_inventory(
             branch_dir / QUALITATIVE_CONVERGENCE_ARTIFACT_NAME,
             "qualitative-convergence",
         ),
+        "environment_issues": _artifact_health_entry(
+            branch_dir / "environment-issues.json",
+            "environment-issues",
+        ),
     }
 
 
@@ -6129,6 +6133,61 @@ def _research_health_summary(branch_dir: Path, branch: str) -> dict[str, object]
     }
 
 
+def _import_environment_issues() -> Any:
+    """Lazy-load sibling map_environment_issues module."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import map_environment_issues  # type: ignore[import-not-found]
+
+    return map_environment_issues
+
+
+def _environment_issues_health_summary(branch_dir: Path) -> dict[str, Any]:
+    """Summarize .map/<branch>/environment-issues.json without breaking minimal copies."""
+    artifact_path = branch_dir / "environment-issues.json"
+    try:
+        mod = _import_environment_issues()
+    except ImportError:
+        if artifact_path.is_file():
+            raise
+        return {
+            "present": False,
+            "path": str(artifact_path),
+            "unique_issue_count": 0,
+            "total_report_count": 0,
+            "by_category": {},
+            "issues": [],
+        }
+    return cast(dict[str, Any], mod.summarize_environment_issues(branch_dir))
+
+
+def report_environment_issue(
+    category: str,
+    component: str,
+    summary: str,
+    phase: str = "",
+    subtask_id: str = "",
+    branch: str | None = None,
+) -> dict[str, Any]:
+    """Validate, block secrets/raw dumps, deduplicate, and record an environment issue."""
+    branch_name = _sanitize_branch(branch) if branch else get_branch_name()
+    branch_dir = get_branch_dir(branch_name)
+    mod = _import_environment_issues()
+    return cast(
+        dict[str, Any],
+        mod.report_environment_issue(
+            branch_dir=branch_dir,
+            branch=branch_name,
+            category=category,
+            component=component,
+            summary=summary,
+            phase=phase,
+            subtask_id=subtask_id,
+        ),
+    )
+
+
 def write_run_health_report(
     workflow: str = "map-efficient",
     terminal_status: str = "",
@@ -6165,6 +6224,7 @@ def write_run_health_report(
     hook_injection = _as_dict(telemetry.get("hook_injection"))
     artifact_inventory = _run_health_artifact_inventory(branch_dir, branch_name)
     research_summary = _research_health_summary(branch_dir, branch_name)
+    environment_issues_summary = _environment_issues_health_summary(branch_dir)
 
     payload: dict[str, object] = {
         "schema_version": "1.0",
@@ -6200,6 +6260,7 @@ def write_run_health_report(
                 state.get("final_verifier_executed")
                 or artifact_inventory["verification_summary"]["present"]
             ),
+            "environment_issues": environment_issues_summary,
         },
     }
 
@@ -6368,6 +6429,48 @@ def _validate_run_health_report_shape(report: Mapping[str, object]) -> list[str]
         for key in ("predictor_called", "predictor_skipped", "final_verifier_executed"):
             if key in signals and not isinstance(signals.get(key), bool):
                 errors.append(f"resiliency_signals.{key} must be a boolean")
+        if "environment_issues" in signals:
+            env_issues = signals.get("environment_issues")
+            if not isinstance(env_issues, Mapping):
+                errors.append("resiliency_signals.environment_issues must be an object")
+            else:
+                if "present" in env_issues and not isinstance(
+                    env_issues.get("present"), bool
+                ):
+                    errors.append(
+                        "resiliency_signals.environment_issues.present must be a boolean"
+                    )
+                if "path" in env_issues and not isinstance(
+                    env_issues.get("path"), str
+                ):
+                    errors.append(
+                        "resiliency_signals.environment_issues.path must be a string"
+                    )
+                for key in ("unique_issue_count", "total_report_count"):
+                    if key in env_issues and not _is_non_negative_int(
+                        env_issues.get(key)
+                    ):
+                        errors.append(
+                            f"resiliency_signals.environment_issues.{key} must be a non-negative integer"
+                        )
+                if "by_category" in env_issues and not isinstance(
+                    env_issues.get("by_category"), Mapping
+                ):
+                    errors.append(
+                        "resiliency_signals.environment_issues.by_category must be an object"
+                    )
+                if "issues" in env_issues and not isinstance(
+                    env_issues.get("issues"), list
+                ):
+                    errors.append(
+                        "resiliency_signals.environment_issues.issues must be an array"
+                    )
+                if "parse_error" in env_issues and not isinstance(
+                    env_issues.get("parse_error"), str
+                ):
+                    errors.append(
+                        "resiliency_signals.environment_issues.parse_error must be a string"
+                    )
 
     return errors
 
@@ -24469,6 +24572,34 @@ def route_task(
     return result
 
 
+def _auto_route_environment_issues_ref(branch_dir: Path) -> dict[str, Any] | None:
+    """Return a compact, secret-free reference to branch environment issues, if any."""
+    summary = _environment_issues_health_summary(branch_dir)
+    parse_error = summary.get("parse_error")
+    unique_count = _as_int(summary.get("unique_issue_count"))
+    if unique_count <= 0 and not parse_error:
+        return None
+    issue_ids = [
+        str(item["issue_id"])
+        for item in summary.get("issues", [])
+        if isinstance(item, Mapping)
+        and isinstance(item.get("issue_id"), str)
+        and item.get("issue_id")
+    ]
+    ref: dict[str, Any] = {
+        "path": str(summary.get("path") or (branch_dir / "environment-issues.json")),
+        "unique_issue_count": unique_count,
+        "total_report_count": _as_int(summary.get("total_report_count")),
+        "by_category": dict(
+            cast(Mapping[str, object], summary.get("by_category") or {})
+        ),
+        "issue_ids": issue_ids,
+    }
+    if isinstance(parse_error, str) and parse_error:
+        ref["parse_error"] = _sanitize_for_json(parse_error)
+    return ref
+
+
 def record_auto_phase(
     phase: str,
     status: str,
@@ -24540,7 +24671,7 @@ def record_auto_phase(
 
     terminal_chain_status = artifact.get("chain_status")
     if terminal_chain_status in {"aborted", "blocked", "completed"}:
-        return {
+        refusal: dict[str, Any] = {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
@@ -24555,6 +24686,9 @@ def record_auto_phase(
             "abort_reason": artifact.get("abort_reason"),
             "block_reason": artifact.get("block_reason"),
         }
+        if "environment_issues" in artifact:
+            refusal["environment_issues"] = artifact["environment_issues"]
+        return refusal
 
     raw_phases = artifact.get("phases")
     phases = [entry for entry in raw_phases if isinstance(entry, dict)] if isinstance(
@@ -24579,22 +24713,33 @@ def record_auto_phase(
 
         artifact["chain_status"] = "aborted"
         artifact["abort_reason"] = abort_reason
+        env_ref = _auto_route_environment_issues_ref(get_branch_dir(branch_name))
+        stage_artifacts = [_artifact_ref(artifact_path, "auto-route-decision")]
+        stage_metadata: dict[str, object] = {
+            "chain_status": "aborted",
+            "aborted_phase": phase,
+            "attempt": attempt,
+        }
+        if env_ref is not None:
+            artifact["environment_issues"] = env_ref
+            stage_artifacts.append(
+                _artifact_ref(Path(env_ref["path"]), "environment-issues")
+            )
+            stage_metadata["environment_issues_count"] = env_ref["unique_issue_count"]
+        else:
+            artifact.pop("environment_issues", None)
         _write_json_file(artifact_path, artifact)
 
         _set_manifest_stage(
             manifest,
             "auto_route",
             "aborted",
-            artifacts=[_artifact_ref(artifact_path, "auto-route-decision")],
-            metadata={
-                "chain_status": "aborted",
-                "aborted_phase": phase,
-                "attempt": attempt,
-            },
+            artifacts=stage_artifacts,
+            metadata=stage_metadata,
         )
         save_artifact_manifest(manifest, branch_name)
 
-        return {
+        refusal_result: dict[str, Any] = {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
@@ -24603,6 +24748,9 @@ def record_auto_phase(
             "chain_status": "aborted",
             "abort_reason": abort_reason,
         }
+        if env_ref is not None:
+            refusal_result["environment_issues"] = env_ref
+        return refusal_result
 
     entry: dict[str, object] = {
         "phase": phase,
@@ -24635,18 +24783,37 @@ def record_auto_phase(
         )
     else:
         artifact.pop("abort_reason", None)
+    env_ref = (
+        _auto_route_environment_issues_ref(get_branch_dir(branch_name))
+        if chain_status in {"aborted", "completed"}
+        else None
+    )
+    stage_artifacts = [_artifact_ref(artifact_path, "auto-route-decision")]
+    stage_metadata: dict[str, object] = {
+        "chain_status": chain_status,
+        "phase": phase,
+        "attempt": attempt,
+    }
+    if env_ref is not None:
+        artifact["environment_issues"] = env_ref
+        stage_artifacts.append(
+            _artifact_ref(Path(env_ref["path"]), "environment-issues")
+        )
+        stage_metadata["environment_issues_count"] = env_ref["unique_issue_count"]
+    else:
+        artifact.pop("environment_issues", None)
     _write_json_file(artifact_path, artifact)
 
     _set_manifest_stage(
         manifest,
         "auto_route",
         chain_status,
-        artifacts=[_artifact_ref(artifact_path, "auto-route-decision")],
-        metadata={"chain_status": chain_status, "phase": phase, "attempt": attempt},
+        artifacts=stage_artifacts,
+        metadata=stage_metadata,
     )
     save_artifact_manifest(manifest, branch_name)
 
-    return {
+    recorded_result: dict[str, Any] = {
         "status": "success",
         "branch": branch_name,
         "path": str(artifact_path),
@@ -24654,6 +24821,9 @@ def record_auto_phase(
         "attempt": attempt,
         "chain_status": chain_status,
     }
+    if env_ref is not None:
+        recorded_result["environment_issues"] = env_ref
+    return recorded_result
 
 
 def record_scope_baseline(branch: str) -> dict:
@@ -34623,6 +34793,39 @@ if __name__ == "__main__":
         )
         print(json.dumps(_r, indent=2))
         if _r.get("status") == "error":
+            sys.exit(1)
+
+    elif func_name == "report_environment_issue":
+        import argparse as _ap
+
+        _p = _ap.ArgumentParser(prog="map_step_runner.py report_environment_issue")
+        _p.add_argument(
+            "--category",
+            required=True,
+            choices=[
+                "missing_tool",
+                "broken_credential_or_network",
+                "missing_or_corrupt_input",
+                "harness_tool_defect",
+            ],
+            help="Failure category",
+        )
+        _p.add_argument("--component", required=True, help="Failing tool, input, or harness component")
+        _p.add_argument("--summary", required=True, help="Short single-line symptom without secrets or dumps")
+        _p.add_argument("--phase", default="", help="Optional workflow phase name")
+        _p.add_argument("--subtask-id", "--subtask", default="", dest="subtask_id", help="Optional subtask ID")
+        _p.add_argument("--branch", default=None, help="Branch name (default: current branch)")
+        _a = _p.parse_args(sys.argv[2:])
+        _r = report_environment_issue(
+            _a.category,
+            _a.component,
+            _a.summary,
+            phase=_a.phase,
+            subtask_id=_a.subtask_id,
+            branch=_a.branch,
+        )
+        print(json.dumps(_r, indent=2, ensure_ascii=True))
+        if _r.get("status") != "success":
             sys.exit(1)
 
     else:

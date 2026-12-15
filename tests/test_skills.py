@@ -1601,7 +1601,7 @@ class TestMapAutoChainSemantics:
             assert marker in reference_content, (
                 f"auto-reference.md missing required section: {marker}"
             )
-        for flag in ("--dry-run", "--evidence-refs", "--reason", "--branch"):
+        for flag in ("--dry-run", "--evidence-refs", "--reason", "--branch", "--category"):
             assert flag in reference_content, (
                 f"auto-reference.md CLI reference missing real flag: {flag}"
             )
@@ -1611,10 +1611,19 @@ class TestMapAutoChainSemantics:
             "goal_mismatch",
             "In-progress re-route",
             "blueprint_unavailable",
+            "Environment / harness failure",
         ):
             assert failure_mode in reference_content, (
                 f"auto-reference.md failure-mode table missing: {failure_mode}"
             )
+
+    def test_documents_report_environment_issue(
+        self, skill_content: str, reference_content: str
+    ) -> None:
+        assert "report_environment_issue" in skill_content
+        assert "environment-issues.json" in skill_content
+        assert "report_environment_issue" in reference_content
+        assert "environment-issues.json" in reference_content
 
 
 class TestLightweightWorkflowSkillContracts:
@@ -3560,6 +3569,14 @@ class TestResearchArtifactSchemaDocumented:
             "skeleton",
         ):
             assert token in content, f"{reference_path} schema missing {token!r}"
+
+    def test_reference_documents_environment_issue_reporting(
+        self, reference_path: Path
+    ) -> None:
+        content = reference_path.read_text(encoding="utf-8")
+        assert "## Environment Issue Reporting" in content
+        assert "report_environment_issue" in content
+        assert "environment-issues.json" in content
 
     def test_reference_skeleton_is_a_valid_artifact(self, reference_path: Path) -> None:
         """The copy-pasteable skeleton in the docs must parse and match the

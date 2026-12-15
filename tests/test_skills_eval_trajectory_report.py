@@ -178,3 +178,35 @@ def test_render_html_no_regressions_banner(tmp_path: Path):
     render_comparison_to_path(report, html_path)
     text = html_path.read_text(encoding="utf-8")
     assert "No regressions" in text
+
+
+def test_render_html_surfaces_and_escapes_environment_issues(tmp_path: Path):
+    cand = _record("fx", 0, 0.0, 0.2, 0.40)
+    cand.bundle_summary = {
+        "environment_issue_count": 1,
+        "environment_issue_categories": ["harness_tool_defect"],
+        "environment_issues": [
+            {
+                "category": "harness_tool_defect",
+                "component": "<script>alert(1)</script>",
+                "summary": "runner failed on <b>fixture</b>",
+                "count": 3,
+            }
+        ],
+        "failure_classification": "environment_or_harness",
+    }
+    anchor = _record("fx", 0, 1.0, 0.9, 0.90)
+    report = build_report([cand], [anchor], candidate_path="c.jsonl", anchor_path="a.jsonl")
+    assert report.n_environment_issue_fixtures == 1
+    cmp_ = _by_fixture(report, "fx")
+    assert cmp_.has_environment_issues is True
+    assert cmp_.failure_origin == "environment_or_harness"
+
+    html_path = tmp_path / "env.html"
+    render_comparison_to_path(report, html_path)
+    text = html_path.read_text(encoding="utf-8")
+    assert "Environment or harness issues were reported" in text
+    assert "environment_or_harness" in text
+    assert "[harness_tool_defect]" in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "<script>alert(1)</script>" not in text

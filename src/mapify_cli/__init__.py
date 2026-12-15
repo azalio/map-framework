@@ -4299,11 +4299,18 @@ def skill_eval_trajectory(
     flaky_str = (
         f" flaky=[cyan]{'; '.join(fa.flaky_reasons)}[/cyan]" if fa and fa.flaky else ""
     )
+    env_str = ""
+    if fa and (fa.environment_issue_runs > 0 or fa.environment_issue_count > 0):
+        cats = ", ".join(fa.environment_issue_categories) or "unknown"
+        env_str = (
+            f" env_issues=[yellow]{fa.environment_issue_count} ({cats})[/yellow]"
+            f" failure_origin=[yellow]{fa.failure_origin}[/yellow]"
+        )
     console.print(
         f"\n[bold]Trajectory eval complete:[/bold] skill=[bold]{skill}[/bold] "
         f"fixture=[bold]{manifest['fixture']}[/bold] "
         f"composite_median=[cyan]{median_str}[/cyan] "
-        f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}"
+        f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}{env_str}"
     )
     console.print(f"  records: [cyan]{out_path}[/cyan]")
 

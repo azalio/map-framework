@@ -194,6 +194,7 @@ class TrajectoryBundle:
     verification: dict[str, Any]
     map_artifacts: dict[str, Any] = field(default_factory=dict)
     resiliency_signals: dict[str, Any] = field(default_factory=dict)
+    environment_issues: list[dict[str, Any]] = field(default_factory=list)
     run_meta: dict[str, Any] = field(default_factory=dict)
     schema_version: str = _BUNDLE_SCHEMA_VERSION
 
@@ -209,11 +210,18 @@ class TrajectoryBundle:
             "verification": dict(self.verification),
             "map_artifacts": dict(self.map_artifacts),
             "resiliency_signals": dict(self.resiliency_signals),
+            "environment_issues": [dict(item) for item in self.environment_issues],
             "run_meta": dict(self.run_meta),
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> TrajectoryBundle:
+        raw_env = d.get("environment_issues", [])
+        env_issues = (
+            [dict(item) for item in raw_env if isinstance(item, dict)]
+            if isinstance(raw_env, list)
+            else []
+        )
         return cls(
             schema_version=str(d.get("schema_version", _BUNDLE_SCHEMA_VERSION)),
             fixture=str(d["fixture"]),
@@ -225,6 +233,7 @@ class TrajectoryBundle:
             verification=dict(d.get("verification", {})),
             map_artifacts=dict(d.get("map_artifacts", {})),
             resiliency_signals=dict(d.get("resiliency_signals", {})),
+            environment_issues=env_issues,
             run_meta=dict(d.get("run_meta", {})),
         )
 

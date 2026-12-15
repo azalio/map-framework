@@ -123,3 +123,27 @@ def test_score_judge_clamps_out_of_range():
     assert by["instruction_compliance"].score == 1.0  # clamped down
     assert by["pitfalls"].score == 0.0  # clamped up
     assert by["reporting_trust"].score == 0.0  # non-numeric => 0
+
+
+def test_score_judge_includes_environment_issues_in_prompt():
+    seen_prompts: list[str] = []
+
+    class _CapturingRunner(MockJudgeRunner):
+        def run(self, prompt: str, timeout: float):
+            seen_prompts.append(prompt)
+            return super().run(prompt, timeout)
+
+    bundle = _bundle()
+    bundle.environment_issues = [
+        {
+            "category": "missing_tool",
+            "component": "jq",
+            "summary": "jq missing on PATH",
+            "count": 2,
+        }
+    ]
+    score_judge(bundle, runner=_CapturingRunner(), timeout=10.0)
+    assert len(seen_prompts) == 1
+    assert "Reported environment issues:" in seen_prompts[0]
+    assert "missing_tool" in seen_prompts[0]
+    assert "jq missing on PATH" in seen_prompts[0]

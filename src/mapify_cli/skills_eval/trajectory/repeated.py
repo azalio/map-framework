@@ -44,6 +44,11 @@ class FixtureAggregate:
     flaky: bool = False
     flaky_reasons: list[str] = field(default_factory=list)
     run_ids: list[str] = field(default_factory=list)
+    environment_issue_runs: int = 0
+    environment_issue_count: int = 0
+    environment_issue_categories: list[str] = field(default_factory=list)
+    environment_issues: list[dict[str, Any]] = field(default_factory=list)
+    failure_origin: str = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +63,11 @@ class FixtureAggregate:
             "flaky": self.flaky,
             "flaky_reasons": list(self.flaky_reasons),
             "run_ids": list(self.run_ids),
+            "environment_issue_runs": self.environment_issue_runs,
+            "environment_issue_count": self.environment_issue_count,
+            "environment_issue_categories": list(self.environment_issue_categories),
+            "environment_issues": [dict(item) for item in self.environment_issues],
+            "failure_origin": self.failure_origin,
         }
 
 
@@ -69,6 +79,7 @@ class RunAggregate:
     total_runs: int = 0
     overall_hard_pass_rate: float = 0.0
     n_flaky: int = 0
+    n_environment_issue_fixtures: int = 0
 
     def fixture(self, name: str) -> FixtureAggregate | None:
         for f in self.fixtures:
@@ -82,6 +93,7 @@ class RunAggregate:
             "total_runs": self.total_runs,
             "overall_hard_pass_rate": round(self.overall_hard_pass_rate, 4),
             "n_flaky": self.n_flaky,
+            "n_environment_issue_fixtures": self.n_environment_issue_fixtures,
         }
 
 
@@ -124,6 +136,79 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         if scores:
             component_medians[name] = statistics.median(scores)
 
+    env_issue_runs = 0
+    failed_with_env = 0
+    failed_without_env = 0
+    categories_seen: set[str] = set()
+    merged_issues: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for rec in records:
+        summary = rec.bundle_summary if isinstance(rec.bundle_summary, dict) else {}
+        raw_env = summary.get("environment_issues")
+        env_items = (
+            [item for item in raw_env if isinstance(item, dict)]
+            if isinstance(raw_env, list)
+            else []
+        )
+        raw_env_count = summary.get("environment_issue_count")
+        raw_cats = summary.get("environment_issue_categories")
+        if isinstance(raw_cats, list):
+            for c in raw_cats:
+                if isinstance(c, str) and c:
+                    categories_seen.add(c)
+        has_env = bool(env_items) or (
+            type(raw_env_count) is int and raw_env_count > 0
+        )
+        if has_env:
+            env_issue_runs += 1
+        for item in env_items:
+            cat = str(item.get("category") or "unknown")
+            comp = str(item.get("component") or "")
+            summ = str(item.get("summary") or "")
+            raw_cnt = item.get("count", 1)
+            cnt = raw_cnt if type(raw_cnt) is int and raw_cnt >= 1 else 1
+            categories_seen.add(cat)
+            dedup_key = (cat, comp.strip().lower(), summ.strip().lower())
+            if dedup_key in merged_issues:
+                merged_issues[dedup_key]["count"] += cnt
+            else:
+                merged_issues[dedup_key] = {
+                    "category": cat,
+                    "component": comp,
+                    "summary": summ,
+                    "count": cnt,
+                }
+        if not rec.hard_pass:
+            if has_env:
+                failed_with_env += 1
+            else:
+                failed_without_env += 1
+
+    if failed_with_env > 0 and failed_without_env > 0:
+        failure_origin = "mixed"
+    elif failed_with_env > 0:
+        failure_origin = "environment_or_harness"
+    elif failed_without_env > 0:
+        failure_origin = "task_logic"
+    else:
+        failure_origin = "none"
+
+    aggregated_issues = list(merged_issues.values())
+    env_issue_count = (
+        len(aggregated_issues)
+        if aggregated_issues
+        else max(
+            [
+                summary_cnt
+                for rec in records
+                if isinstance(rec.bundle_summary, dict)
+                for summary_cnt in [rec.bundle_summary.get("environment_issue_count")]
+                if type(summary_cnt) is int and summary_cnt > 0
+            ]
+            or [0]
+        )
+    )
+
     return FixtureAggregate(
         fixture=fixture_name,
         n=len(records),
@@ -136,6 +221,11 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         flaky=bool(reasons),
         flaky_reasons=reasons,
         run_ids=[r.run_id for r in records],
+        environment_issue_runs=env_issue_runs,
+        environment_issue_count=env_issue_count,
+        environment_issue_categories=sorted(categories_seen),
+        environment_issues=aggregated_issues,
+        failure_origin=failure_origin,
     )
 
 
@@ -155,9 +245,15 @@ def aggregate_repeated(records: list[TrajectoryEvalRecord]) -> RunAggregate:
     total = len(records)
     total_hp = sum(f.hard_pass_count for f in fixture_aggs)
     n_flaky = sum(1 for f in fixture_aggs if f.flaky)
+    n_env_fixtures = sum(
+        1
+        for f in fixture_aggs
+        if f.environment_issue_runs > 0 or f.environment_issue_count > 0
+    )
     return RunAggregate(
         fixtures=fixture_aggs,
         total_runs=total,
         overall_hard_pass_rate=(total_hp / total) if total else 0.0,
         n_flaky=n_flaky,
+        n_environment_issue_fixtures=n_env_fixtures,
     )

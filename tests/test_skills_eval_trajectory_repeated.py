@@ -153,3 +153,51 @@ def test_aggregate_component_medians_collect_present():
     assert fa is not None
     assert fa.component_medians["formal"] == pytest.approx(0.5)
     assert fa.component_medians["pitfalls"] == pytest.approx(0.6)
+
+
+def test_aggregate_repeated_tracks_environment_failure_origin():
+    env_rec = TrajectoryEvalRecord(
+        run_id="ffx-r0",
+        fixture="fx",
+        run=0,
+        ts="ts",
+        components=[_comp("formal", 1.0), _comp("end_result", 0.0)],
+        composite=0.5,
+        hard_pass=False,
+        expected_outcome="complete",
+        judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=True),
+        bundle_summary={
+            "environment_issue_count": 1,
+            "environment_issue_categories": ["missing_tool"],
+            "environment_issues": [
+                {
+                    "category": "missing_tool",
+                    "component": "jq",
+                    "summary": "jq missing on PATH",
+                    "count": 2,
+                }
+            ],
+            "failure_classification": "environment_or_harness",
+        },
+    )
+    logic_rec = _record("other", 0, 0.4, False)
+
+    agg = aggregate_repeated([env_rec, logic_rec])
+    assert agg.n_environment_issue_fixtures == 1
+
+    fx_agg = agg.fixture("fx")
+    assert fx_agg is not None
+    assert fx_agg.environment_issue_runs == 1
+    assert fx_agg.environment_issue_count == 1
+    assert fx_agg.environment_issue_categories == ["missing_tool"]
+    assert fx_agg.failure_origin == "environment_or_harness"
+
+    other_agg = agg.fixture("other")
+    assert other_agg is not None
+    assert other_agg.environment_issue_runs == 0
+    assert other_agg.failure_origin == "task_logic"
+
+    mixed_agg = aggregate_repeated([env_rec, _record("fx", 1, 0.4, False)])
+    mixed_fx = mixed_agg.fixture("fx")
+    assert mixed_fx is not None
+    assert mixed_fx.failure_origin == "mixed"

@@ -217,3 +217,31 @@ def test_tool_use_floors_at_zero():
     b = _bundle_with(resiliency={"retry_count": 100})
     comps = {c.name: c for c in gates.score_deterministic(b)}
     assert comps["tool_use"].score == 0.0
+
+
+def test_gates_surface_environment_issues_without_penalizing_tool_use():
+    b = _bundle_with(task_pass=False, resiliency={})
+    b.environment_issues = [
+        {
+            "category": "missing_tool",
+            "component": "jq",
+            "summary": "jq missing on PATH",
+            "count": 1,
+        }
+    ]
+    comps = {c.name: c for c in gates.score_deterministic(b)}
+    assert comps["end_result"].score == 0.0
+    assert any(
+        ev.ref == "environment-issues.json" and ev.severity == "warning"
+        for ev in comps["end_result"].evidence
+    )
+    assert any(
+        "environment issues reported: missing_tool" in ev.detail
+        for ev in comps["end_result"].evidence
+    )
+    # tool_use stays neutral when no retries occurred, while citing the env issue.
+    assert comps["tool_use"].score == 1.0
+    assert any(
+        ev.ref == "environment-issues.json" and ev.severity == "warning"
+        for ev in comps["tool_use"].evidence
+    )
