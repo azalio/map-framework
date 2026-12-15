@@ -1502,6 +1502,7 @@ REVIEW_BUNDLE_SCHEMA = {
                 "files": {"type": "array", "items": {"type": "object"}},
             }, "required": ["status", "files"], "additionalProperties": True,
         },
+        "contract_consumers": {"type": "object"},
         "context_artifacts": {
             "type": "object", "additionalProperties": {
                 "type": "array", "items": {

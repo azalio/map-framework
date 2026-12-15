@@ -10435,6 +10435,125 @@ def _python_review_dependencies(changed: list[str]) -> list[str]:
         affected = expanded
 
 
+REVIEW_CONTRACT_CONSUMERS_PROMPT_BUDGET_BYTES = 2048
+
+
+def _import_contract_consumers_module() -> Any:
+    """Import sibling map_review_contract_consumers script with scripts dir on sys.path."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import map_review_contract_consumers  # type: ignore[import-not-found]
+
+    return map_review_contract_consumers
+
+
+def _empty_contract_consumers(*, base_available: bool = False) -> dict[str, Any]:
+    return {
+        "schema_version": "review_contract_consumers.v1",
+        "base_available": base_available,
+        "candidate_callers": [],
+        "candidate_callers_total": 0,
+        "candidate_callers_truncated": False,
+        "contract_delta": [],
+        "contract_delta_total": 0,
+        "contract_delta_truncated": False,
+        "truncated": False,
+    }
+
+
+def _review_contract_consumers(
+    target: dict[str, Any], attribution: dict[str, Any], required_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compute bounded 1-hop untouched consumers and base->current contract deltas."""
+    try:
+        mod = _import_contract_consumers_module()
+        return cast(
+            dict[str, Any],
+            mod.analyze_contract_consumers(
+                Path.cwd().resolve(), target, attribution, required_files=required_files
+            ),
+        )
+    except Exception:  # noqa: BLE001 -- resilient boundary; missing helper or unexpected parse issue degrades cleanly
+        return _empty_contract_consumers(base_available=bool(attribution.get("base")))
+
+
+def _review_scope_contract_consumers(
+    payload: dict[str, Any] | None,
+    eligible_repo_paths: set[str],
+    own_required_files: set[str] | None = None,
+    *,
+    filter_targets: bool = False,
+) -> dict[str, Any]:
+    """Scope frozen contract_consumers to a reviewer's admitted repo:<path> inventory."""
+    try:
+        mod = _import_contract_consumers_module()
+        return cast(
+            dict[str, Any],
+            mod.scope_contract_consumers(
+                payload,
+                eligible_repo_paths,
+                own_required_files,
+                filter_targets=filter_targets,
+            ),
+        )
+    except Exception:  # noqa: BLE001 -- resilient boundary; preserve empty scoped payload if helper unavailable
+        return _empty_contract_consumers(base_available=bool(payload.get("base_available")) if isinstance(payload, dict) else False)
+
+
+def _review_lightweight_attribution(target: dict[str, Any], required_paths: list[str]) -> dict[str, Any]:
+    """Minimal base/current attribution for contract_consumers estimation during admission."""
+    base_ref = str(target.get("base") or "")
+    try:
+        renames = _review_rename_pairs(base_ref, required_paths) if base_ref else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        renames = {}
+    moved_away = {old: new for new, old in renames.items()}
+    base_names = sorted({renames.get(name, name) for name in required_paths if name not in moved_away})
+    base_raw = _review_base_contents(base_ref, base_names) if base_ref and base_names else {}
+    entries: list[dict[str, Any]] = []
+    for name in required_paths:
+        if name in moved_away:
+            entries.append({
+                "path": name,
+                "base_content": "",
+                "current_content": "",
+                "encoding": "utf-8",
+                "baseline_known": True,
+                "status": "renamed_to",
+                "renamed_to": moved_away[name],
+            })
+            continue
+        base_bytes = base_raw.get(renames.get(name, name), b"")
+        path = Path(name)
+        if path.is_symlink():
+            continue
+        try:
+            current_bytes = path.read_bytes() if path.is_file() else b""
+        except OSError:
+            continue
+        if b"\0" in base_bytes or b"\0" in current_bytes:
+            continue
+        try:
+            base_text = base_bytes.decode("utf-8")
+            current_text = current_bytes.decode("utf-8")
+        except UnicodeError:
+            continue
+        status = "unknown" if not base_ref else (
+            "renamed" if name in renames else ("deleted" if not path.exists() else "present")
+        )
+        entries.append({
+            "path": name,
+            "base_content": base_text,
+            "current_content": current_text,
+            "encoding": "utf-8",
+            "baseline_known": bool(base_ref),
+            **({"renamed_from": renames[name]} if name in renames else {}),
+            "status": status,
+        })
+    return {"base": base_ref, "files": entries}
+
+
 def review_round_scope(branch: str | None = None) -> dict[str, Any]:
     """Conservative delta scope from a complete covered baseline; never from AC citations."""
     fallback: dict[str, Any] = {"kind": "full", "reason": "No reusable completed full-review baseline"}
@@ -15473,6 +15592,9 @@ def create_review_bundle(branch: str | None = None) -> dict:
     if row and row.get("shards"):
         result["snapshot"]["shards"] = row["shards"]
     result["attribution"] = _review_attribution(target, skipped_paths)
+    result["contract_consumers"] = _review_contract_consumers(
+        target, result["attribution"], result["snapshot"]["required_files"]
+    )
 
     # Soft schema validation: warn on drift but still write the bundle.
     # Uses optional ``mapify_cli.schemas`` import (graceful fallback if the package is
@@ -15561,7 +15683,8 @@ def create_review_bundle(branch: str | None = None) -> dict:
             # A regenerated inventory may change timestamps; retain the admitted source object.
             existing = json.loads(object_path.read_text(encoding="utf-8"))
             if (existing.get("snapshot") != result["snapshot"] or existing.get("attribution") != result["attribution"]
-                    or existing.get("context_artifacts", {}) != result.get("context_artifacts", {})):
+                    or existing.get("context_artifacts", {}) != result.get("context_artifacts", {})
+                    or ("contract_consumers" in existing and existing.get("contract_consumers") != result.get("contract_consumers"))):
                 raise ValueError("Immutable review bundle source changed")
         elif not object_path.exists():
             _write_json_file(object_path, result)
@@ -16510,6 +16633,58 @@ def _review_check_prompt_entry(name: str, check: dict[str, Any], output_chars: i
             **({"baseline_resource": f"check:{name}:baseline"} if check.get("baseline_receipt") else {})}
 
 
+def _review_contract_consumers_summary(contract_consumers: dict[str, Any] | None) -> str:
+    """Compact Round 1 summary of untouched 1-hop consumers and contract deltas (bounded UTF-8)."""
+    if not isinstance(contract_consumers, dict):
+        return ""
+    callers = [item for item in contract_consumers.get("candidate_callers", []) if isinstance(item, dict)]
+    deltas = [item for item in contract_consumers.get("contract_delta", []) if isinstance(item, dict)]
+    if not callers and not deltas:
+        return ""
+    lines: list[str] = []
+    if callers:
+        lines.append(
+            f"candidate_callers ({len(callers)}/{contract_consumers.get('candidate_callers_total', len(callers))}):"
+        )
+        for item in callers[:10]:
+            rid = str(item.get("resource_id") or "")
+            kind = str(item.get("kind") or "caller")
+            via = str(item.get("via") or "import")
+            targets = ", ".join(str(t) for t in item.get("targets", [])[:3] if isinstance(t, str))
+            lines.append(f"- {rid} [{kind}, {via}] <- {targets}")
+    if deltas:
+        lines.append(
+            f"contract_delta ({len(deltas)}/{contract_consumers.get('contract_delta_total', len(deltas))}):"
+        )
+        for item in deltas[:12]:
+            kind = str(item.get("kind") or "")
+            file_path = str(item.get("file") or "")
+            symbol = str(item.get("symbol") or "")
+            change = str(item.get("change") or "")
+            cons_parts: list[str] = []
+            for cons in item.get("consumers", [])[:3]:
+                if not isinstance(cons, dict):
+                    continue
+                ref = str(cons.get("resource_id") or cons.get("path") or "")
+                line_no = cons.get("line")
+                if ref:
+                    cons_parts.append(f"{ref}:{line_no}" if isinstance(line_no, int) else ref)
+            cons_text = ", ".join(cons_parts) or "none detected"
+            lines.append(f"- [{kind}] {file_path} {symbol}: {change} (consumers: {cons_text})")
+    kept: list[str] = []
+    used = 0
+    cap = REVIEW_CONTRACT_CONSUMERS_PROMPT_BUDGET_BYTES - 384
+    for line in lines:
+        trimmed = line[:240]
+        cost = len((trimmed + "\n").encode("utf-8"))
+        if used + cost > cap:
+            kept.append("- ... (truncated; inspect inventory.contract_consumers)")
+            break
+        kept.append(trimmed)
+        used += cost
+    return "\n".join(kept) + "\n"
+
+
 def _review_compact_text(rendered_bundle: str, target: dict[str, Any], checks: dict[str, Any]) -> str:
     """Prompt-facing bundle text; shared by the real builder and the admission overhead estimate."""
     return (rendered_bundle
@@ -16522,6 +16697,22 @@ def _review_compact_text(rendered_bundle: str, target: dict[str, Any], checks: d
               "and the complete selected diff are in the immutable resources (source_*, diff). Fetch required "
               "resources through the context protocol before finalizing; do not infer inspection from delivery. "
               "Unchanged repository files are optional: request repo:<path>.\n")
+
+
+def _review_compact_with_consumers(
+    compact_text: str,
+    contract_consumers: dict[str, Any] | None = None,
+) -> str:
+    """Append frozen Round 1 contract_consumers summary outside REVIEW_RULE_SOURCES."""
+    consumers_summary = _review_contract_consumers_summary(contract_consumers)
+    if not consumers_summary:
+        return compact_text
+    return (
+        compact_text
+        + "\nInternal 1-hop consumers and contract delta (frozen Round 1 summary; full entries in "
+          "inventory.contract_consumers — inspect relevant repo:<path> entries without omitting required_files):\n"
+        + consumers_summary
+    )
 
 
 @_review_transaction
@@ -16568,7 +16759,10 @@ def _review_compact_bundle(branch: str) -> str:
         "output_sha256": ledger["execution_checks"][name]["output_sha256"]} for name in checks}, branch=branch)
     if frozen.get("status") != "success":
         raise ValueError(frozen.get("message", "Cannot bind execution check summaries"))
-    return _review_compact_text(_render_bundle_markdown(bundle), target, checks)
+    return _review_compact_with_consumers(
+        _review_compact_text(_render_bundle_markdown(bundle), target, checks),
+        bundle.get("contract_consumers"),
+    )
 
 
 def _review_transport_active(branch_name: str) -> bool:
@@ -17495,9 +17689,17 @@ def _prepare_review_context(
         inventory_target["context_files_count"] = len(context_files)
         inventory_target["context_files_sha256"] = hashlib.sha256(
             json.dumps(context_files, ensure_ascii=True).encode("utf-8")).hexdigest()
+    eligible_repo_paths = set(snapshot["target"].get("context_files", [])) - set(snapshot["required_files"])
+    contract_consumers = _review_scope_contract_consumers(
+        bundle.get("contract_consumers"),
+        eligible_repo_paths,
+        set(snapshot["required_files"]),
+        filter_targets=shard_row is not None,
+    )
     inventory = _review_context_store(directory, _review_json_text(
         {"snapshot": {**snapshot, "target": inventory_target}, "attribution": {key: value for key, value in attribution.items()
-                                               if key not in {"files", "diff"}}},
+                                               if key not in {"files", "diff"}},
+         "contract_consumers": contract_consumers},
         sort_keys=True,
     ))
     sources = {}
@@ -17584,7 +17786,9 @@ def _prepare_review_context(
                + ("; an added file's hunks are replaced there by a stub naming the required source resource that "
                   "holds its full content. " if access != "diff_only" and stubs else ". "))
             + ("" if access == "diff_only" else
-               "Consume inventory for the complete admitted changed-path list, base/head and snapshot; "
+               "Consume inventory for the complete admitted changed-path list, base/head, snapshot, and "
+               "frozen Round 1 contract_consumers (1-hop untouched candidate_callers with exact repo:<path> IDs "
+               "and base->current contract_delta); "
                "optional context paths are compacted to a count and digest, not a full file list. "
                "Consume source resources marked required (source_pack or source_NNNNNN) for changed-path base/current contents and line mappings. "
                "Unchanged repository files are optional dependency context: request resource_id repo:<path> "
@@ -29284,7 +29488,16 @@ def _review_overhead_model(
               for name, argv in (check_specs or {}).items()}
     checks_bytes = _review_json_size(checks)
     policy_bytes = len(_review_policy_text(target.get("trusted_policy") or {}).encode("utf-8"))
-    bundle_text = _review_compact_text(bundle_text, target, checks)
+    try:
+        contract_consumers = _review_contract_consumers(
+            target, _review_lightweight_attribution(target, list(required_paths)), list(required_paths)
+        )
+    except Exception:  # noqa: BLE001 -- admission estimate must degrade cleanly if consumer scan fails
+        contract_consumers = _empty_contract_consumers(base_available=bool(target.get("base")))
+    bundle_text = _review_compact_with_consumers(
+        _review_compact_text(bundle_text, target, checks),
+        contract_consumers,
+    )
     try:
         frozen = _review_json_text(_review_artifacts_view(_freeze_review_artifacts(directory, artifacts)),
                                    sort_keys=True)
@@ -29293,7 +29506,10 @@ def _review_overhead_model(
     spec_text = _read_spec_for_review(branch_name, bounded=True)
     diff_stub = "d" * REVIEW_DIFF_STUB_CHARS
     path_bytes = sum(3 * _review_json_size(name) + 40 for name in required_paths)
-    inventory = _review_json_size(summary) + path_bytes + _review_json_size(coverage_skips) + 4096
+    inventory = (
+        _review_json_size(summary) + path_bytes + _review_json_size(coverage_skips)
+        + 4096 + _review_json_size(contract_consumers, sort_keys=True)
+    )
 
     renders: list[tuple[str, str, str]] = []  # (role, prompt, context_access)
     if "monitor" in scheduled_reviewers:
