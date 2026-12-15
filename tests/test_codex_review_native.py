@@ -3,6 +3,7 @@
 MAP_LIVE_CODEX_REVIEW=1 uv run pytest -m slow tests/test_codex_review_native.py -v
 Uses the installed/authenticated Codex CLI and its configured model.
 """
+import itertools
 import json
 import os
 import shutil
@@ -22,6 +23,17 @@ pytestmark = [pytest.mark.slow, pytest.mark.skipif(
 
 @pytest.mark.parametrize("recovery,files", [(False, 62), (True, 1)], ids=["full-62-files", "recovery"])
 def test_native_review_completes_with_host_proofs(tmp_path, monkeypatch, recovery, files):
+    _run_case(tmp_path, monkeypatch, recovery, files, progress=False, collect=True)
+
+
+def run_progress_case(tmp_path, monkeypatch, *, collect: bool):
+    """Use the same installed admission for the offline shape check and opted-in live run."""
+    return _run_case(tmp_path, monkeypatch, False, 82, progress=True, collect=collect)
+
+
+def _run_case(tmp_path, monkeypatch, recovery, files, *, progress, collect):
+    if collect and os.environ.get("MAP_LIVE_CODEX_REVIEW") != "1":
+        raise RuntimeError("Native collection requires MAP_LIVE_CODEX_REVIEW=1")
     monkeypatch.chdir(tmp_path)
     installed = CliRunner().invoke(app, ["init", ".", "--provider", "codex", "--no-git", "--force", "--mcp", "none"])
     assert installed.exit_code == 0, installed.output
@@ -41,20 +53,89 @@ def test_native_review_completes_with_host_proofs(tmp_path, monkeypatch, recover
     (task / "task_plan_feature.md").write_text("Update the constants and verify their exact values.\n")
     # Import only the fresh installed runtime, independent of pytest's shared modules.
     harness = r'''
-import json, subprocess, sys
+import json, os, subprocess, sys, time, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path('.map/scripts').resolve()))
 import map_step_runner as runner
 import codex_review_runner as driver
-recovery = json.loads(sys.argv[1])
+recovery, progress, collect = json.loads(sys.argv[1])
+directory = Path(".map/feature")
+stage = "admission"
+if collect:
+    # Exclude exception text and frame contents, including raw provider responses.
+    def report_failure(kind, error, tb):
+        frame = traceback.extract_tb(tb)[-1]
+        print(json.dumps({"stage": stage, "error": kind.__name__,
+                          "location": f"{Path(frame.filename).name}:{frame.lineno}"}), flush=True)
+    sys.excepthook = report_failure
 command = [sys.executable, '-c', "from pathlib import Path; assert all(p.read_text() == 'VALUE = 2' + chr(10) for p in Path('.').glob('module_*.py'))"]
+if progress:
+    # Vary only the fixture's context size. Leave all execution limits at their defaults.
+    target = runner._review_target({})
+    paths = sorted(target["required_files"])
+    assert paths == [f"module_{index:02d}.py" for index in range(82)]
+    sizes = runner._review_required_bytes(target, paths, {})
+    overhead = runner._review_fixed_overhead_bytes(
+        target, "codex", list(runner.NORMAL_REVIEWERS), "feature", paths, [], {"smoke": command})
+    # Room for 22 equal-size modules per shard, including the real prompt overhead.
+    budget = max(overhead, runner.REVIEW_CONTEXT_RESERVE_BYTES) + sum(sizes[p] for p in paths[:22])
+    os.environ[runner.REVIEW_CONTEXT_BUDGET_ENV] = str(budget)
 admitted = runner.begin_review_run(branch='feature', provider='codex', round_id='native',
     mode='lightweight' if recovery else 'full', required_checks=['smoke'], check_specs={'smoke':command})
 assert admitted['status'] == 'success', admitted
+if progress:
+    row, = runner._read_review_ledger(directory)["convergence"]["rounds"]
+    assert set(row["binding"]["scheduled_reviewers"]) >= set(runner.NORMAL_REVIEWERS)
+    assert len({s["id"] for s in row["shards"]}) == len(row["shards"]) == 4
+    assert all(s["files"] for s in row["shards"])
+    assert sorted(p for shard in row["shards"] for p in shard["files"]) == paths
+stage = "smoke check"
 check = runner.run_test_gate(branch='feature', check_id='smoke')
 assert check['passed'], check
+stage = "review bundle"
 assert runner.create_review_bundle(branch='feature')['status'] == 'success'
 preferences = 'Requested standalone change: set VALUE to 2 in all module_NN.py files. No other behavior is intended.'
+if not collect:
+    # Exercise the installed prompt packer before the live lane spends any quota.
+    bundle = driver.compact_bundle("feature")
+    for shard in row["shards"]:
+        packed = runner.build_review_prompts(branch="feature", review_bundle_text=bundle,
+            review_preferences=preferences, pack_sources=True, role_rubrics=driver.ROLE_RUBRICS, shard=shard["id"])
+        assert packed["status"] == "success", packed
+        expected = {*row["binding"]["scheduled_reviewers"], "complexity_lens"}
+        assert expected <= packed["prompts"].keys()
+        assert all(packed["prompts"][role]["context_transport"]["context_id"] for role in expected)
+    print(json.dumps({"files": len(paths), "shards": len(row["shards"]), "roles": sorted(expected)}))
+    raise SystemExit(0)
+if progress:
+    # Observe both the response and interrupted turn on a disposable thread.
+    # The server may send the completion notification before the RPC response.
+    stage = "native interrupt"
+    client = driver.CodexReviewHost(timeout=60, isolated=True)
+    try:
+        thread = client.start()
+        turn = client.call("turn/start", {"threadId": thread, "environments": [],
+            "input": [{"type": "text", "text": "Synthetic cancellation check. Do not use any tools."}]})
+        identity = turn["turn"]["id"]
+        started = time.monotonic()
+        client.send({"id": -1, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": identity}})
+        accepted = interrupted = False
+        while not (accepted and interrupted):
+            assert time.monotonic() < started + 60
+            event = client.receive(started + 60)
+            if event.get("id") == -1 and "method" not in event:
+                assert "result" in event and "error" not in event
+                accepted = True
+            else:
+                client.handle(event)
+                params = event.get("params", {})
+                if (event.get("method") == "turn/completed" and params.get("threadId") == thread
+                        and params["turn"]["id"] == identity):
+                    assert params["turn"]["status"] == "interrupted"
+                    interrupted = True
+        interrupt_seconds = time.monotonic() - started
+    finally:
+        client.close()
 if recovery:
     original_observe = driver.Delivery.observe
     before = None
@@ -92,9 +173,10 @@ if recovery:
 
     driver.CodexReviewHost = TestHost
     driver.Delivery.observe = interrupt_after_ack
-result = driver.run('feature', timeout=300, review_preferences=preferences)
+stage = "review collection"
+result = driver.run('feature', review_preferences=preferences, **({} if progress else {"timeout": 300}))
 assert result['status'] == 'success', result
-if not recovery:
+if not recovery and not progress:
     # All required readers have real captures. Lose only the advisory lens on resume.
     original_collect = driver._collect_role
     def collect_with_unavailable_lens(branch, round_id, role, *args):
@@ -115,13 +197,14 @@ if recovery:
         assert old['agent_id'] == new['agent_id']
         assert old['offsets']
         assert all(new['offsets'][name] >= offset for name, offset in old['offsets'].items())
+stage = "verdict"
 verdict = runner.write_review_verdict_ledger(current_run=True, branch='feature')
 # Full review has a parent step after collection. If a live reviewer discarded
 # a hypothesis, independently audit it against this fixture's actual Git data.
-directory = Path(".map/feature")
 ledger = runner._read_review_ledger(directory)
 pending = set(ledger.get("candidate_audit", {}).get("pending", []))
 if pending:
+    stage = "candidate audit"
     candidates = [r for r in ledger["discarded_candidates"] if r["id"] in pending]
     bindings = {c["id"]: c["binding"] for c in candidates}
     hypotheses = [{"candidate_id": c["id"], "candidate": c["candidate"]} for c in candidates]
@@ -161,14 +244,30 @@ if pending:
     audit_path.write_text(json.dumps({"schema_version": 1, "audits": audits}))
     verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature", candidate_audit_file=str(audit_path))
 assert verdict['completeness']['status'] == 'COMPLETE', verdict
-assert verdict['code_approval']['approved'] is True, verdict
-if not recovery:
+if not progress:
+    assert verdict['code_approval']['approved'] is True, verdict
+if not recovery and not progress:
     row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
     lens = row["advisory_results"]["default:complexity_lens"]
     assert lens["status"] == "unverified" and lens["reason"] == "test advisory reader unavailable"
     assert Path(lens["last_successful_artifact"]).read_text().strip()
-print(json.dumps({'completeness':verdict['completeness'], 'reviewers':result['reviewers']}))
+if progress:
+    print(json.dumps({"verdict": verdict, "interrupt_seconds": interrupt_seconds}))
 '''
-    result = subprocess.run([sys.executable, "-c", harness, json.dumps(recovery)],
-                            text=True, capture_output=True, timeout=1800, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
+    if collect and progress:
+        print(json.dumps({"synthetic_fixture": str(tmp_path)}), flush=True)
+    result = subprocess.run([sys.executable, "-c", harness, json.dumps([recovery, progress, collect])],
+                            text=True, capture_output=True, timeout=8400 if progress and collect else 1800, check=False)
+    if result.returncode:
+        # Provider errors may contain private content. Keep those out of the acceptance log.
+        if not collect:
+            pytest.fail(result.stderr)
+        diagnostic = next((line for line in result.stdout.splitlines() if line.startswith('{"stage":')), "")
+        pytest.fail(f"Native harness exited with status {result.returncode}. {diagnostic}")
+    if progress:
+        records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        if collect:
+            ticks = [r["recorded_utc"] for r in records if r.get("status") == "progress"]
+            print(json.dumps({"progress_count": len(ticks),
+                              "max_interval_seconds": max((b - a for a, b in itertools.pairwise(ticks)), default=None)}))
+        return records[-1]
