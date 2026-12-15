@@ -425,6 +425,15 @@ REVIEW_LOCKFILE_NAMES = frozenset({
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "Cargo.lock",
     "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "composer.lock", "mix.lock",
 })
+# Subdirectory REVIEW.md files under fixture/mock/snapshot or third-party/vendor trees
+# are skipped automatically without disabling project test policies (test/, tests/, __tests__/).
+REVIEW_EXCLUDED_POLICY_DIR_SEGMENTS = frozenset({
+    "testdata", "fixtures", "__fixtures__", "golden", "corpus", "snapshots", "__snapshots__",
+    "vendor", "third_party", "third-party", "thirdparty", "node_modules", "bower_components",
+    "external", "extern", "deps", "godeps", "pods", "carthage", "site-packages",
+})
+# Combined UTF-8 byte cap across subdirectory REVIEW.md files (root REVIEW.md is separate).
+REVIEW_MAX_SUBDIR_POLICY_BYTES = 150_000
 REVIEW_PROMPT_MIN_BUDGET_TOKENS = 1_024
 REVIEW_PROMPT_BUDGET_ENV = "MAP_REVIEW_PROMPT_BUDGET_TOKENS"
 TOKEN_BUDGET_ARTIFACT_NAME = "token_budget.json"
@@ -9005,6 +9014,7 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
     if inputs is None and (pinned := _REVIEW_PROMPT_POLICY.get()) is not None:
         return pinned
     result: dict[str, Any] = {"status": "unverified", "revision": "", "ref": "", "files": []}
+    skipped: list[dict[str, Any]] = []
     try:
         def resolve(args: list[str]) -> str:
             try:
@@ -9039,7 +9049,25 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
                 continue
             for parent in Path(os.fsdecode(raw)).parents:
                 policies.add((parent / "REVIEW.md").as_posix())
+        review_config = _review_trusted_config({"trusted_policy": result})
+        ignore_patterns = _review_ignore_policy_paths(review_config)
+        max_subdir_bytes = _review_max_subdir_policy_bytes(review_config)
+        subdir_bytes = 0
         for name in sorted(policies, key=lambda item: (item.count("/"), item)):
+            skip_reason = _review_policy_skip_reason(name, ignore_patterns)
+            if skip_reason:
+                entry = _review_git_bytes("ls-tree", "-z", revision, "--", name)
+                if not entry:
+                    continue
+                for record in entry.rstrip(b"\0").split(b"\0"):
+                    if not record:
+                        continue
+                    metadata, actual = record.split(b"\t", 1)
+                    _, kind, _ = metadata.split()
+                    if os.fsdecode(actual) == name and kind == b"blob":
+                        skipped.append({"path": name, "reason": skip_reason})
+                        break
+                continue
             for parent in Path(name).parents:
                 if parent == Path("."):
                     continue
@@ -9056,11 +9084,20 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
             content = _review_git_bytes("cat-file", "blob", oid.decode("ascii"))
             if b"\0" in content:
                 raise ValueError(f"Trusted policy is binary: {name}")
+            text = content.decode("utf-8")
+            if name != "REVIEW.md":
+                if subdir_bytes + len(content) > max_subdir_bytes:
+                    skipped.append({"path": name, "reason": "size_limit_exceeded", "bytes": len(content)})
+                    continue
+                subdir_bytes += len(content)
             result["files"].append({"path": name, "blob": oid.decode("ascii"),
-                                    "content": content.decode("utf-8")})
+                                    "content": text})
         result["status"] = "verified"
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result["reason"] = f"Trusted review policy unverified: {exc}"
+    # Omit empty skipped so trusted_policy matches v4.4.0 (cdf8eed5) across upgrade/rollback.
+    if skipped:
+        result["skipped"] = skipped
     result["hash"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     return result
 
@@ -10162,6 +10199,13 @@ def _review_target_cache_valid(envelope: Any, signature: str) -> bool:
             and isinstance(policy.get("files"), list)
             and all(isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("path", "blob", "content"))
                     for item in policy["files"])
+            and ("skipped" not in policy or (
+                isinstance(policy["skipped"], list)
+                and all(isinstance(item, dict)
+                        and isinstance(item.get("path"), str)
+                        and isinstance(item.get("reason"), str)
+                        and ("bytes" not in item or (type(item["bytes"]) is int and item["bytes"] >= 0))
+                        for item in policy["skipped"])))
             and all(isinstance(shadow.get(key), str) for key in ("mode", "tier"))
             and all(isinstance(shadow.get(key), bool) for key in ("uncertain", "relaxation_authorized"))
             and isinstance(shadow.get("reasons"), list) and all(isinstance(item, str) for item in shadow["reasons"])
@@ -27634,6 +27678,61 @@ def _review_window_config(review_config: dict[str, Any]) -> tuple[int, int]:
 
     return (positive("full_source_max_bytes", REVIEW_SOURCE_FULL_MAX_BYTES),
             positive("hunk_context_lines", REVIEW_HUNK_CONTEXT_LINES))
+
+
+def _review_ignore_policy_paths(review_config: dict[str, Any]) -> list[str]:
+    """Return non-empty glob strings from trusted ``review.ignore_policy_paths``."""
+    raw = review_config.get("ignore_policy_paths")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _review_max_subdir_policy_bytes(review_config: dict[str, Any]) -> int:
+    """Combined UTF-8 byte cap for subdirectory REVIEW.md files (root excluded)."""
+    value = review_config.get("max_subdir_policy_bytes")
+    if isinstance(value, str) and _review_plain_digits(value.strip()):
+        value = int(value.strip())
+    return value if type(value) is int and value > 0 else REVIEW_MAX_SUBDIR_POLICY_BYTES
+
+
+def _review_policy_path_ignored(name: str, patterns: list[str]) -> bool:
+    """Match a candidate policy path against trusted ``review.ignore_policy_paths`` globs.
+
+    Root ``REVIEW.md`` matches only an explicit literal ``REVIEW.md`` or ``/REVIEW.md``
+    entry so broad subdirectory globs (``**``, ``*``, ``**/REVIEW.md``) never disable it.
+    """
+    is_root = name == "REVIEW.md"
+    for raw in patterns:
+        pattern = raw.strip()
+        if not pattern:
+            continue
+        if is_root:
+            if pattern in {"REVIEW.md", "/REVIEW.md"}:
+                return True
+            continue
+        if pattern.endswith("/"):
+            stripped = pattern.rstrip("/")
+            if not stripped:
+                continue
+            normalized = f"{stripped}/**" if "/" in stripped else f"**/{stripped}/**"
+        else:
+            normalized = pattern
+        if _review_gitattr_regex(normalized).fullmatch(name):
+            return True
+    return False
+
+
+def _review_policy_skip_reason(name: str, ignore_patterns: list[str]) -> str:
+    """Return the skip reason for a candidate policy path, or '' when it should load."""
+    if name != "REVIEW.md" and any(
+        segment.lower() in REVIEW_EXCLUDED_POLICY_DIR_SEGMENTS
+        for segment in PurePosixPath(name).parts[:-1]
+    ):
+        return "excluded_directory"
+    if ignore_patterns and _review_policy_path_ignored(name, ignore_patterns):
+        return "ignored_by_trusted_config"
+    return ""
 
 
 _C_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
