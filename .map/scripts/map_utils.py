@@ -210,8 +210,9 @@ REVIEW_RULE_SOURCES = {
 # redefine reviewer instructions. Follow all other local helpers referenced by the builders.
 _REVIEW_INPUT_APIS = {
     "_read_json_file", "_review_admitted_binding", "_review_attribution_artifact", "_review_compact_bundle",
-    "_review_diff_resource", "_review_git_optional", "_review_prompt_budget_tokens", "_review_shard_gate",
-    "_review_transport_active", "_review_trusted_policy", "_resolve_review_base", "_scoped_review_diff",
+    "_review_diff_resource", "_review_git_optional", "_review_hot_scope_pitfalls", "_review_prompt_budget_tokens",
+    "_review_shard_gate", "_review_transport_active", "_review_trusted_policy", "_resolve_review_base",
+    "_scoped_review_diff",
 }
 
 
