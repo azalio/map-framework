@@ -252,6 +252,18 @@ def _review_prompt_entries(function: ast.FunctionDef, *, returns_entry: bool = F
 
 def _codex_review_setup(function: ast.FunctionDef) -> list[ast.AST]:
     """The driver prepares a round's prompts and roster before starting its retry loop."""
+    class TransportBounds(ast.NodeTransformer):
+        def visit_With(self, node: ast.With) -> ast.AST:
+            # Keep each statement that prepares the prompt exactly as admitted.
+            # Only the single-statement deadline wrapper is transport bookkeeping.
+            match node:
+                case ast.With(items=[ast.withitem(context_expr=ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="supervisor"), attr="work"),
+                    args=[ast.Name(id="budget"), ast.Constant(value="preferences" | "bundle" | "prompts")],
+                    keywords=[]), optional_vars=None)], body=[statement]):
+                    return statement
+            return node
+
     for block in function.body:
         if not isinstance(block, ast.With):
             continue
@@ -264,7 +276,8 @@ def _codex_review_setup(function: ast.FunctionDef) -> list[ast.AST]:
                 setup.append(statement)
                 if isinstance(statement, ast.Assign) and any(
                         isinstance(target, ast.Name) and target.id == "pending" for target in statement.targets):
-                    return setup
+                    bounds = TransportBounds()
+                    return [bounds.visit(item) for item in setup]
     # A different driver layout needs a new comparison before any of it can be treated as transport.
     return list(function.body)
 

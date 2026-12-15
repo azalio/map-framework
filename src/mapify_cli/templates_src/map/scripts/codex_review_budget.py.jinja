@@ -46,6 +46,7 @@ class BudgetExpired(RuntimeError):
 
     def __init__(self, reasons: tuple[str, ...]) -> None:
         self.reasons = reasons
+        self.cleanup = "pending"
         super().__init__("Review timeout: " + ", ".join(reasons))
 
 
@@ -70,6 +71,7 @@ class Budget:
         self.overall = 0.0
         self.operation: str | None = None
         self._operation_start = 0.0
+        self._startup: float | None = None
         self._last = self.clock()
 
     @property
@@ -110,13 +112,14 @@ class Budget:
                             inactivity=self.limits.inactivity - job.inactivity)
         if self.operation is not None:
             balances["host"] = self.limits.host - (self._last - self._operation_start)
+        if self._startup is not None:
+            balances["host"] = self.limits.host - (self._last - self._startup)
         return balances
 
     def remaining(self) -> dict[str, float]:
         return {key: max(0.0, left) for key, left in self._balances().items()}
 
-    def allowance(self, legacy_deadline: float | None = None) -> float:
-        """Return seconds until first expiry, retaining all reasons tied at that time."""
+    def _next_expiry(self, legacy_deadline: float | None) -> tuple[float, tuple[str, ...]]:
         balances = self._balances()
         job = self.job
         if job is not None and self.limits.mode == "progress":
@@ -126,14 +129,23 @@ class Budget:
         if legacy_deadline is not None:
             balances["legacy"] = legacy_deadline - self._last
         first = min(balances.values())
+        reasons = tuple(name for name, left in balances.items() if left == first)
         if first <= 0:
-            raise BudgetExpired(tuple(name for name, left in balances.items() if left == first))
-        return first
+            raise BudgetExpired(reasons)
+        return first, reasons
+
+    def allowance(self, legacy_deadline: float | None = None) -> float:
+        """Return seconds until first expiry, retaining all reasons tied at that time."""
+        return self._next_expiry(legacy_deadline)[0]
+
+    def deadline(self, legacy_deadline: float | None = None) -> tuple[float, tuple[str, ...]]:
+        """Arm an independent timer from exactly the same sample as its cause."""
+        left, reasons = self._next_expiry(legacy_deadline)
+        return self._last + left, reasons
 
     def check(self, legacy_deadline: float | None = None) -> float:
         """Return an absolute monotonic deadline from the same clock sample."""
-        left = self.allowance(legacy_deadline)
-        return self._last + left
+        return self.deadline(legacy_deadline)[0]
 
     def progress(self, *, finalized: bool = False) -> None:
         """Call only after independently establishing a fresh collection advance."""
@@ -145,6 +157,17 @@ class Budget:
             job.phase = "review"
         job.inactivity = 0.0
         job.last_progress_utc = time.time()
+
+    @contextmanager
+    def startup(self) -> Iterator[None]:
+        """Bound the whole handshake without excluding RPC waits from idle."""
+        self.check()
+        self._startup = self._last
+        try:
+            yield
+            self.check()
+        finally:
+            self._startup = None
 
     @contextmanager
     def host_work(self, name: str) -> Iterator[float]:

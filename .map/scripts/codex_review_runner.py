@@ -37,6 +37,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import codex_review_supervisor as supervisor
 import map_step_runner as runner
 from codex_review_budget import Budget, BudgetExpired, Limits
 from codex_review_host import (
@@ -355,17 +356,14 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
         identity = host.start()
     # Do not displace the active session before its replacement proves isolation.
     proof = host.probe(context_id)
-    state = require_success(runner.bind_review_context(role, context_id, identity, row["round_id"],
-                                                      ordering=ordering, branch=branch))
-    require_success(runner._record_codex_host_capability(state["session_id"], proof, row["round_id"], branch=branch))
-    delivery = Delivery(
-        branch,
-        row["round_id"],
-        state,
-        getattr(host, "budget", None),
-        timeout_seconds=getattr(host, "timeout", None),
-        started_monotonic=getattr(host, "started_at", None),
-    )
+    budget = getattr(host, "budget", None)
+    with supervisor.work(budget, "bind"):
+        state = require_success(runner.bind_review_context(role, context_id, identity, row["round_id"],
+                                                          ordering=ordering, branch=branch))
+        require_success(runner._record_codex_host_capability(state["session_id"], proof, row["round_id"], branch=branch))
+        delivery = Delivery(branch, row["round_id"], state, budget,
+                            timeout_seconds=getattr(host, "timeout", None),
+                            started_monotonic=getattr(host, "started_at", None))
     host.on_tool, host.on_event = delivery.respond, delivery.observe
     message = str(entry["prompt"]).split("\n\nPARENT-SERVED IMMUTABLE REVIEW CONTEXT", 1)[0]
     message += f"\nReviewer role: {role}. Context ID: {context_id}." + GUIDANCE
@@ -391,7 +389,8 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
     while True:
         before = delivery.transfers
         response = host.turn(message)
-        state = delivery.refresh()
+        with supervisor.work(budget, "context_status"):
+            state = delivery.refresh()
         if state["status"] != "context_ready":
             no_progress = no_progress + 1 if delivery.transfers == before else 0
             if no_progress > 1:
@@ -401,7 +400,8 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
         if role == "complexity_lens":
             if response.strip() and delivery.finalization_token == state["finalization_token"]:
                 path = delivery.directory / "review.txt"
-                runner._write_text_file(path, response)
+                with supervisor.work(budget, "advisory_capture"):
+                    runner._write_text_file(path, response)
                 return {"status": "success", "reviewer": role, "artifact": str(path)}
             if finalization_sent:
                 raise ReaderUnavailable("Advisory lens did not finalize after completed delivery")
@@ -423,13 +423,15 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
                 continue  # Initial post-delivery request is not a malformed-final retry.
         else:
             # Every reviewer kind, hunters included, has its own schema; the gate checks the paraphrase too.
-            checked = runner.detect_truncated_agent_output(response, agent_kind="review-monitor" if role == "monitor" else role)
-            receipt_errors = runner._review_coverage_receipt_errors(envelope.get("receipt"))
+            with supervisor.work(budget, "validate_report"):
+                checked = runner.detect_truncated_agent_output(response, agent_kind="review-monitor" if role == "monitor" else role)
+                receipt_errors = runner._review_coverage_receipt_errors(envelope.get("receipt"))
             if receipt_errors:
                 message = "Correct the coverage receipt (all four arrays must contain strings): " + json.dumps(receipt_errors)
             elif checked.get("truncated") is False:
-                captured = runner.capture_review_output(role, response, row["round_id"], ordering=ordering,
-                                                        branch=branch, shard=shard)
+                with supervisor.work(budget, "capture"):
+                    captured = runner.capture_review_output(role, response, row["round_id"], ordering=ordering,
+                                                            branch=branch, shard=shard)
                 if captured.get("status") == "success":
                     return {**captured, "output": response, "thread_id": identity, "chunks": delivery.transfers}
                 message = "Correct the final envelope: " + json.dumps(captured)
@@ -446,7 +448,8 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
     directory = runner._review_branch_dir(branch)
     key = runner._review_session_key(ordering or "default", role, shard)
     def current_round() -> dict[str, Any]:
-        row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
+        with supervisor.work(budget, "check_round"):
+            row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
         if row["round_id"] != round_id or runner._review_round_terminal(row):
             raise HostError("The admitted review round is no longer active")
         return row
@@ -459,15 +462,17 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
     role_started = time.monotonic()
     while True:
         budget.check()
-        previous, saved = _saved_review(branch, row, entry["context_transport"]["context_id"],
-                                       role, ordering, shard, candidate_recheck)
+        with supervisor.work(budget, "validate_capture"):
+            previous, saved = _saved_review(branch, row, entry["context_transport"]["context_id"],
+                                           role, ordering, shard, candidate_recheck)
         if saved is not None:
             return saved
         host = None
         try:
             # Startup and retries can spend only the balance left after setup and prior jobs.
             startup = min(budget.allowance(), budget.limits.timeout or budget.limits.host)
-            host = CodexReviewHost(timeout=startup, isolated=isolated)
+            with budget.startup():
+                host = CodexReviewHost(timeout=startup, isolated=isolated)
             host.budget = budget
             # The constructor also stores its timeout for future RPCs and turns.
             # Waiting for the reader does not consume a host-operation allowance.
@@ -533,18 +538,23 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
     budget = Budget(limits)
     branch = runner._sanitize_branch(branch) if branch else runner.get_branch_name()
     directory = runner._review_branch_dir(branch)
-    binding = runner._review_admitted_binding(branch)
-    if binding.get("provider") != "codex":
+    if not directory.is_dir():
         raise HostError("Admit a Codex review before starting the Codex runner")
-    with (directory / ".codex-review-driver.lock").open("a") as lock:
+    with ((directory / ".codex-review-driver.lock").open("a") as lock,
+          supervisor.supervising(budget, directory, lock.fileno()) as control):
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise HostError("Another Codex review driver owns this admitted run") from exc
-        ledger = runner._read_review_ledger(directory)
-        row = ledger["convergence"]["rounds"][-1]
-        if runner._review_round_terminal(row):
-            raise HostError("Review round is terminal; do not dispatch new readers")
+        with supervisor.work(budget, "admission"):
+            binding = runner._review_admitted_binding(branch)
+            if binding.get("provider") != "codex":
+                raise HostError("Admit a Codex review before starting the Codex runner")
+            ledger = runner._read_review_ledger(directory)
+            row = ledger["convergence"]["rounds"][-1]
+            control.round_id = row["round_id"]
+            if runner._review_round_terminal(row):
+                raise HostError("Review round is terminal; do not dispatch new readers")
         selected = []
         registry = {item["id"]: item for item in ledger.get("discarded_candidates", [])}
         for identifier in dict.fromkeys(recheck_candidates or []):
@@ -562,18 +572,21 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
         normal = "monitor" in binding["scheduled_reviewers"]
         if not normal and review_preferences:
             raise HostError("--review-preferences is supported only for normal reviews")
-        bound_preferences: str = require_success(runner._bind_codex_review_preferences(
-            review_preferences, row["round_id"], branch=branch))["review_preferences"]
-        bundle = compact_bundle(branch)
+        with supervisor.work(budget, "preferences"):
+            bound_preferences: str = require_success(runner._bind_codex_review_preferences(
+                review_preferences, row["round_id"], branch=branch))["review_preferences"]
+        with supervisor.work(budget, "bundle"):
+            bundle = compact_bundle(branch)
         shard_ids = [item["id"] for item in row.get("shards", [])] or [""]
 
         def build(shard: str) -> dict[str, Any]:
-            return require_success(runner.build_review_prompts(branch=branch, review_bundle_text=bundle,
-                                   review_preferences=bound_preferences, pack_sources=True, role_rubrics=ROLE_RUBRICS,
-                                   shard=shard) if normal else
-                                   runner.build_adversarial_review_prompts(branch=branch,
-                                       reviewers=binding["scheduled_reviewers"], repo_context_text=bundle,
-                                       pack_sources=True, shard=shard))
+            with supervisor.work(budget, "prompts"):
+                return require_success(runner.build_review_prompts(branch=branch, review_bundle_text=bundle,
+                                       review_preferences=bound_preferences, pack_sources=True, role_rubrics=ROLE_RUBRICS,
+                                       shard=shard) if normal else
+                                       runner.build_adversarial_review_prompts(branch=branch,
+                                           reviewers=binding["scheduled_reviewers"], repo_context_text=bundle,
+                                           pack_sources=True, shard=shard))
 
         # Intent: prompts and contexts are per shard, built once and reused by every ordering.
         built_by_shard = {shard: build(shard) for shard in shard_ids}
@@ -612,7 +625,8 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                 finally:
                     budget.select(None)
                 if role == "complexity_lens":
-                    require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
+                    with supervisor.work(budget, "record_lens"):
+                        require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
                 results.append({key: value for key, value in result.items() if key != "output"}
                                | ({"shard": shard} if shard else {}))
                 if not normal:
@@ -627,8 +641,9 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                                 aggregate["reviewer_status"][name] = {"status": "not_run", "error": entry["reason"]}
                                 aggregate["summary"]["per_reviewer_counts"][name] = 0
                                 aggregate["summary"]["all_clear_by_reviewer"][name] = None
-                        require_success(runner.capture_review_output("adversarial", json.dumps(aggregate), row["round_id"],
-                                                                    ordering=ordering, branch=branch, shard=shard))
+                        with supervisor.work(budget, "capture_adversarial"):
+                            require_success(runner.capture_review_output("adversarial", json.dumps(aggregate), row["round_id"],
+                                                                        ordering=ordering, branch=branch, shard=shard))
                         del groups[ordering, shard]
             if deferred:
                 if len(deferred) < len(pending):

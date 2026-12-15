@@ -1,0 +1,354 @@
+"""Bound synchronous driver work and supervise native reader groups on POSIX.
+
+The private owner holds a duplicate of the driver lease and the native input.
+Its control socket carries only deadlines, identities and cleanup commands.
+EOF means the worker disappeared. Never recover a group from a persisted PID.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+from codex_review_budget import Budget, BudgetExpired
+from review_check_supervisor import _live_group, _write
+
+CLEANUP_SECONDS = 5.0
+_ACTIVE: ContextVar[Driver | None] = ContextVar("codex_review_driver", default=None)
+
+
+class Driver:
+    def __init__(self, budget: Budget, directory: Path, lease: int):
+        self.budget = budget
+        self.checkpoint = directory.resolve() / "codex-review-supervisor.json"
+        self.lease = lease
+        self.reader: Reader | None = None
+        self.round_id = ""
+        self.turn: dict[str, str] = {}
+        self.cleanup = "complete"
+        self.timeout: dict[str, Any] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        budget = self.budget
+        job = budget.job
+        return {"round_id": self.round_id, "job": budget.key, "operation": budget.operation,
+                "phase": job.phase if job else None, "overall": budget.overall,
+                "phase_elapsed": getattr(job, job.phase) if job else None}
+
+    def watch(self, legacy: float | None = None) -> float:
+        deadline, reasons = self.budget.deadline(legacy)
+        if self.reader is not None:
+            self.reader.update({"deadline": deadline, "reasons": reasons, "turn": self.turn,
+                                "snapshot": self.snapshot()})
+        return deadline
+
+
+def current() -> Driver | None:
+    return _ACTIVE.get()
+
+
+@contextmanager
+def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]:
+    if threading.current_thread() is not threading.main_thread():
+        raise ValueError("Run the Codex review driver on the main thread for bounded host operations")
+    driver = Driver(budget, directory, lease)
+    token = _ACTIVE.set(driver)
+    try:
+        yield driver
+    except BudgetExpired as exc:
+        if driver.timeout is None:
+            # A local timeout before startup has no native work to reap.
+            record = _pending(driver.snapshot(), list(exc.reasons))
+            driver.timeout = record
+            published = threading.Event()
+
+            lease_copy = os.dup(lease)
+
+            def publish() -> None:
+                try:
+                    _persist(driver.checkpoint, {**record, "cleanup": "complete"})
+                    published.set()
+                finally:
+                    os.close(lease_copy)
+
+            writer = threading.Thread(target=publish, daemon=True)
+            writer.start()
+            if not published.wait(CLEANUP_SECONDS):
+                driver.cleanup = "blocked"
+        exc.cleanup = driver.cleanup
+        raise
+    finally:
+        _ACTIVE.reset(token)
+
+
+@contextmanager
+def work(budget: Budget | None, name: str, legacy: float | None = None) -> Iterator[None]:
+    """Suspend idle only during a named operation. Nested calls share one timer."""
+    if budget is None or budget.operation is not None:
+        if budget is not None:
+            budget.check(legacy)
+        yield
+        return
+    driver = current()
+    with budget.host_work(name):
+        if driver is None:
+            yield
+            return
+        finish = driver.watch(legacy)
+        with _timer(finish, legacy):
+            yield
+            budget.check(legacy)
+    driver.watch(legacy)
+
+
+@contextmanager
+def _timer(finish: float, legacy: float | None) -> Iterator[None]:
+    # A raising signal handler interrupts even a blocking flock or pipe write.
+    # Preserve a caller's earlier alarm, including an embedding test deadline.
+    prior = signal.getsignal(signal.SIGALRM)
+    prior_left, repeat = signal.getitimer(signal.ITIMER_REAL)
+    previous = time.monotonic() + prior_left if prior_left else float("inf")
+
+    def arm() -> None:
+        delay = min(finish, previous) - time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, max(.000001, min(delay, 1e9)))
+
+    def expire(signum: int, frame: Any) -> None:
+        nonlocal previous
+        now = time.monotonic()
+        if now >= finish:
+            driver = current()
+            if driver:
+                driver.budget.check(legacy)
+        if now < previous:
+            arm()
+            return
+        if repeat:
+            previous += (1 + int((now - previous) / repeat)) * repeat
+        else:
+            previous = float("inf")
+        # A caller's earlier handler may return, raise, or itself block.
+        # Keep the host deadline armed while it runs.
+        arm()
+        if callable(prior):
+            prior(signum, frame)
+        elif prior == signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+
+    signal.signal(signal.SIGALRM, expire)
+    try:
+        arm()
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prior)
+        if previous != float("inf"):
+            signal.setitimer(signal.ITIMER_REAL, max(.000001, previous - time.monotonic()), repeat)
+
+
+class Reader:
+    """The driver owns these pipe ends. The detached owner alone signals the group."""
+
+    def __init__(self, driver: Driver, argv: list[str], cwd: Path, stderr: Any):
+        _live_group(-1)  # Check inspection under the startup timer before launching any reader.
+        self.driver = driver
+        self.stopped = False
+        self.control, endpoint = socket.socketpair()
+        self.control.settimeout(1)
+        incoming, outgoing = socket.socketpair()
+        # Retain a read end in the owner so an interrupt reply can still be
+        # written after driver death, before group quiescence is verified.
+        read_fd, write_fd = os.pipe()
+        self.stdout = os.fdopen(read_fd, "rb")
+        with endpoint, incoming, outgoing, os.fdopen(write_fd, "wb") as output:
+            self.stdin = outgoing.dup()
+            fds = (endpoint.fileno(), outgoing.fileno(), driver.lease)
+            self.owner = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), str(driver.checkpoint),
+                 *map(str, fds), *argv], cwd=cwd, pass_fds=(*fds, read_fd), start_new_session=True,
+                stdin=incoming.fileno(), stdout=output, stderr=stderr)
+        driver.reader = self
+        driver.turn = {}
+        driver.watch()
+
+    def update(self, message: dict[str, Any]) -> None:
+        if not self.stopped:
+            try:
+                self.control.sendall((json.dumps(message) + "\n").encode())
+            except OSError as exc:
+                self.driver.budget.check()
+                raise ValueError("Lost the Codex review process owner") from exc
+
+    def kill(self) -> None:
+        # Preserve the native disconnect/recovery interface without killing its owner.
+        self.update({"stop": True})
+        self.stopped = True
+
+    def wait(self, timeout: float) -> int:
+        return self.owner.wait(timeout=timeout)
+
+    def close(self, error: BaseException | None) -> None:
+        driver = self.driver
+        driver.reader = None
+        reasons = list(error.reasons) if isinstance(error, BudgetExpired) else []
+        if reasons:
+            driver.timeout = _pending(driver.snapshot(), reasons)
+        limit = time.monotonic() + CLEANUP_SECONDS
+        if not self.stopped:
+            with suppress(OSError):
+                self.control.sendall((json.dumps({"stop": True, "reasons": reasons}) + "\n").encode())
+        self.control.close()
+        try:
+            status = self.wait(max(0, limit - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            status = -1
+        if status == 2:
+            if not reasons:
+                raise ValueError("Codex reader startup failed. Check process inspection and the native executable")
+        elif status != 0:
+            driver.cleanup = "blocked"
+            if not reasons:
+                driver.timeout = _pending(driver.snapshot(), ["cleanup"])
+                raise BudgetExpired(("cleanup",))
+
+
+def _pending(snapshot: dict[str, Any], reasons: list[str]) -> dict[str, Any]:
+    return {**snapshot, "reason": reasons[0], "reasons": reasons, "collection_status": "pending",
+            "cleanup": "pending", "recorded_utc": time.time()}
+
+
+def _persist(path: Path, record: dict[str, Any]) -> None:
+    while True:
+        try:
+            _write(path, record)
+            return
+        except OSError:
+            time.sleep(.1)
+
+
+def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[str]) -> None:
+    # The inherited lease stays open for this entire process. No reader inherits it.
+    child = None
+    state: dict[str, Any] = {}
+    reasons = ["interrupted"]
+    try:
+        buffer = b""
+        while True:
+            left = state.get("deadline", time.monotonic() + CLEANUP_SECONDS) - time.monotonic()
+            if left <= 0:
+                reasons = state["reasons"]
+                break
+            if b"\n" not in buffer:
+                control.settimeout(min(left, 1e8))
+                data = control.recv(65536)
+                if not data:
+                    break
+                buffer += data
+                continue
+            line, buffer = buffer.split(b"\n", 1)
+            update = json.loads(line)
+            if update.get("stop"):
+                reasons = update.get("reasons", [])
+                break
+            state = update
+            if child is None:
+                if time.monotonic() >= state["deadline"]:
+                    reasons = state["reasons"]
+                    break
+                child = subprocess.Popen(argv, start_new_session=True)
+                os.close(0)
+                os.close(1)
+    except TimeoutError:
+        reasons = state.get("reasons", reasons)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if child is None:
+            reasons = ["startup"]
+            raise SystemExit(2) from None
+    finally:
+        if child is not None:
+            _cleanup(path, child, writer, state, reasons)
+        elif reasons:
+            _persist(path, {**_pending(state.get("snapshot", {}), reasons), "cleanup": "complete"})
+
+
+def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,
+             state: dict[str, Any], reasons: list[str]) -> None:
+    # The writer may stall in fsync. Keep the timer and process owner independent.
+    updates: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
+
+    def publish() -> None:
+        while (item := updates.get()) is not None:
+            _persist(path, item)
+
+    thread = threading.Thread(target=publish)
+    with suppress(RuntimeError):
+        thread.start()  # If resources are exhausted, prioritize terminating owned work.
+    pending = _pending(state.get("snapshot", {}), reasons or ["cleanup"])
+    if reasons:
+        updates.put(pending)
+        if state.get("turn"):
+            message = {"id": -1, "method": "turn/interrupt", "params": state["turn"]}
+            with suppress(OSError):
+                writer.send((json.dumps(message) + "\n").encode(), socket.MSG_DONTWAIT)
+                time.sleep(.1)
+    # Keep the group leader unreaped until inspection proves no live members.
+    # After the caller's single cleanup allowance expires, continue owning it.
+    blocked = False
+    limit = time.monotonic() + 1
+    while True:
+        try:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(child.pid, signal.SIGKILL)
+            if not _live_group(child.pid):
+                break
+            if not blocked and time.monotonic() >= limit:
+                blocked = True
+                updates.put({**pending, "cleanup": "blocked"})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if not blocked:
+                blocked = True
+                updates.put({**pending, "cleanup": "blocked"})
+        time.sleep(.05)
+    child.wait()
+    if reasons or blocked:
+        updates.put({**pending, "cleanup": "complete"})
+    updates.put(None)
+    if thread.ident is None:
+        publish()
+    else:
+        thread.join()
+
+
+def catalog(driver: Driver, argv: list[str], cwd: Path) -> bytes:
+    # Capture inside the owned group so exit failure cannot pass as a valid
+    # catalog, even if a descendant holds the command's stdout open.
+    command = [sys.executable, str(Path(__file__).resolve()), "catalog", *argv]
+    reader = Reader(driver, command, cwd, subprocess.DEVNULL)
+    with reader.stdin, reader.stdout:
+        try:
+            contents = reader.stdout.read()
+            driver.budget.check()
+            return contents
+        finally:
+            reader.close(sys.exc_info()[1])
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "catalog":
+        result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        sys.stdout.buffer.write(result.stdout)
+        raise SystemExit(0)
+    _own(Path(sys.argv[1]), socket.socket(fileno=int(sys.argv[2])),
+         socket.socket(fileno=int(sys.argv[3])), sys.argv[5:])
