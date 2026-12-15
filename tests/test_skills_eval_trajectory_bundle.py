@@ -150,3 +150,51 @@ def test_collect_bundle_ignores_invalid_json(tmp_path):
     )
     # Invalid file is simply absent — never an error.
     assert "step_state" not in b.map_artifacts
+
+
+def test_collect_bundle_loads_environment_issues_artifact(tmp_path):
+    branch_dir = tmp_path / ".map" / "main"
+    branch_dir.mkdir(parents=True)
+    (branch_dir / "environment-issues.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "branch": "main",
+                "updated_at": "2026-12-15T10:00:00Z",
+                "issues": [
+                    {
+                        "issue_id": "env-abc123",
+                        "category": "missing_tool",
+                        "component": "jq",
+                        "summary": "jq not found in PATH",
+                        "normalized_summary": "jq not found in path",
+                        "count": 2,
+                        "first_seen_at": "2026-12-15T09:59:00Z",
+                        "last_seen_at": "2026-12-15T10:00:00Z",
+                        "phase": "map-efficient",
+                        "subtask_id": "ST-001",
+                        "phases": ["map-efficient"],
+                        "subtask_ids": ["ST-001"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    b = bundle_mod.collect_bundle(
+        tmp_path,
+        fixture="fx",
+        scenario="s",
+        branch="main",
+        collected_at="ts",
+        final_response="r",
+        scope=_scope(),
+        verification=_verification(),
+    )
+    assert "environment_issues" in b.map_artifacts
+    assert len(b.environment_issues) == 1
+    assert b.environment_issues[0]["category"] == "missing_tool"
+    assert b.environment_issues[0]["component"] == "jq"
+    assert b.environment_issues[0]["count"] == 2
+    assert b.resiliency_signals["environment_issues"]["unique_issue_count"] == 1
+    assert b.resiliency_signals["environment_issues"]["total_report_count"] == 2

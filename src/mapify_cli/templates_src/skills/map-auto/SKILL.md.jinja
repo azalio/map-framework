@@ -84,6 +84,20 @@ python3 .map/scripts/map_step_runner.py record_auto_phase "<phase>" "<status>" \
 
 **At most one re-entry per phase (HC-2):** `record_auto_phase` mechanically enforces this -- the first record of a phase name is `attempt: 1`, a re-entry is `attempt: 2`, and a third call for the SAME phase name is refused and force-aborts the chain (`chain_status: "aborted"`). Before spending the single permitted re-entry, inspect ground truth -- `git status`/`git diff` and the phase's own `step_state.json` (or equivalent phase artifacts, test output, Monitor verdict) -- to confirm the phase genuinely needs a fresh attempt rather than a partial success being misread as a failure. A second failure of the same phase means STOP and hand off to `<% cmd %>map-resume` -- never attempt a third call for that phase. A chain already `chain_status: "aborted"` or `"blocked"` refuses every further `record_auto_phase` call regardless of phase name; a new `route_task` call is the ONLY legitimate way to continue.
 
+## Environment and Harness Failures
+
+When an unattended run fails because of a missing CLI tool, broken credentials or network/proxy, a missing or corrupt fixture/input, or a defect in `.map/scripts/`, record the failure via `report_environment_issue` before spending retries or stopping the chain:
+
+```bash
+python3 .map/scripts/map_step_runner.py report_environment_issue \
+  --category "<missing_tool|broken_credential_or_network|missing_or_corrupt_input|harness_tool_defect>" \
+  --component "<tool or component>" \
+  --summary "<single-line symptom without secrets>" \
+  --phase "<phase>"
+```
+
+Never pass secret values, API keys, Bearer tokens, `KEY=VALUE` env dumps, or raw multiline file contents -- the runner rejects unsafe payloads before writing to disk. Every accepted call writes/deduplicates `.map/<branch>/environment-issues.json` and returns a fixed non-blocking confirmation stating that no interactive operator reply will arrive during this unattended run. When `record_auto_phase` stops the chain (`aborted` or terminal `completed`), it attaches a non-secret `environment_issues` reference in `auto-route.json` and `artifact_manifest.json`.
+
 ## Chain
 
 Once routed, drive the selected chain by invoking the existing slash workflows exactly as written, one after another in the same session:

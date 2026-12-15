@@ -1103,3 +1103,19 @@ printf '%s' "$ACTOR_OUTPUT" | jq '.benchmark // {}' | python3 .map/scripts/map_o
 ```
 
 Forward the returned `benchmark` to Monitor. Check that the workload, expected result and observations match the project benchmark. At step 2.4 the orchestrator confirms a speedup when both versions return the expected result without errors and every candidate sample is faster than every baseline sample. The report retains the original measurements on a mismatch, a stale attempt or overlapping times. Step 2.4 stays open until the speedup is confirmed. Other Monitor checks still apply.
+
+## Environment Issue Reporting
+
+When an autonomous phase or Actor subtask hits an environment or harness failure outside product code, record it before retrying or stopping:
+
+```bash
+python3 .map/scripts/map_step_runner.py report_environment_issue \
+  --category "<missing_tool|broken_credential_or_network|missing_or_corrupt_input|harness_tool_defect>" \
+  --component "<tool or component>" \
+  --summary "<short single-line symptom without secrets>" \
+  --phase "<phase>" --subtask-id "$SUBTASK_ID"
+```
+
+- **Secret and dump protection:** Never pass API keys, Bearer/OAuth tokens, PEM blocks, `KEY=VALUE` environment dumps, or raw multiline file contents. The runner rejects unsafe payloads before touching `.map/<branch>/environment-issues.json`.
+- **Deduplication and non-blocking confirmation:** Repeated reports with the same `(category, component, normalized_summary)` increment `count` in `.map/<branch>/environment-issues.json`. Every call returns the same fixed non-blocking confirmation stating that no interactive operator reply will arrive during this unattended run.
+- **Health report integration:** `write_run_health_report` summarizes `.map/<branch>/environment-issues.json` under `resiliency_signals.environment_issues`, and `record_auto_phase` attaches a compact `environment_issues` reference when the autopilot chain stops.

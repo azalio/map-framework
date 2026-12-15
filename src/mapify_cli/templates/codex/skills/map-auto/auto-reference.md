@@ -4,19 +4,23 @@ This file holds low-frequency `$map-auto` details so `SKILL.md` stays focused on
 
 ## CLI Reference
 
-Three runner subcommands back the whole autopilot; `SKILL.md` calls them in order (`route_task` once, then `auto_decide_holds` / `record_auto_phase` per chained phase). No other subcommand drives the chain.
+Four runner subcommands support the autopilot; `SKILL.md` drives the route -> holds -> phase-ledger loop with the first three, and `report_environment_issue` records out-of-band environment or harness defects.
 
 ```bash
 python3 .map/scripts/map_step_runner.py route_task <task> [--low-risk-scope FILES LINES] [--branch B] [--dry-run]
 python3 .map/scripts/map_step_runner.py auto_decide_holds [--branch B]
 python3 .map/scripts/map_step_runner.py record_auto_phase <phase> <status> [--branch B] \
   [--evidence-refs a,b,c] [--reason "..."]
+python3 .map/scripts/map_step_runner.py report_environment_issue \
+  --category <missing_tool|broken_credential_or_network|missing_or_corrupt_input|harness_tool_defect> \
+  --component "<component>" --summary "<symptom>" [--phase "<phase>"] [--subtask-id "<ST-NNN>"] [--branch B]
 ```
 
 - `route_task <task>` -- `<task>` is the free-text task description (quote it). `--branch` defaults to the current branch. `--dry-run` recommends a route without marking the chain `in_progress` (see Dry-run usage below).
 - `--low-risk-scope FILES LINES` supplies two nonnegative estimates for a low-risk task. Include tests. Existing work and recorded workflow recommendations take precedence. With automatic scaling enabled, a fresh task within both trivial limits can use `map-fast`. Omit the flag for uncertain or risky work.
 - `auto_decide_holds` -- no positional arguments; only `--branch` (defaults to current branch).
 - `record_auto_phase <phase> <status>` -- `<phase>` is the workflow name (`map-resume`, `map-fast`, `map-plan`, `map-efficient`, `map-check`, `map-review`); `<status>` is the phase's own outcome word (`completed`, `failed`, `aborted`, or any other phase-specific status, which leaves `chain_status` at `in_progress`). A `completed` status closes the chain (`chain_status: "completed"`) only on the LAST phase of the selected route -- `map-review` for multi-phase `map-plan`/`map-efficient` routes, or the single phase of `map-resume`/`map-check`/`map-fast`; a `completed` intermediate phase keeps the chain `in_progress`. `--evidence-refs` takes a comma-separated list of ids (auto-approved hold ids from the surrounding `auto_decide_holds` calls); `--reason` is a free-text note stored on the ledger entry.
+- `report_environment_issue` -- records a single-line, secret-free symptom to `.map/<branch>/environment-issues.json`, deduplicates repeats by `(category, component, normalized_summary)` with `count`, and returns a fixed non-blocking confirmation (no interactive reply arrives during an unattended run). Rejects suspected secrets (API keys, Bearer/OAuth tokens, PEM blocks, `KEY=VALUE` env dumps) and raw multiline file dumps before writing to disk. When `record_auto_phase` stops the chain, it attaches a compact `environment_issues` reference in `auto-route.json` and `artifact_manifest.json`.
 
 ## Chain Walkthrough Example
 
@@ -55,6 +59,7 @@ The run ends there: a committed feature branch, `phases[]` in `auto-route.json` 
 | `goal_mismatch` | `check_plan_resume` reports the branch already hosts a plan for a DIFFERENT goal | `route_task` refuses to route: `status: "blocked"`, `chain_status: "blocked"`, `block_reason` names the mismatch. The prior spec/task_plan/blueprint artifacts are left untouched -- resolving the mismatch (archive, rename, or confirm intent) is the operator's call. |
 | In-progress re-route | `route_task` called while the branch's `auto-route.json` already has `chain_status: "in_progress"` | The runner returns `refused` and a recovery command. It leaves the running chain unchanged. |
 | `blueprint_unavailable` | `step_state.json` exists but `blueprint.json`'s subtask-id universe can't be read | Routes to `map-resume` rather than guessing "complete" -- recorded as `evidence: [{"signal": "step_state.json", "value": "blueprint_unavailable", ...}]`. |
+| Environment / harness failure | Missing CLI tool, broken credentials/proxy, corrupt fixture, or `.map/scripts/` defect during an unattended run | Call `report_environment_issue` with one of the 4 structured categories and a short single-line summary (never pass secrets, env dumps, or multiline file contents). Continue only with unaffected work or stop and record the phase outcome via `record_auto_phase`, which links `.map/<branch>/environment-issues.json`. |
 
 ## Recovery Procedures
 
@@ -80,3 +85,4 @@ python3 .map/scripts/map_step_runner.py route_task "add retry to the sync job" -
 - **Issue:** `record_auto_phase` reports `status: "error"`. **Fix:** No `auto-route.json` exists for this branch yet -- run `route_task` first.
 - **Issue:** Need to inspect the ledger without another CLI call. **Fix:** Read `.map/<branch>/auto-route.json` directly (read-only) -- `phases[]`, `chain_status`, `abort_reason`/`block_reason`, and `route_history[]` are all plain fields; never hand-edit the file.
 - **Issue:** A phase's own Monitor keeps rejecting past what looks like a real fix. **Fix:** That is the chained workflow's own retry/escalation, not `$map-auto`'s -- let it run its course; `$map-auto` only records the outcome once that workflow itself stops.
+- **Issue:** `report_environment_issue` exits 1 with `unsafe_payload_rejected`. **Fix:** Remove secrets, tokens, `KEY=VALUE` env pairs, and multiline file dumps; pass only a short single-line symptom under `--summary`.

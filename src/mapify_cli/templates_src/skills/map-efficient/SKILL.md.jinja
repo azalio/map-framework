@@ -108,7 +108,7 @@ or redispatch. Retry from base only after successful cleanup, bounded by
   `detect_actor_files_changed_mismatch`, `detect_symbol_blast_radius`,
   `detect_cross_subtask_regression_risk`, `run_flaky_test_triage`,
   `record_flaky_test_triage`,
-  `validate_flaky_test_triage`, `write_run_health_report`.
+  `validate_flaky_test_triage`, `report_environment_issue`, `write_run_health_report`.
 [% endif %]
 [% if PROVIDER == "claude" %]Do not modify it directly. Use `.map/scripts/map_orchestrator.py` and `.map/scripts/map_step_runner.py`.
 For active serial blockers, use [lossless repair](efficient-reference.md#independent-serial-blocker-repair), not checkpoint replacement/reset.
@@ -121,7 +121,7 @@ For active serial blockers, use [lossless repair](efficient-reference.md#indepen
 - `.map/<branch>/qa-*.md`
 - `.map/<branch>/pr-draft.md`
 - `.map/<branch>/verification-summary.md/json`
-- `.map/<branch>/run_health_report.json`
+- `.map/<branch>/run_health_report.json`, `.map/<branch>/environment-issues.json`
 
 ## Flag Parsing
 [% else %]Parse optional flags, but do not require a task string when a plan or state
@@ -774,7 +774,7 @@ mark the run complete. Only `passed=true` may proceed to run-health completion.
 
 - `complete` only when the task is implemented and verified.
 - `pending` when more code work remains.
-- `blocked` when an external/tooling dependency prevents verification.
+- `blocked` when an external/tooling dependency prevents verification (record it with `report_environment_issue`, never secrets or dumps; see [efficient-reference.md](efficient-reference.md#environment-issue-reporting)).
 - `won't_do` when intentionally abandoned.
 - `superseded` when another branch/workflow owns the resolution.
 [% else %]Write terminal run health:
@@ -804,6 +804,6 @@ See [efficient-reference.md](efficient-reference.md#examples) for standard, TDD,
 
 See [efficient-reference.md](efficient-reference.md#troubleshooting) for state-machine mismatch, blueprint validation failures, Monitor retry loops, and run-health closeout problems.
 [% else %]Report completed subtasks, files changed, checks run, final status, and any
-remaining blockers. Mention the next command only when useful, such as
+remaining blockers (record external/harness blockers with `report_environment_issue`; see [efficient-reference.md](efficient-reference.md#environment-issue-reporting)). Mention the next command only when useful, such as
 `<% cmd %>map-check` for a verification-only pass.
 [% endif %]

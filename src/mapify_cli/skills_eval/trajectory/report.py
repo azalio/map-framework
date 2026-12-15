@@ -77,6 +77,17 @@ class FixtureComparison:
     def is_regression(self) -> bool:
         return self.decision == "regression" or bool(self.regression_components)
 
+    @property
+    def has_environment_issues(self) -> bool:
+        return bool(
+            self.candidate.environment_issue_runs > 0
+            or self.candidate.environment_issue_count > 0
+        )
+
+    @property
+    def failure_origin(self) -> str:
+        return self.candidate.failure_origin
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "fixture": self.fixture,
@@ -86,6 +97,8 @@ class FixtureComparison:
             "decision": self.decision,
             "component_deltas": [d.to_dict() for d in self.component_deltas],
             "regression_components": list(self.regression_components),
+            "has_environment_issues": self.has_environment_issues,
+            "failure_origin": self.failure_origin,
         }
 
 
@@ -100,6 +113,10 @@ class ComparisonReport:
         return sum(1 for c in self.comparisons if c.is_regression)
 
     @property
+    def n_environment_issue_fixtures(self) -> int:
+        return sum(1 for c in self.comparisons if c.has_environment_issues)
+
+    @property
     def n_fixtures(self) -> int:
         return len(self.comparisons)
 
@@ -108,6 +125,7 @@ class ComparisonReport:
             "candidate_path": self.candidate_path,
             "anchor_path": self.anchor_path,
             "comparisons": [c.to_dict() for c in self.comparisons],
+            "n_environment_issue_fixtures": self.n_environment_issue_fixtures,
         }
 
 
@@ -241,6 +259,8 @@ _HTML_TEMPLATE = """<!doctype html>
   .decision-small { color: #9a6700; }
   .decision-no_anchor { color: #6e7781; font-style: italic; }
   .regressions { background: #ffeef0; border: 1px solid #ffb3b9; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
+  .env-warning { background: #fff8c5; border: 1px solid #d4a72c; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
+  .failure-origin { color: #57606a; font-size: 0.85rem; margin-top: 0.25rem; }
   .ok { background: #effff4; border: 1px solid #b3e6c0; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
   code { background: #f6f8fa; padding: 0.1rem 0.25rem; border-radius: 3px; }
   .flaky { color: #9a6700; font-size: 0.75rem; }
@@ -256,6 +276,9 @@ _HTML_TEMPLATE = """<!doctype html>
 <div class="regressions">⚠ <strong>{{ report.n_regressions }}</strong> fixture(s) regressed vs anchor — see decision column.</div>
 {% else %}
 <div class="ok">No regressions vs anchor across {{ report.n_fixtures }} fixture(s).</div>
+{% endif %}
+{% if report.n_environment_issue_fixtures > 0 %}
+<div class="env-warning">⚠ Environment or harness issues were reported in <strong>{{ report.n_environment_issue_fixtures }}</strong> fixture(s) — separate stand/fixture failures from task-logic regressions before concluding a model regression.</div>
 {% endif %}
 {% for c in report.comparisons %}
 <h2>{{ c.fixture }} — <span class="decision-{{ c.decision }}">{{ c.decision }}</span></h2>
@@ -285,6 +308,19 @@ _HTML_TEMPLATE = """<!doctype html>
 </div>
 {% if c.regression_components %}
 <div class="decision-regression">regressed components: {{ c.regression_components|join(", ") }}</div>
+{% endif %}
+{% if c.failure_origin != "none" %}
+<div class="failure-origin">failure origin: <code>{{ c.failure_origin }}</code></div>
+{% endif %}
+{% if c.candidate.environment_issues %}
+<details open>
+  <summary>Environment issues reported ({{ c.candidate.environment_issues|length }})</summary>
+  <ul>
+  {% for item in c.candidate.environment_issues %}
+    <li><code>[{{ item.category }}]</code> <strong>{{ item.component }}</strong>: {{ item.summary }} (x{{ item.count }})</li>
+  {% endfor %}
+  </ul>
+</details>
 {% endif %}
 {% endfor %}
 </body></html>"""

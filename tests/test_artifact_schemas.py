@@ -1,6 +1,7 @@
 """Focused tests for new artifact schemas without importing package extras."""
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -414,6 +415,22 @@ def test_validate_run_health_report_schema():
             "predictor_called": False,
             "predictor_skipped": True,
             "final_verifier_executed": False,
+            "environment_issues": {
+                "present": True,
+                "path": ".map/test-branch/environment-issues.json",
+                "unique_issue_count": 1,
+                "total_report_count": 2,
+                "by_category": {"missing_tool": 1},
+                "issues": [
+                    {
+                        "issue_id": "env-0123456789ab",
+                        "category": "missing_tool",
+                        "component": "jq",
+                        "summary": "jq missing on PATH",
+                        "count": 2,
+                    }
+                ],
+            },
         },
     }
 
@@ -979,3 +996,55 @@ def test_artifact_manifest_schema_stages_cover_every_runner_stage_name():
         f"Stages present in ARTIFACT_STAGE_NAMES but missing from "
         f"ARTIFACT_MANIFEST_SCHEMA stages.properties: {sorted(missing_from_schema)}"
     )
+
+
+def test_validate_environment_issues_schema_golden_and_negative():
+    valid_payload = {
+        "schema_version": "1.0",
+        "branch": "test-branch",
+        "updated_at": "2026-08-13T12:00:00Z",
+        "issues": [
+            {
+                "issue_id": "env-1234567890ab",
+                "category": "missing_tool",
+                "component": "jq",
+                "summary": "jq binary missing on PATH",
+                "normalized_summary": "jq binary missing on path",
+                "count": 2,
+                "first_seen_at": "2026-08-13T11:55:00Z",
+                "last_seen_at": "2026-08-13T12:00:00Z",
+                "phase": "map-efficient",
+                "subtask_id": "ST-001",
+                "phases": ["map-efficient"],
+                "subtask_ids": ["ST-001"],
+            }
+        ],
+    }
+    ok, errors = MODULE.validate_artifact(valid_payload, MODULE.ENVIRONMENT_ISSUES_SCHEMA)
+    assert ok, f"Errors: {errors}"
+
+    bad_category = json.loads(json.dumps(valid_payload))
+    bad_category["issues"][0]["category"] = "unknown_kind"
+    assert not MODULE.validate_artifact(bad_category, MODULE.ENVIRONMENT_ISSUES_SCHEMA)[0]
+
+    bad_count = json.loads(json.dumps(valid_payload))
+    bad_count["issues"][0]["count"] = 0
+    assert not MODULE.validate_artifact(bad_count, MODULE.ENVIRONMENT_ISSUES_SCHEMA)[0]
+
+
+def test_validate_auto_route_schema_with_environment_issues():
+    artifact = _minimal_auto_route()
+    artifact["chain_status"] = "aborted"
+    artifact["environment_issues"] = {
+        "path": ".map/test-branch/environment-issues.json",
+        "unique_issue_count": 1,
+        "total_report_count": 2,
+        "by_category": {"missing_tool": 1},
+        "issue_ids": ["env-1234567890ab"],
+    }
+    ok, errors = MODULE.validate_artifact(artifact, MODULE.AUTO_ROUTE_SCHEMA)
+    assert ok, f"Errors: {errors}"
+
+    bad = json.loads(json.dumps(artifact))
+    bad["environment_issues"]["extra"] = True
+    assert not MODULE.validate_artifact(bad, MODULE.AUTO_ROUTE_SCHEMA)[0]

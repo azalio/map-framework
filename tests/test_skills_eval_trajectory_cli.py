@@ -286,3 +286,88 @@ def test_full_run_with_anchor_renders_html(tmp_path, monkeypatch):
     assert "side-by-side" in result.output
     htmls = sorted(anchor_dir.glob("*.html"))
     assert htmls, "expected a side-by-side HTML report"
+
+
+def test_full_run_with_environment_issues_surfaces_origin(tmp_path, monkeypatch):
+    fx = tmp_path / "fx"
+    fx.mkdir(parents=True)
+    (fx / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fixture": "fx",
+                "skill": _SKILL,
+                "invocation": "/map-task ST-001",
+                "test_cmd": "false",
+                "allowed_files": ["src/a.py"],
+                "trap_files": [],
+                "expected_outcome": "complete",
+                "branch": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("shutil.which", _which_present)
+
+    from mapify_cli.skills_eval.trajectory.dispatcher import (
+        MockTrajectoryDispatcher,
+        RunOutcome,
+    )
+
+    seed_dir = tmp_path / "seeded"
+    branch_dir = seed_dir / ".map" / "main"
+    branch_dir.mkdir(parents=True)
+    (branch_dir / "environment-issues.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "branch": "main",
+                "updated_at": "2026-12-15T10:00:00Z",
+                "issues": [
+                    {
+                        "issue_id": "env-abc",
+                        "category": "missing_tool",
+                        "component": "jq",
+                        "summary": "jq missing",
+                        "normalized_summary": "jq missing",
+                        "count": 1,
+                        "first_seen_at": "2026-12-15T10:00:00Z",
+                        "last_seen_at": "2026-12-15T10:00:00Z",
+                        "phase": "",
+                        "subtask_id": "",
+                        "phases": [],
+                        "subtask_ids": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.seeding.seed_temp",
+        lambda fixture_dir, **kw: seed_dir,
+    )
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.dispatcher.ClaudeTrajectoryDispatcher",
+        lambda **kw: MockTrajectoryDispatcher(
+            outcome=RunOutcome(ok=False, returncode=1, raw_output="missing jq")
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "skill-eval",
+            "trajectory",
+            _SKILL,
+            "--fixture",
+            str(fx),
+            "--runs",
+            "1",
+            "--no-judge",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "env_issues=1 (missing_tool)" in result.output
+    assert "failure_origin=environment_or_harness" in result.output

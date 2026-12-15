@@ -120,7 +120,7 @@ supports ordinary process restart, not sudden power-loss or concurrent writers.
   `detect_actor_files_changed_mismatch`, `detect_symbol_blast_radius`,
   `detect_cross_subtask_regression_risk`, `run_flaky_test_triage`,
   `record_flaky_test_triage`,
-  `validate_flaky_test_triage`, `write_run_health_report`.
+  `validate_flaky_test_triage`, `report_environment_issue`, `write_run_health_report`.
 
 ## Argument Handling
 
@@ -450,5 +450,5 @@ python3 .map/scripts/map_step_runner.py write_run_health_report \
 ## Step 4: Final Response
 
 Report completed subtasks, files changed, checks run, final status, and any
-remaining blockers. Mention the next command only when useful, such as
+remaining blockers (record external/harness blockers with `report_environment_issue`; see [efficient-reference.md](efficient-reference.md#environment-issue-reporting)). Mention the next command only when useful, such as
 `$map-check` for a verification-only pass.
