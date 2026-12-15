@@ -52,6 +52,16 @@ Include the documented project adapter in `CHECK_SPECS_JSON` as `consumer:<prope
 
 Inside the repository, `create_review_bundle` also computes deterministic `contract_consumers` (`candidate_callers` with exact snapshot-admitted `repo:<path>` IDs for 1-hop untouched Python/Go/TypeScript/JavaScript importers and paired tests, plus base-to-current `contract_delta` for JSON Schema breaks, removed/renamed CLI flags, and `phantom_wire_key` serialized keys). Round 1 freezes it inside `inventory.contract_consumers` and the compact bundle summary for non-`diff_only` roles; it complements `consumer:<property>`, never bypasses `diff_only` limits, and never exempts `required_files`.
 
+## Automatic Mutation Precheck
+
+After Step A.0b execution checks complete, `map_step_runner.py run_review_mutation_precheck` runs deterministic diff-driven mutation checks with zero LLM calls against the admitted `attribution.base` — no manual `PLAN.json`, `--criterion`, or `--test` flags are needed.
+
+- **Discovery and test pairing**: inspects changed Python and Go production lines from `required_files` against `attribution.base` and automatically pairs `test_*.py` / `*_test.py` and package `*_test.go` files from `required_files` and `context_files`.
+- **Bounded operators**: mutates boundary comparisons (`<`, `<=`, `>`, `>=`), equality comparisons (`==`, `!=`, explicitly excluding Go error checks `err == nil`, `err != nil`, `nil == err`, `nil != err`), and boolean returns (`return True`/`False` in Python, `return true`/`false` in Go).
+- **Upper bounds**: defaults to 3 candidates per function, 8 per round, 15s per trial, and 45s total wall-clock budget (configurable in trusted `.map/config.yaml` under `review.mutation_precheck`: `per_function_limit`, `max_mutations`, `trial_timeout`, `round_budget`).
+- **Isolated snapshot and frozen resource**: executes clean baseline and paired mutant trials inside a disposable temporary copy outside the repository so the working tree and Git index stay untouched. The JSON report is frozen as round resource `mutation_report` (delivered to non-blind reviewers and recorded in `review-verdict-ledger.{json,md}`).
+- **Evidence semantics and non-blocking fallbacks**: a `survived` mutant provides concrete `reach_evidence` (exact replacement and `file:line`) of a test gap, while `detected` records the test/assertion catching both mutant replays. Missing tests, no eligible mutations, missing `pytest`/`go` toolchain, build/syntax errors, timeouts, or snapshot drift record `not_applicable` or `inconclusive` — never `detected` and never a blocker — so the review continues using the remaining checks.
+
 ## Sensitive and Unknown Review Gates
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.

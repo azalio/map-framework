@@ -191,7 +191,7 @@ def execute(attempt, cwd, argv, env, seconds):
     return json.loads((attempt / "supervisor.json").read_bytes())
 
 
-def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None):
+def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None, python_executable=None):
     start = time.monotonic()
     with tempfile.TemporaryDirectory(dir=seed.parent) as tmp:
         attempt = Path(tmp)
@@ -210,7 +210,7 @@ def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None):
             target.write_bytes(changed)
             target.chmod(stat.S_IMODE(mode))
         evidence = attempt / "pytest.json"
-        argv = [sys.executable, "-I", "-B", str(PROBE), str(evidence), str(root), *tests]
+        argv = [python_executable or sys.executable, "-I", "-B", str(PROBE), str(evidence), str(root), *tests]
         env = git_env()
         env.pop("PYTEST_ADDOPTS", None)
         env.pop("PYTEST_PLUGINS", None)
@@ -326,7 +326,20 @@ def select_mutations(plan, candidate):
         if not 1 <= candidate <= len(mutations):
             raise ValueError(f"Candidate must be between 1 and {len(mutations)}")
         mutations = [mutations[candidate - 1]]
-    fields = ("path", "before", "after", "effect", "line", "column", "source_sha256")
+    fields = (
+        "path",
+        "before",
+        "after",
+        "effect",
+        "line",
+        "column",
+        "source_sha256",
+        "kind",
+        "function",
+        "op",
+        "replacement_token",
+        "replacement",
+    )
     return [{**{k: m[k] for k in fields if k in m}, "outcome": "not_run"} for m in mutations]
 
 
