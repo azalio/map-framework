@@ -2856,7 +2856,21 @@ def _parse_rule_paths(content: str) -> list[str]:
     return paths
 
 
-def _load_learned_rules() -> list[dict[str, object]]:
+def _import_review_hot_scope() -> Any:
+    """Lazy-import sibling map_review_hot_scope helper from .map/scripts."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import map_review_hot_scope  # type: ignore[import-not-found]
+
+    return map_review_hot_scope
+
+
+def _load_learned_rules(
+    *,
+    snapshot_paths: Iterable[str] | None = None,
+    prune_dead_paths: bool = False,
+) -> list[dict[str, object]]:
     """Load learned-rule bullets plus their optional path scopes."""
     rules_dir = Path(".claude/rules/learned")
     if not rules_dir.exists():
@@ -2889,11 +2903,22 @@ def _load_learned_rules() -> list[dict[str, object]]:
                     "body_tokens": _tokenize_learning_text(body),
                 }
             )
+    if prune_dead_paths or snapshot_paths is not None:
+        live_rules, _ = _import_review_hot_scope().filter_live_learned_rules(
+            rules,
+            snapshot_paths=snapshot_paths,
+            repo_root=Path.cwd(),
+        )
+        return cast(list[dict[str, object]], live_rules)
     return rules
 
 
 def _filter_learned_rules_by_files(
-    learned_rules: list[dict[str, object]], affected_files: list[str]
+    learned_rules: list[dict[str, object]],
+    affected_files: list[str],
+    *,
+    snapshot_paths: Iterable[str] | None = None,
+    prune_dead_paths: bool = False,
 ) -> list[dict[str, object]]:
     """Filter learned rules to those applicable to the given affected files.
 
@@ -2903,11 +2928,20 @@ def _filter_learned_rules_by_files(
     subtask has no declared file targets), all rules are included — we cannot
     safely exclude scoped rules without file context.
     """
+    candidates = learned_rules
+    if prune_dead_paths or snapshot_paths is not None:
+        live_rules, _ = _import_review_hot_scope().filter_live_learned_rules(
+            learned_rules,
+            snapshot_paths=snapshot_paths,
+            repo_root=Path.cwd(),
+        )
+        candidates = cast(list[dict[str, object]], live_rules)
+
     if not affected_files:
-        return learned_rules
+        return candidates
 
     filtered: list[dict[str, object]] = []
-    for rule in learned_rules:
+    for rule in candidates:
         rule_paths = cast(list[object], rule.get("paths", []))
         str_paths: list[str] = [
             str(p) for p in rule_paths if isinstance(p, str) and p.strip()
@@ -11345,12 +11379,73 @@ def begin_review_run(
         ))
         if adversarial and "--quick" in flags:
             scheduled_reviewers.remove("edge_case")
+    requested_mode = mode
+    requested_reviewers = list(scheduled_reviewers)
     target = _review_target({"base_ref": base_ref} if base_ref is not None else {})
+    review_config = _review_trusted_config(target)
+    coverage_skips = _review_generated_skips(target, review_config, target.get("required_files", []))
+    admitted_required_paths = [
+        name for name in target.get("required_files", [])
+        if name not in {item["path"] for item in coverage_skips}
+    ]
+    hot_scope = _import_review_hot_scope().evaluate_hot_scope(
+        admitted_required_paths,
+        target=target,
+        repo_root=Path.cwd(),
+    )
+    hot_scope_state: dict[str, Any] | None = None
+    if hot_scope.get("triggered"):
+        is_adversarial = "--adversarial" in flags or "blind" in scheduled_reviewers
+        is_shortcut = (
+            mode == "lightweight"
+            or (is_adversarial and ("--quick" in flags or "edge_case" not in scheduled_reviewers))
+            or (not is_adversarial and set(scheduled_reviewers) < set(NORMAL_REVIEWERS))
+        )
+        escalation_reason_text = ""
+        if is_shortcut:
+            mode = "full"
+            scheduled_reviewers = list(ADVERSARIAL_REVIEWERS if is_adversarial else NORMAL_REVIEWERS)
+            pitfall_counts = hot_scope.get("directory_counts", {})
+            count_summary = ", ".join(
+                f"{dir_name} ({pitfall_counts.get(dir_name, 0)} active)"
+                for dir_name in hot_scope.get("hot_directories", [])
+            )
+            shortcut_label = (
+                "lightweight"
+                if requested_mode == "lightweight"
+                else ("--adversarial --quick" if "--quick" in flags else "reduced roster")
+            )
+            escalation_reason_text = (
+                f"HotScopeReflex disallowed {shortcut_label} and escalated to full roster because touched "
+                f"directory {count_summary} reached >= {hot_scope['threshold']} confirmed pitfalls "
+                f"(lifts after {hot_scope['cooldown_rounds']} clean completed rounds)."
+            )
+        hot_scope_state = {
+            "triggered": True,
+            "escalated": is_shortcut,
+            "reason": escalation_reason_text,
+            "from_mode": requested_mode,
+            "from_reviewers": requested_reviewers,
+            "to_mode": mode,
+            "to_reviewers": list(scheduled_reviewers),
+            "hot_directories": list(hot_scope.get("hot_directories", [])),
+            "directory_counts": dict(hot_scope.get("directory_counts", {})),
+            "local_pitfalls": list(hot_scope.get("local_pitfalls", [])),
+            "pitfalls_by_directory": dict(hot_scope.get("pitfalls_by_directory", {})),
+            "pruned_dead_entries": int(hot_scope.get("pruned_dead_entries", 0)),
+            "threshold": int(hot_scope.get("threshold", 3)),
+            "cooldown_rounds": int(hot_scope.get("cooldown_rounds", 5)),
+        }
+        if hot_scope.get("store_error"):
+            hot_scope_state["store_error"] = hot_scope["store_error"]
     strict_explicit_legacy = False
     if _review_requires_consent(target) and _review_gates_strict(target):
         strict_explicit_legacy = explicit_roster and "evaluator" in scheduled_reviewers
         mode = "full"
         scheduled_reviewers = [*(NORMAL_REVIEWERS if "monitor" in scheduled_reviewers else ADVERSARIAL_REVIEWERS), "security"]
+        if hot_scope_state is not None:
+            hot_scope_state["to_mode"] = mode
+            hot_scope_state["to_reviewers"] = list(scheduled_reviewers)
     rounds_prior = prior.get("convergence", {}).get("rounds", [])
     pending_prior = next((row for row in rounds_prior if not _review_round_terminal(row)), None)
     if not explicit_roster or strict_explicit_legacy:
@@ -11381,8 +11476,6 @@ def begin_review_run(
                 and prior_binding.get("mode") == mode
             ):
                 scheduled_reviewers = list(prior_roster)
-    review_config = _review_trusted_config(target)
-    coverage_skips = _review_generated_skips(target, review_config, target.get("required_files", []))
     payload: ReviewRun = {
         "schema_version": REVIEW_RUN_SCHEMA, "review_mode": review_mode,
         "scheduled_reviewers": scheduled_reviewers, "arguments": arguments, "mode": mode,
@@ -11446,8 +11539,14 @@ def begin_review_run(
         sizes = _review_required_bytes(target, admitted_paths, review_config)
         budget = _review_context_budget(review_config)
         # Intent: plan against the measured per-shard, per-role non-source bytes, never below the default floor.
-        measure = _review_overhead_model(target, provider, scheduled_reviewers, branch_dir.name, admitted_paths,
-                                         coverage_skips, check_specs)
+        measure = _review_overhead_model(
+            target, provider, scheduled_reviewers, branch_dir.name, admitted_paths,
+            coverage_skips, check_specs,
+            hot_scope_pitfalls=(list(hot_scope_state.get("local_pitfalls", [])) if hot_scope_state else []),
+            hot_scope_pitfalls_by_directory=(
+                dict(hot_scope_state.get("pitfalls_by_directory", {})) if hot_scope_state else {}
+            ),
+        )
         planned_error, planned = _review_plan_admission(
             target, sizes, budget, review_config, measure,
             [row for row in prior.get("findings_registry", [])
@@ -11486,7 +11585,11 @@ def begin_review_run(
             return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
     if awaiting_human:
         return {"status": "success", "resumed": True, "completed": True, "round_id": round_id,
-                **dict(payload), "human_consent": consent, "stop_reason": "human_consent_pending"}
+                **dict(payload), "human_consent": consent, "stop_reason": "human_consent_pending",
+                **({"hot_scope": existing["hot_scope"]} if existing and existing.get("hot_scope") else {}),
+                **({"escalation_reason": existing["hot_scope"]["reason"]}
+                   if existing and isinstance(existing.get("hot_scope"), dict)
+                   and existing["hot_scope"].get("escalated") else {})}
     if existing:
         prior["human_consent"] = consent
         try:
@@ -11503,6 +11606,10 @@ def begin_review_run(
                                     if _review_check_observation_valid(branch_dir, name, existing)],
                 **{key: existing.get(key) for key in ("target", "required_files", "policy_hash", "capability")},
                 **({"coverage_skips": existing["coverage_skips"]} if existing.get("coverage_skips") else {}),
+                **({"hot_scope": existing["hot_scope"]} if existing.get("hot_scope") else {}),
+                **({"escalation_reason": existing["hot_scope"]["reason"]}
+                   if isinstance(existing.get("hot_scope"), dict)
+                   and existing["hot_scope"].get("escalated") else {}),
                 **_review_shard_summary(existing)}
     if pending:
         return {"status": "error", "message": "Resume the unfinished review round or explicitly abandon_review_round first"}
@@ -11526,6 +11633,8 @@ def begin_review_run(
         row["required_files"] = [name for name in row["target"].get("required_files", []) if name not in skipped]
         if coverage_skips:
             row["coverage_skips"] = coverage_skips
+        if hot_scope_state is not None:
+            row["hot_scope"] = hot_scope_state
         if len(shard_plan) > 1:
             row["shards"] = shard_plan
         rounds.append(row)
@@ -11545,8 +11654,10 @@ def begin_review_run(
             "human_consent": consent, "scheduled_reviewers": scheduled_reviewers,
             "archived_inputs": [path.name for path in previous],
             "archive_path": str(archive_path) if archive_path else None,
-            **{key: row[key] for key in ("target", "required_files", "policy_hash", "capability", "coverage_skips")
+            **{key: row[key] for key in ("target", "required_files", "policy_hash", "capability", "coverage_skips", "hot_scope")
                if key in row},
+            **({"escalation_reason": row["hot_scope"]["reason"]}
+               if isinstance(row.get("hot_scope"), dict) and row["hot_scope"].get("escalated") else {}),
             **_review_shard_summary(row)}
 
 
@@ -14352,6 +14463,26 @@ def write_review_verdict_ledger(
 
     # Write JSON
     _write_json_file(json_path, ledger)
+
+    try:
+        completed_row = next(
+            (
+                item
+                for item in (ledger.get("convergence") or {}).get("rounds", [])
+                if isinstance(item, dict) and item.get("round_id") == run.get("round_id")
+            ),
+            admitted,
+        ) if current_run else None
+        _import_review_hot_scope().record_review_ledger_pitfalls(
+            ledger,
+            admitted_row=completed_row,
+            branch_name=branch_name,
+            current_run=current_run,
+            has_input_errors=bool(input_errors),
+            repo_root=Path.cwd(),
+        )
+    except Exception:  # noqa: BLE001, S110 -- auxiliary pitfall accounting must never fail primary verdict ledger
+        pass
 
     # Write Markdown summary
     verdict = str(ledger.get("computed_verdict", "BLOCK"))
@@ -18882,6 +19013,46 @@ def _review_prompt_size_error(
             "max_prompt_bytes": REVIEW_PROMPT_MAX_BYTES}
 
 
+def _review_hot_scope_pitfalls(branch_name: str, shard_row: dict[str, Any] | None = None) -> str:
+    """Return compact live hot-scope pitfalls frozen on the active review round, if any."""
+    try:
+        rounds = _read_review_ledger(get_branch_dir(branch_name)).get("convergence", {}).get("rounds", [])
+    except (OSError, ValueError):
+        return ""
+    if not rounds or _review_round_terminal(rounds[-1]):
+        return ""
+    hot_scope = rounds[-1].get("hot_scope")
+    if not isinstance(hot_scope, dict) or not hot_scope.get("triggered"):
+        return ""
+    pitfalls = hot_scope.get("local_pitfalls")
+    raw_by_dir = hot_scope.get("pitfalls_by_directory")
+    pitfalls_by_directory = raw_by_dir if isinstance(raw_by_dir, dict) else None
+    if (not isinstance(pitfalls, list) or not pitfalls) and not pitfalls_by_directory:
+        return ""
+    return _import_review_hot_scope().format_hot_scope_pitfalls_block(
+        pitfalls if isinstance(pitfalls, list) else [],
+        shard_files=shard_row["files"] if shard_row else None,
+        pitfalls_by_directory=pitfalls_by_directory,
+    )
+
+
+def _apply_review_hot_scope_pitfalls(
+    prompts: dict[str, dict[str, object]],
+    branch_name: str,
+    shard_row: dict[str, Any] | None = None,
+) -> None:
+    """Inject compact live hot-scope pitfalls only into eligible non-diff-only roles."""
+    block = _review_hot_scope_pitfalls(branch_name, shard_row)
+    if not block:
+        return
+    for role, entry in prompts.items():
+        if role == "complexity_lens":
+            continue
+        if entry.get("context_access", "diff_plus_spec_plus_artifacts") == "diff_only":
+            continue
+        entry["prompt"] = str(entry["prompt"]) + "\n\n" + block
+
+
 @_with_admitted_prompt_policy
 def build_review_prompts(
     branch: str | None = None,
@@ -18966,6 +19137,8 @@ def build_review_prompts(
             "truncated": False,
             "clipped_sections": [],
         }
+
+    _apply_review_hot_scope_pitfalls(prompts, branch_name, shard_row)
 
     for role, rubric in (role_rubrics or {}).items():
         if role in prompts:
@@ -19425,6 +19598,8 @@ def build_role_review_prompts(
             role_entry["prompt"] = _review_resolution_request(str(role_entry["prompt"]), review_scope, role_id)
             prompts[role_id] = role_entry
 
+    _apply_review_hot_scope_pitfalls(prompts, branch_name, shard_row)
+
     transport = _prepare_review_context(prompts, branch=branch_name, diff_text=diff_resource, shard=shard)
     if transport["status"] != "success":
         return transport
@@ -19510,6 +19685,8 @@ def build_adversarial_review_prompts(
             "prompt": prompt,
             "context_access": spec_entry["context_access"],
         }
+
+    _apply_review_hot_scope_pitfalls(prompts, branch_name, shard_row)
 
     transport = _prepare_review_context(prompts, branch=branch_name, pack_sources=pack_sources,
                                         diff_text=diff_resource, shard=shard)
@@ -29100,6 +29277,8 @@ def _review_overhead_model(
     target: dict[str, Any], provider: str, scheduled_reviewers: list[str], branch_name: str,
     required_paths: list[str], coverage_skips: list[dict[str, Any]],
     check_specs: dict[str, list[str]] | None = None,
+    hot_scope_pitfalls: list[dict[str, Any]] | None = None,
+    hot_scope_pitfalls_by_directory: dict[str, list[dict[str, Any]]] | None = None,
 ) -> Callable[[list[dict[str, Any]], set[str] | None], dict[str, Any]]:
     """Render everything that does not depend on carried findings once; return ``measure(carried, shard_files)``.
 
@@ -29202,7 +29381,7 @@ def _review_overhead_model(
         renders.append((role, _render_role_reviewer_prompt(spec, role, diff_stub, bundle_text, layering,
                                                            trusted_policy=target.get("trusted_policy")),
                         spec["context_access"]))
-    fixed_parts: list[tuple[str, dict[str, int]]] = []
+    fixed_parts: list[tuple[str, str, dict[str, int]]] = []
     for role, prompt, access in renders:
         base_parts = {"role_prompt": len(prompt.encode("utf-8"))}
         if provider == "codex" and "monitor" in scheduled_reviewers and role in {"monitor", "predictor"}:
@@ -29211,15 +29390,44 @@ def _review_overhead_model(
             base_parts["inventory"] = inventory
         if access == "diff_plus_spec_plus_artifacts":
             base_parts["task_artifacts"] = len(frozen.encode("utf-8"))
-        fixed_parts.append((role, base_parts))
+        fixed_parts.append((role, access, base_parts))
+
+    if hot_scope_pitfalls is not None and hot_scope_pitfalls_by_directory is not None:
+        resolved_hot_pitfalls = list(hot_scope_pitfalls)
+        resolved_hot_by_dir = dict(hot_scope_pitfalls_by_directory)
+    else:
+        evaluated_hot_scope = _import_review_hot_scope().evaluate_hot_scope(
+            required_paths, target=target, repo_root=Path.cwd()
+        )
+        resolved_hot_pitfalls = (
+            list(hot_scope_pitfalls)
+            if hot_scope_pitfalls is not None
+            else list(evaluated_hot_scope.get("local_pitfalls", []))
+        )
+        resolved_hot_by_dir = (
+            dict(hot_scope_pitfalls_by_directory)
+            if hot_scope_pitfalls_by_directory is not None
+            else dict(evaluated_hot_scope.get("pitfalls_by_directory", {}))
+        )
 
     def measure(carried: list[dict[str, Any]], shard_files: set[str] | None) -> dict[str, Any]:
         relevant = _review_carried_relevant(carried, shard_files, required_set)
         trailer_bytes = len(("\n\n" + REVIEW_INCREMENTAL_NOTE + _review_scope_trailer(
             carried_scope, relevant, len(carried))).encode("utf-8"))
+        hot_block = (
+            _import_review_hot_scope().format_hot_scope_pitfalls_block(
+                resolved_hot_pitfalls,
+                shard_files=shard_files,
+                pitfalls_by_directory=resolved_hot_by_dir,
+            )
+            if (resolved_hot_pitfalls or resolved_hot_by_dir)
+            else ""
+        )
+        hot_bytes = len(("\n\n" + hot_block).encode("utf-8")) if hot_block else 0
         worst, worst_parts = 0, {}
-        for role, base_parts in fixed_parts:
-            parts = {"role_prompt": base_parts["role_prompt"],
+        for role, access, base_parts in fixed_parts:
+            role_hot_bytes = hot_bytes if (role != "complexity_lens" and access != "diff_only") else 0
+            parts = {"role_prompt": base_parts["role_prompt"] + role_hot_bytes,
                      "carried_findings": trailer_bytes + len(_review_resolution_request(
                          "", {"unresolved_findings": relevant}, role).encode("utf-8")),
                      **{key: value for key, value in base_parts.items() if key != "role_prompt"}}
