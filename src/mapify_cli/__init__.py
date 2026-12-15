@@ -4356,6 +4356,349 @@ def _resolve_anchor(anchor: str, root: Path, skill: str) -> Path | None:
     return Path(anchor)
 
 
+# ---------------------------------------------------------------------------
+# skill-eval prompt-audit & prompt-gate (issue #797)
+# ---------------------------------------------------------------------------
+
+
+@skill_eval_app.command("prompt-audit")
+def skill_eval_prompt_audit(
+    templates_src: Path | None = typer.Option(
+        None,
+        "--templates-src",
+        help="Path to templates_src/ root (defaults to repo or bundled templates_src).",
+    ),
+    repo_root: Path | None = typer.Option(
+        None,
+        "--repo-root",
+        help="Repository root used for git blame and repo-relative path checks.",
+    ),
+    output_format: str = typer.Option(
+        "markdown",
+        "--format",
+        help="Output format: markdown or json.",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        help="Write the prompt-audit report to a file instead of stdout.",
+    ),
+    candidates_out: Path | None = typer.Option(
+        None,
+        "--candidates-out",
+        help="Write atomic one-hunk candidate specs JSON to a file.",
+    ),
+    no_blame: bool = typer.Option(
+        False,
+        "--no-blame",
+        help="Skip git blame lookups and downgrade findings to unknown/low/flag.",
+    ),
+    fail_on_propose: bool = typer.Option(
+        False,
+        "--fail-on-propose",
+        help="Exit 1 when at least one propose finding is emitted.",
+    ),
+    include_timestamp: bool = typer.Option(
+        False,
+        "--include-timestamp",
+        help="Include UTC generated_at timestamp in report output.",
+    ),
+) -> None:
+    """Audit ``templates_src/skills`` and ``templates_src/agents`` for prompt anti-patterns."""
+    from mapify_cli.delivery.template_renderer import _default_templates_src_root
+    from mapify_cli.prompt_audit import (
+        audit_prompt_templates,
+        render_prompt_audit_json,
+        render_prompt_audit_markdown,
+    )
+
+    if output_format not in ("markdown", "json"):
+        typer.echo(
+            f"Error: unsupported --format {output_format!r} (expected markdown or json)",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+    root = (repo_root or Path.cwd()).resolve()
+    if templates_src is not None:
+        src_root = templates_src
+    elif (root / "src" / "mapify_cli" / "templates_src").is_dir():
+        src_root = root / "src" / "mapify_cli" / "templates_src"
+    else:
+        src_root = _default_templates_src_root()
+
+    try:
+        report = audit_prompt_templates(
+            src_root,
+            repo_root=root,
+            enable_blame=not no_blame,
+            include_timestamp=include_timestamp,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+    rendered = (
+        render_prompt_audit_json(report)
+        if output_format == "json"
+        else render_prompt_audit_markdown(report)
+    )
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered, encoding="utf-8")
+    else:
+        typer.echo(rendered, nl=False)
+
+    if candidates_out is not None:
+        candidates_out.parent.mkdir(parents=True, exist_ok=True)
+        candidates_out.write_text(
+            json.dumps(
+                [c.to_dict() for c in report.candidates],
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    if fail_on_propose and any(f.action == "propose" for f in report.findings):
+        raise typer.Exit(1)
+
+
+@skill_eval_app.command("prompt-gate")
+def skill_eval_prompt_gate(
+    diff_file: Path | None = typer.Option(
+        None,
+        "--diff-file",
+        help="Unified diff file for one atomic templates_src edit (defaults to git diff HEAD).",
+    ),
+    repo_root: Path | None = typer.Option(
+        None,
+        "--repo-root",
+        help="Repository root where check-render parity and git diff are checked.",
+    ),
+    templates_src: Path | None = typer.Option(
+        None,
+        "--templates-src",
+        help="Optional templates_src override for check-render parity verification.",
+    ),
+    baseline_trajectory: Path | None = typer.Option(
+        None,
+        "--baseline-trajectory",
+        help="Baseline trajectory JSONL path.",
+    ),
+    candidate_trajectory: Path | None = typer.Option(
+        None,
+        "--candidate-trajectory",
+        help="Candidate trajectory JSONL path.",
+    ),
+    held_out_fixture: list[str] = typer.Option(
+        [],
+        "--held-out-fixture",
+        help="Fixture name(s) inside trajectory JSONLs governed by the 0.15 held-out threshold.",
+    ),
+    baseline_held_out_trajectory: Path | None = typer.Option(
+        None,
+        "--baseline-held-out-trajectory",
+        help="Optional separate baseline held-out trajectory JSONL path.",
+    ),
+    candidate_held_out_trajectory: Path | None = typer.Option(
+        None,
+        "--candidate-held-out-trajectory",
+        help="Optional separate candidate held-out trajectory JSONL path.",
+    ),
+    baseline_review_quality: Path | None = typer.Option(
+        None,
+        "--baseline-review-quality",
+        help="Baseline review_quality scored or raw results JSON path.",
+    ),
+    candidate_review_quality: Path | None = typer.Option(
+        None,
+        "--candidate-review-quality",
+        help="Candidate review_quality scored or raw results JSON path.",
+    ),
+    review_corpus: Path | None = typer.Option(
+        None,
+        "--review-corpus",
+        help="Optional review_quality corpus.json used to score raw results.",
+    ),
+    baseline_held_out_review_quality: Path | None = typer.Option(
+        None,
+        "--baseline-held-out-review-quality",
+        help="Optional baseline held-out review_quality JSON path.",
+    ),
+    candidate_held_out_review_quality: Path | None = typer.Option(
+        None,
+        "--candidate-held-out-review-quality",
+        help="Optional candidate held-out review_quality JSON path.",
+    ),
+    held_out_review_corpus: Path | None = typer.Option(
+        None,
+        "--held-out-review-corpus",
+        help="Optional corpus.json for held-out review_quality scoring.",
+    ),
+    output_format: str = typer.Option(
+        "markdown",
+        "--format",
+        help="Output format: markdown or json.",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        help="Optional output path for the gate report.",
+    ),
+) -> None:
+    """Verify one atomic ``templates_src/`` hunk + ``check-render`` against eval baselines."""
+    from mapify_cli.skills_eval.prompt_candidate_gate import (
+        evaluate_prompt_candidate,
+        read_templates_src_git_diff,
+        render_candidate_gate_json,
+        render_candidate_gate_markdown,
+        score_or_load_review_quality,
+    )
+    from mapify_cli.skills_eval.trajectory.runner import read_records
+
+    if output_format not in ("markdown", "json"):
+        typer.echo(
+            f"Error: unsupported --format {output_format!r} (expected markdown or json)",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+    if (baseline_trajectory is None) != (candidate_trajectory is None):
+        typer.echo(
+            "Error: provide both --baseline-trajectory and --candidate-trajectory",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if (baseline_held_out_trajectory is None) != (
+        candidate_held_out_trajectory is None
+    ):
+        typer.echo(
+            "Error: provide both --baseline-held-out-trajectory and --candidate-held-out-trajectory",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if (baseline_review_quality is None) != (candidate_review_quality is None):
+        typer.echo(
+            "Error: provide both --baseline-review-quality and --candidate-review-quality",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if (baseline_held_out_review_quality is None) != (
+        candidate_held_out_review_quality is None
+    ):
+        typer.echo(
+            "Error: provide both --baseline-held-out-review-quality and --candidate-held-out-review-quality",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+    if baseline_trajectory is None and baseline_review_quality is None:
+        typer.echo(
+            "Error: provide at least one baseline/candidate eval pair "
+            "(--baseline-trajectory + --candidate-trajectory or "
+            "--baseline-review-quality + --candidate-review-quality)",
+            err=True,
+        )
+        raise typer.Exit(2)
+
+    root = (repo_root or Path.cwd()).resolve()
+    try:
+        if diff_file is not None:
+            if not diff_file.is_file():
+                raise ValueError(f"diff file not found: {diff_file}")
+            diff_text = diff_file.read_text(encoding="utf-8")
+        else:
+            diff_text = read_templates_src_git_diff(root)
+
+        base_traj_records = None
+        cand_traj_records = None
+        if baseline_trajectory is not None and candidate_trajectory is not None:
+            if not baseline_trajectory.is_file():
+                raise ValueError(
+                    f"baseline trajectory file not found: {baseline_trajectory}"
+                )
+            if not candidate_trajectory.is_file():
+                raise ValueError(
+                    f"candidate trajectory file not found: {candidate_trajectory}"
+                )
+            base_traj_records = read_records(baseline_trajectory)
+            cand_traj_records = read_records(candidate_trajectory)
+
+        base_ho_traj = None
+        cand_ho_traj = None
+        if (
+            baseline_held_out_trajectory is not None
+            and candidate_held_out_trajectory is not None
+        ):
+            if not baseline_held_out_trajectory.is_file():
+                raise ValueError(
+                    f"baseline held-out trajectory file not found: {baseline_held_out_trajectory}"
+                )
+            if not candidate_held_out_trajectory.is_file():
+                raise ValueError(
+                    f"candidate held-out trajectory file not found: {candidate_held_out_trajectory}"
+                )
+            base_ho_traj = read_records(baseline_held_out_trajectory)
+            cand_ho_traj = read_records(candidate_held_out_trajectory)
+
+        base_rq = None
+        cand_rq = None
+        if baseline_review_quality is not None and candidate_review_quality is not None:
+            base_rq = score_or_load_review_quality(
+                baseline_review_quality, review_corpus
+            )
+            cand_rq = score_or_load_review_quality(
+                candidate_review_quality, review_corpus
+            )
+
+        base_ho_rq = None
+        cand_ho_rq = None
+        if (
+            baseline_held_out_review_quality is not None
+            and candidate_held_out_review_quality is not None
+        ):
+            base_ho_rq = score_or_load_review_quality(
+                baseline_held_out_review_quality, held_out_review_corpus
+            )
+            cand_ho_rq = score_or_load_review_quality(
+                candidate_held_out_review_quality, held_out_review_corpus
+            )
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+    result = evaluate_prompt_candidate(
+        diff_text=diff_text,
+        repo_root=root,
+        templates_src_root=templates_src,
+        baseline_trajectory=base_traj_records,
+        candidate_trajectory=cand_traj_records,
+        held_out_fixtures=set(held_out_fixture),
+        baseline_held_out_trajectory=base_ho_traj,
+        candidate_held_out_trajectory=cand_ho_traj,
+        baseline_review_quality=base_rq,
+        candidate_review_quality=cand_rq,
+        baseline_held_out_review_quality=base_ho_rq,
+        candidate_held_out_review_quality=cand_ho_rq,
+    )
+
+    rendered = (
+        render_candidate_gate_json(result)
+        if output_format == "json"
+        else render_candidate_gate_markdown(result)
+    )
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered, encoding="utf-8")
+    else:
+        typer.echo(rendered, nl=False)
+
+    if not result.accepted:
+        raise typer.Exit(1)
+
+
 def main():
     app()
 
