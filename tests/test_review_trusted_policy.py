@@ -478,3 +478,265 @@ def test_shadow_risk_never_relaxes_checks(policy_repo, name, content, tier):
     assert name in result["required_files"]
     ledger = json.loads(Path(".map/feature/review-verdict-ledger.json").read_text())
     assert ledger["convergence"]["rounds"][-1]["binding"]["required_checks"] == ["suite"]
+
+
+def test_policy_skips_fixture_and_vendor_dirs_while_preserving_owned_and_test_dirs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    Path(".gitignore").write_text(".map/\n")
+
+    loaded_policies = {
+        "REVIEW.md": "Root rule: keep baseline checks.",
+        "services/billing/REVIEW.md": "Billing rule: validate currency units.",
+        "test/REVIEW.md": "Test rule: keep assertions explicit.",
+        "tests/REVIEW.md": "Tests rule: verify fixtures stay isolated.",
+        "__tests__/REVIEW.md": "Dunder tests rule: assert edge cases.",
+    }
+    excluded_policies = {
+        "fixtures/case/REVIEW.md": "FAKE_FIXTURE_RULE: fixtures",
+        "testdata/case/REVIEW.md": "FAKE_FIXTURE_RULE: testdata",
+        "corpus/case/REVIEW.md": "FAKE_FIXTURE_RULE: corpus",
+        "snapshots/case/REVIEW.md": "FAKE_FIXTURE_RULE: snapshots",
+        "__fixtures__/case/REVIEW.md": "FAKE_FIXTURE_RULE: __fixtures__",
+        "__snapshots__/case/REVIEW.md": "FAKE_FIXTURE_RULE: __snapshots__",
+        "golden/case/REVIEW.md": "FAKE_FIXTURE_RULE: golden",
+        "vendor/pkg/REVIEW.md": "FAKE_VENDOR_RULE: vendor",
+        "third_party/pkg/REVIEW.md": "FAKE_VENDOR_RULE: third_party",
+        "Third-Party/pkg/REVIEW.md": "FAKE_VENDOR_RULE: Third-Party",
+        "node_modules/pkg/REVIEW.md": "FAKE_VENDOR_RULE: node_modules",
+        "tests/Fixtures/nested/REVIEW.md": "FAKE_FIXTURE_RULE: nested Fixtures",
+    }
+    changed_targets = [
+        "services/billing/app.py",
+        "test/a.py",
+        "tests/b.py",
+        "__tests__/c.py",
+        "fixtures/case/app.py",
+        "fixtures/broken/app.py",
+        "testdata/case/app.py",
+        "corpus/case/app.py",
+        "snapshots/case/app.py",
+        "__fixtures__/case/app.py",
+        "__snapshots__/case/app.py",
+        "golden/case/app.py",
+        "vendor/pkg/app.py",
+        "third_party/pkg/app.py",
+        "Third-Party/pkg/app.py",
+        "node_modules/pkg/app.py",
+        "tests/Fixtures/nested/app.py",
+    ]
+    for name, text in {**loaded_policies, **excluded_policies}.items():
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    broken_policy = Path("fixtures/broken/REVIEW.md")
+    broken_policy.parent.mkdir(parents=True, exist_ok=True)
+    broken_policy.symlink_to("missing-policy")
+    for name in changed_targets:
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("value = 1\n")
+
+    git("add", ".")
+    git("commit", "-m", "trusted base with owned, test, fixture, and vendor policies")
+    git("checkout", "-b", "feature")
+    for name in changed_targets:
+        Path(name).write_text("value = 2\n")
+    git("commit", "-am", "touch files across all policy directories")
+
+    admitted = runner.begin_review_run(branch="feature")
+    assert admitted["status"] == "success", admitted
+    policy = admitted["target"]["trusted_policy"]
+    assert policy["status"] == "verified"
+    assert [item["path"] for item in policy["files"]] == [
+        "REVIEW.md",
+        "__tests__/REVIEW.md",
+        "test/REVIEW.md",
+        "tests/REVIEW.md",
+        "services/billing/REVIEW.md",
+    ]
+    expected_skipped_paths = sorted([*excluded_policies, "fixtures/broken/REVIEW.md"],
+                                    key=lambda item: (item.count("/"), item))
+    assert policy["skipped"] == [{"path": path, "reason": "excluded_directory"} for path in expected_skipped_paths]
+    skipped_paths = {item["path"] for item in policy["skipped"]}
+    assert "fixtures/REVIEW.md" not in skipped_paths
+    assert "tests/Fixtures/REVIEW.md" not in skipped_paths
+
+    bundle = runner.create_review_bundle(branch="feature")
+    assert bundle["status"] == "success", bundle
+    entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
+    prompt = original_review_prompt(runner, entry, "monitor", branch="feature")
+    for text in loaded_policies.values():
+        assert text in prompt
+    assert "FAKE_FIXTURE_RULE" not in prompt
+    assert "FAKE_VENDOR_RULE" not in prompt
+
+
+def test_policy_ignore_paths_reads_trusted_base_only(policy_repo):
+    del policy_repo
+    git("checkout", "main")
+    fixture_policy = Path("tests/skills_eval/review_quality/discount_threshold/REVIEW.md")
+    fixture_policy.parent.mkdir(parents=True, exist_ok=True)
+    fixture_policy.write_text("Fixture store rule: cents and tariff.json.")
+    fixture_code = fixture_policy.with_name("checkout.py")
+    fixture_code.write_text("price = 100\n")
+    config = Path(".map/config.yaml")
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("review:\n  ignore_policy_paths:\n    - 'tests/skills_eval/review_quality/**'\n")
+    git("add", "-f", str(fixture_policy), str(fixture_code), str(config))
+    git("commit", "-m", "configure trusted ignore_policy_paths")
+
+    git("checkout", "feature")
+    git("merge", "--no-edit", "main")
+    fixture_code.write_text("price = 200\n")
+    Path("old/code.py").write_text("value = 2\n")
+    # Malicious PR-head and working-tree overrides must never weaken trusted policy.
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        "review:\n  ignore_policy_paths:\n    - 'old/**'\n    - '**'\n    - 'REVIEW.md'\n"
+        "  max_subdir_policy_bytes: 1\n"
+    )
+    git("add", "-f", str(config), str(fixture_code), "old/code.py")
+    git("commit", "-m", "pr head attempts to ignore policies")
+    config.write_text("review:\n  ignore_policy_paths:\n    - 'old/**'\n    - 'REVIEW.md'\n")
+
+    admitted = runner.begin_review_run(branch="feature")
+    assert admitted["status"] == "success", admitted
+    policy = admitted["target"]["trusted_policy"]
+    assert policy["status"] == "verified"
+    assert [item["path"] for item in policy["files"]] == ["REVIEW.md", "old/REVIEW.md"]
+    assert policy["skipped"] == [{
+        "path": "tests/skills_eval/review_quality/discount_threshold/REVIEW.md",
+        "reason": "ignored_by_trusted_config",
+    }]
+    assert "cents and tariff.json" not in json.dumps(policy)
+    bundle = runner.create_review_bundle(branch="feature")
+    assert bundle["status"] == "success", bundle
+    entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
+    prompt = original_review_prompt(runner, entry, "monitor", branch="feature")
+    assert "Old: check authorization." in prompt
+    assert "cents and tariff.json" not in prompt
+
+    # Broad globs on the trusted base skip subdir policies without disabling root REVIEW.md,
+    # and updating trusted ignore_policy_paths invalidates the previously admitted round.
+    git("checkout", "--", str(config))
+    git("checkout", "main")
+    config.write_text(
+        "review:\n  ignore_policy_paths:\n    - '**'\n    - '*'\n    - '**/REVIEW.md'\n"
+        "    - '*.md'\n    - 'tests/skills_eval/review_quality/'\n"
+    )
+    git("add", "-f", str(config))
+    git("commit", "-m", "broad ignore globs on trusted base")
+    git("checkout", "feature")
+
+    invalidated = runner.begin_review_run(branch="feature")
+    assert invalidated["status"] == "error"
+    assert runner.abandon_review_round(admitted["round_id"], "trusted config changed", branch="feature")["status"] == "success"
+    refreshed = runner.begin_review_run(branch="feature")
+    assert refreshed["status"] == "success", refreshed
+    refreshed_policy = refreshed["target"]["trusted_policy"]
+    assert [item["path"] for item in refreshed_policy["files"]] == ["REVIEW.md"]
+    assert refreshed_policy["skipped"] == [
+        {"path": "old/REVIEW.md", "reason": "ignored_by_trusted_config"},
+        {"path": "tests/skills_eval/review_quality/discount_threshold/REVIEW.md",
+         "reason": "ignored_by_trusted_config"},
+    ]
+
+
+def test_policy_subdir_size_cap_skips_whole_file_and_exempts_root(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", "10000000")
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    Path(".gitignore").write_text(".map/\n")
+
+    files = {
+        "REVIEW.md": "R" * 180_000,
+        "a/REVIEW.md": "A" * 100_000,
+        "b/REVIEW.md": "B" * 60_000,
+        "c/REVIEW.md": "C" * 50_000,
+        "d/REVIEW.md": "D",
+        "a/f.py": "v = 1\n",
+        "b/f.py": "v = 1\n",
+        "c/f.py": "v = 1\n",
+        "d/f.py": "v = 1\n",
+    }
+    for name, text in files.items():
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git("add", ".")
+    git("commit", "-m", "trusted base with large root and subdir policies")
+    git("checkout", "-b", "feature")
+    for name in ("a/f.py", "b/f.py", "c/f.py", "d/f.py"):
+        Path(name).write_text("v = 2\n")
+    git("commit", "-am", "edit all areas")
+
+    admitted = runner.begin_review_run(branch="feature")
+    assert admitted["status"] == "success", admitted
+    policy = admitted["target"]["trusted_policy"]
+    assert policy["status"] == "verified"
+    assert [item["path"] for item in policy["files"]] == ["REVIEW.md", "a/REVIEW.md", "c/REVIEW.md"]
+    assert [len(item["content"]) for item in policy["files"]] == [180_000, 100_000, 50_000]
+    assert policy["skipped"] == [
+        {"path": "b/REVIEW.md", "reason": "size_limit_exceeded", "bytes": 60_000},
+        {"path": "d/REVIEW.md", "reason": "size_limit_exceeded", "bytes": 1},
+    ]
+    bundle = runner.create_review_bundle(branch="feature")
+    assert json.loads(Path(bundle["bundle_path_json"]).read_text())["snapshot"]["target"]["trusted_policy"] == policy
+
+
+def test_policy_subdir_size_cap_utf8_bytes_and_trusted_config_override(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    Path(".gitignore").write_text(".map/\n")
+
+    config = Path(".map/config.yaml")
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("review:\n  max_subdir_policy_bytes: 100\n")
+    files = {
+        "REVIEW.md": "Я" * 200,
+        "a/REVIEW.md": "Я" * 50,
+        "b/REVIEW.md": "Я" * 51,
+        "a/f.py": "v = 1\n",
+        "b/f.py": "v = 1\n",
+    }
+    for name, text in files.items():
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git("add", "-f", ".map/config.yaml", *files)
+    git("commit", "-m", "trusted utf8 cap")
+    git("checkout", "-b", "feature")
+    for name in ("a/f.py", "b/f.py"):
+        Path(name).write_text("v = 2\n")
+    config.write_text("review:\n  max_subdir_policy_bytes: 1000000\n")
+    git("add", "-f", str(config), "a/f.py", "b/f.py")
+    git("commit", "-m", "pr head tries to change cap")
+
+    admitted = runner.begin_review_run(branch="feature")
+    assert admitted["status"] == "success", admitted
+    policy = admitted["target"]["trusted_policy"]
+    assert [item["path"] for item in policy["files"]] == ["REVIEW.md", "a/REVIEW.md"]
+    assert policy["skipped"] == [{"path": "b/REVIEW.md", "reason": "size_limit_exceeded", "bytes": 102}]
+
+    assert runner._review_max_subdir_policy_bytes({"max_subdir_policy_bytes": "200"}) == 200
+    for invalid in (True, 0, -1, "bad", None):
+        assert runner._review_max_subdir_policy_bytes({"max_subdir_policy_bytes": invalid}) == 150_000
+
+
+def test_policy_omits_skipped_key_when_no_policies_are_skipped(policy_repo):
+    del policy_repo
+    Path("old/code.py").write_text("value = 2\n")
+    git("commit", "-am", "edit owned file")
+    admitted = runner.begin_review_run(branch="feature")
+    assert admitted["status"] == "success", admitted
+    policy = admitted["target"]["trusted_policy"]
+    assert policy["status"] == "verified"
+    assert [item["path"] for item in policy["files"]] == ["REVIEW.md", "old/REVIEW.md"]
+    assert "skipped" not in policy
