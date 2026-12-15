@@ -335,7 +335,7 @@ If `DETACHED_STATUS` is `success`, retain the detached tree for operator inspect
 
 When compare mode is active, run two review collections with `ordering_label='default'` and `ordering_label='reverse'`, then call `compare-review-runs` and `record-review-ordering` to stage the drift summary. See [review-reference.md](review-reference.md#compare-orderings) for the detailed loop.
 
-On Codex, one driver invocation collects both orderings with separate persisted native threads. Rerunning it resumes unfinished threads and reuses intact completed captures.
+On Codex, one driver invocation collects both orderings with separate persisted native threads. A permitted resume continues unfinished threads and reuses intact completed captures.
 
 ### Step A.2: Collect reviewer reports
 
@@ -347,12 +347,18 @@ use the corresponding command in adversarial-reference.md instead of this sectio
 python3 .map/scripts/codex_review_runner.py --review-preferences "[paste Review Preferences section above]"
 ```
 
-Keep this command running and poll its process with the host's normal process tools;
-progress names the current role. A tool timeout is not a completed review. The driver reconnects after app-server interruptions. If the
-driver process itself was stopped, rerun the same command under the same admitted round and omit
-`--review-preferences`: the exact preferences are saved on first collection, alongside
-native thread IDs, pending chunks and acknowledged offsets. Use the recorded offsets and never invent ACKs. Explicitly different
-preferences are rejected; omission reuses the saved text. When Codex reports a lost thread, the driver records the replacement and the new reader rereads its portion. A changed snapshot invalidates the admitted review. Do not call begin_review_run for another round to hide a failure.
+Poll the running process. The driver reconnects after a transport interruption.
+Only confirmed thread loss calls for a freshly probed reader to reread its portion.
+On timeout keep the same admitted round pending. Check the latest driver output
+and `.map/<branch>/codex-review-progress.json` for the matching round and generation.
+Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)
+before retrying or extending a limit. Never abandon a round just because time ran out.
+
+After a clean pause with time left and unchanged inputs, rerun the driver and omit
+`--review-preferences`. The exact preferences are saved on first collection, alongside
+native thread IDs, pending chunks and acknowledged offsets. Use the recorded offsets
+and never invent ACKs. Explicitly different preferences are rejected and omission reuses the saved text.
+A changed snapshot invalidates the admitted review.
 
 The driver builds compact role prompts, serves immutable resources through one
 read-only dynamic tool, checks intact Code Mode output before ACK, resizes truncated
@@ -444,7 +450,7 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 ```text
 1. Collect: python3 .map/scripts/codex_review_runner.py
             Builds prompts, validates reports and captures the aggregate for the admitted roster.
-            The driver reconnects automatically. If you stopped it, rerun the command in the same round.
+            Poll through reconnects. Check cleanup and recovery in codex-review-progress.json after a timeout.
 2. Present: Read the captured aggregate; show findings, convergence and all-clear statements.
 3. Continue: Final Verdict → Handoff Artifacts. The ledger computes the verdict.
 ```

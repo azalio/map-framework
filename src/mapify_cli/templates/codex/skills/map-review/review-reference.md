@@ -87,7 +87,56 @@ Resolutions in `resolved_findings` are matched by `finding_id` plus exact `bug_c
 
 Recovery after a failed `write_review_verdict_ledger`: fix or re-capture the offending reviewer output and re-run `write_review_verdict_ledger` for the same round. Only rounds that reached a computed verdict count toward the three-attempt cap; the cap counts rounds where a verdict was recorded in the ledger (including an input-error write that recorded BLOCK). Abandoning a round before any ledger write (recorded as `abandoned_without_verdict`) is an explicit operator choice that costs no attempt; the captured reviewer feedback stays visible in the ledger. A resolution rejected while another resolution for the same finding was accepted is listed with `superseded: true`.
 
-If reviewers could not run for an admitted round, `abandon_review_round` it. A review then done outside the harness is reported as such in the summary; it never produces a ledger verdict or approval.
+If the operator decides to stop pursuing a pending round, use `abandon_review_round`
+with its ID and a reason. A review outside the harness cannot supply a ledger verdict or approval.
+
+## Codex collection timeouts
+
+The normal and adversarial drivers default to progress mode. Supply each option
+at most once, in finite positive seconds. The earliest applicable limit wins.
+
+| Driver option | Default | Scope |
+|---|---:|---|
+| `--delivery-timeout` | 900 | Accumulated delivery per ordering, reviewer and shard |
+| `--review-timeout` | 900 | Analysis and corrections after acknowledged delivery and receipt of the finalization request |
+| `--inactivity-timeout` | 120 | Waiting since the last verified advance in that job |
+| `--host-timeout` | 60 | Each bounded host operation, including startup |
+| `--overall-timeout` | 7200 | Active round time including setup, reconnects and backoff |
+
+Only verified advances such as a newly acknowledged range or new final-answer
+bytes reset inactivity. Heartbeats and replays earn no time. A bounded host
+operation pauses idle charging while the phase and round clocks continue.
+Execution checks retain their own admitted limits.
+
+Explicit `--timeout 900` selects legacy mode with a fresh ceiling per RPC and
+turn, a 60-second host bound and a 7200-second round cap. Never combine it with
+progress options. A pre-budget session gets a finite account on its first
+compatible run. Subsequent invocations retain the saved mode, limits and usage.
+
+Read the latest output and the matching `.map/<branch>/codex-review-progress.json`.
+Compare `completed` captures with `scheduled` jobs and check required and advisory
+counts separately. Only the ledger gate decides the verdict.
+
+1. Check `cleanup` first. If pending or blocked, wait for the supervisor to confirm
+   completion. Never remove the lock or start another driver concurrently.
+2. Read `reason`, `resumable` and `recovery`. Resolve any refusal first. Verify the
+   same admission, snapshot, policy, reader access and checks. After a clean pause
+   with time left, rerun the driver with the same candidate IDs, if any.
+3. If recovery permits an extension, obtain the operator's explicit larger
+   absolute limits and reason. For example, after exhausting 900 seconds of delivery,
+   an operator can allow 1200 seconds total for delivery.
+
+```bash
+python3 .map/scripts/codex_review_runner.py --delivery-timeout 1200 --extend-reason "Allow time for remaining context"
+```
+
+The audit records old and new limits, reason and UTC time. Repeating the request
+adds no credit. If startup failed before a budget existed, restore ledger access
+and set an initial limit without `--extend-reason`. After an uncertain exit, follow
+the driver's reconciliation instructions. A legacy crash or exhausted fixed
+backstop requires explicit abandonment and fresh admission. Never edit checkpoints,
+transfer approvals or resume a terminal round.
+
 
 ## Section Rubrics
 

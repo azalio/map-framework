@@ -40,7 +40,10 @@ The driver reads the admitted roster, creates independent environment-free threa
 probes each host boundary, serves only each role's permitted immutable context,
 validates individual reports and captures the tagged adversarial aggregate. Blind
 remains diff-only. Compare-orderings uses separate thread/session/receipt sets.
-Poll the running command while it reconnects. If you stopped the driver, rerun it under the same admitted round.
+Poll the running command while it reconnects. Keep the same admitted round pending
+on timeout. Check `.map/<branch>/codex-review-progress.json` against the latest
+driver output and follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts).
+Resume only after confirmed cleanup with unchanged inputs and sufficient time.
 Do not spawn native readers, copy chunks through the parent, or promote an unverified
 probe. See SKILL.md Step A.2 for the capability and recovery contract. Read the
 captured `review-agent-adversarial.json` (or both review-collections in compare mode)
