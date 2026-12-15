@@ -192,6 +192,8 @@ class CodexReviewHost:
         self.binary = Path(binary).resolve()
         self.binary_hash = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         self.timeout = timeout
+        self.started_at = time.monotonic()
+        self.turn_started_at: float | None = None
         self.temporary = tempfile.TemporaryDirectory(prefix="map-codex-reader-")
         self.root = Path(self.temporary.name)
         flags = [*(f"features.{name}=false" for name in DISABLED_FEATURES),
@@ -263,6 +265,9 @@ class CodexReviewHost:
         except BaseException:
             self.close()
             raise
+
+    def elapsed_seconds(self) -> float:
+        return round(max(0.0, time.monotonic() - self.started_at), 3)
 
     def close(self) -> None:
         if self.process.poll() is None:
@@ -423,7 +428,8 @@ class CodexReviewHost:
         started = self.call("turn/start", {"threadId": self.thread_id, "environments": [],
                                  "input": [{"type": "text", "text": message}]})
         self.active_turn = started["turn"]["id"]
-        deadline = time.monotonic() + self.timeout
+        self.turn_started_at = time.monotonic()
+        deadline = self.turn_started_at + self.timeout
         final = ""
         while True:
             event = self.receive(deadline)

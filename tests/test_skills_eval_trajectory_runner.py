@@ -356,3 +356,32 @@ def test_score_one_classifies_environment_vs_task_logic_failures():
     assert logic_rec.hard_pass is False
     assert logic_rec.bundle_summary["failure_classification"] == "task_logic"
     assert logic_rec.bundle_summary["environment_issue_count"] == 0
+
+
+def test_score_one_marks_timed_out_and_capped_with_hard_pass_false():
+    from mapify_cli.skills_eval.trajectory.judge import MockJudgeRunner
+
+    # Even if tests pass and the judge scores 5/5, limit stops force hard_pass=False.
+    for limit_outcome in ("timed_out", "capped"):
+        bundle = _bundle(task_pass=True)
+        bundle.outcome_class = limit_outcome
+        bundle.run_meta = {
+            "ok": False,
+            "outcome_class": limit_outcome,
+            "elapsed_seconds": 12.5,
+            "timeout_seconds": 60.0,
+        }
+        rec = runner.score_one(
+            bundle,
+            run_id=f"ffx-r-{limit_outcome}",
+            run=0,
+            ts="ts",
+            expected_outcome="complete",
+            judge_runner=MockJudgeRunner(),
+            judge_timeout=10.0,
+        )
+        assert rec.outcome_class == limit_outcome
+        assert rec.hard_pass is False
+        assert rec.bundle_summary["outcome_class"] == limit_outcome
+        assert rec.bundle_summary["elapsed_seconds"] == 12.5
+        assert rec.bundle_summary["timeout_seconds"] == 60.0

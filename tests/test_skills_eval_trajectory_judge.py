@@ -147,3 +147,18 @@ def test_score_judge_includes_environment_issues_in_prompt():
     assert "Reported environment issues:" in seen_prompts[0]
     assert "missing_tool" in seen_prompts[0]
     assert "jq missing on PATH" in seen_prompts[0]
+
+
+def test_score_judge_includes_run_outcome_class_in_prompt():
+    seen_prompts: list[str] = []
+
+    class _CapturingRunner(MockJudgeRunner):
+        def run(self, prompt: str, timeout: float):
+            seen_prompts.append(prompt)
+            return super().run(prompt, timeout)
+
+    bundle = _bundle()
+    bundle.outcome_class = "timed_out"
+    score_judge(bundle, runner=_CapturingRunner(), timeout=10.0)
+    assert len(seen_prompts) == 1
+    assert "Run outcome class: timed_out" in seen_prompts[0]

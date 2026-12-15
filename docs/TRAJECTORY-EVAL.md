@@ -98,6 +98,7 @@ trajectory artifact.
   If a whole class is absent (e.g. judge skipped), the available class receives full weight;
   with no components the score is zero. Thus `--no-judge` uses `det_avg`, not half of it.
   `hard_pass` additionally requires `formal` AND `end_result` to pass and `composite ≥ 0.8`.
+- **Outcome classes (`RUN_OUTCOME_CLASSES`)**: `ClaudeTrajectoryDispatcher.run` propagates `MAP_RUN_STARTED_AT` and `MAP_RUN_TIMEOUT_SECONDS` via subprocess environment (without modifying the skill invocation prompt) and records `elapsed_seconds` / `timeout_seconds`. Every scored run receives an explicit `outcome_class`: `completed`, `failed`, `timed_out` (for `TimeoutExpired` / `run_health_report` / `auto-route` / `step_state` timeout stops), or `capped` (for Claude turn/budget caps such as `error_max_turns` / `error_max_budget_usd` or MAP retry/step caps). Limit stops (`timed_out` and `capped`) always force `end_result = 0.0` and `hard_pass = False`, distinct from functional `failed` runs.
 
 ## Repeated runs & flaky detection
 
@@ -106,6 +107,7 @@ across `--runs`:
 
 - `composite_median`, `composite_mean`, `composite_stddev`;
 - `hard_pass_count` / `hard_pass_rate`;
+- `outcome_counts` (`completed`, `failed`, `timed_out`, `capped`) so time-budget or cap stops are reported separately from functional failures and `environment_issues`;
 - **flaky** flag when stddev exceeds the threshold OR `hard_pass` is
   inconsistent across runs (mix of pass/fail).
 
@@ -123,7 +125,10 @@ against a prior run for each fixture and metric. Decision buckets:
 | `no_anchor` | fixture exists only in candidate |
 
 A component-level regression (one judge dimension drops even if composite is a
-tie) is flagged separately and counts toward `n_regressions`. The HTML report
+tie) is flagged separately and counts toward `n_regressions`. When `timed_out`
+or `capped` runs occur, the HTML report (`.limit-warning` banner and per-fixture
+outcome breakdown) and `skill-eval trajectory` CLI summary report limit counts
+separately from functional `failed` runs and `environment_issues`. The HTML report
 (autoescaped — candidate text is untrusted) opens from the run or via `--open`.
 
 ## Output artifacts

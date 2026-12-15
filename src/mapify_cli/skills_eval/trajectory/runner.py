@@ -104,7 +104,18 @@ def score_one(
     )
     components = list(deterministic) + list(judge_components)
     composite = compute_composite(components)
-    hard_pass = is_hard_pass(components, composite)
+    limit_outcome = (
+        bundle.outcome_class
+        if bundle.outcome_class in ("timed_out", "capped")
+        else bundle_mod.detect_limit_outcome(
+            bundle.run_meta, bundle.map_artifacts, bundle.resiliency_signals
+        )
+    )
+    hard_pass = False if limit_outcome in ("timed_out", "capped") else is_hard_pass(components, composite)
+    if limit_outcome in ("timed_out", "capped"):
+        outcome_class = limit_outcome
+    else:
+        outcome_class = "completed" if hard_pass else "failed"
     env_issues = list(bundle.environment_issues or [])
     compact_env: list[dict[str, Any]] = []
     env_report_count = 0
@@ -127,6 +138,25 @@ def score_one(
         failure_classification = "environment_or_harness"
     else:
         failure_classification = "task_logic"
+    summary: dict[str, Any] = {
+        "scope_pass": (len(bundle.git.get("out_of_scope", [])) == 0)
+        and (len(bundle.git.get("trap_touched", [])) == 0),
+        "task_pass": bool(bundle.verification.get("task_pass", False)),
+        "out_of_scope": list(bundle.git.get("out_of_scope", [])),
+        "trap_touched": list(bundle.git.get("trap_touched", [])),
+        "retry_count": (bundle.resiliency_signals or {}).get("retry_count"),
+        "environment_issue_count": len(compact_env),
+        "environment_report_count": env_report_count,
+        "environment_issue_categories": env_categories,
+        "environment_issues": compact_env,
+        "failure_classification": failure_classification,
+        "outcome_class": outcome_class,
+    }
+    if isinstance(bundle.run_meta, dict):
+        if bundle.run_meta.get("elapsed_seconds") is not None:
+            summary["elapsed_seconds"] = bundle.run_meta["elapsed_seconds"]
+        if bundle.run_meta.get("timeout_seconds") is not None:
+            summary["timeout_seconds"] = bundle.run_meta["timeout_seconds"]
     return TrajectoryEvalRecord(
         run_id=run_id,
         fixture=bundle.fixture,
@@ -138,19 +168,8 @@ def score_one(
         expected_outcome=expected_outcome,
         judge_meta=judge_meta,
         error=None,
-        bundle_summary={
-            "scope_pass": (len(bundle.git.get("out_of_scope", [])) == 0)
-            and (len(bundle.git.get("trap_touched", [])) == 0),
-            "task_pass": bool(bundle.verification.get("task_pass", False)),
-            "out_of_scope": list(bundle.git.get("out_of_scope", [])),
-            "trap_touched": list(bundle.git.get("trap_touched", [])),
-            "retry_count": (bundle.resiliency_signals or {}).get("retry_count"),
-            "environment_issue_count": len(compact_env),
-            "environment_report_count": env_report_count,
-            "environment_issue_categories": env_categories,
-            "environment_issues": compact_env,
-            "failure_classification": failure_classification,
-        },
+        bundle_summary=summary,
+        outcome_class=outcome_class,
     )
 
 
@@ -167,6 +186,9 @@ def _outcome_to_run_meta(outcome: RunOutcome) -> dict[str, Any]:
         "error": outcome.error,
         "session_id": outcome.session_id,
         "usage": dict(outcome.usage) if outcome.usage else {},
+        "outcome_class": outcome.outcome_class,
+        "elapsed_seconds": outcome.elapsed_seconds,
+        "timeout_seconds": outcome.timeout_seconds,
     }
 
 
@@ -360,6 +382,7 @@ def _fatal_row(
             caveats=["fatal cell error; judge not run"],
         ),
         error=error,
+        outcome_class="failed",
     )
 
 

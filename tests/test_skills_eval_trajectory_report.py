@@ -210,3 +210,33 @@ def test_render_html_surfaces_and_escapes_environment_issues(tmp_path: Path):
     assert "[harness_tool_defect]" in text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
     assert "<script>alert(1)</script>" not in text
+
+
+def test_render_html_separates_timed_out_and_capped_from_failed(tmp_path: Path):
+    timed = _record("fx", 0, 1.0, 0.0, 0.50)
+    timed.outcome_class = "timed_out"
+    capped = _record("fx", 1, 1.0, 0.0, 0.50)
+    capped.outcome_class = "capped"
+    failed = _record("fx", 2, 1.0, 0.0, 0.50)
+    failed.outcome_class = "failed"
+    anchor = [_record("fx", 0, 1.0, 0.9, 0.90)]
+
+    report = build_report(
+        [timed, capped, failed],
+        anchor,
+        candidate_path="c.jsonl",
+        anchor_path="a.jsonl",
+    )
+    assert report.n_timed_out_runs == 1
+    assert report.n_capped_runs == 1
+    assert report.n_failed_runs == 1
+    cmp_ = _by_fixture(report, "fx")
+    assert cmp_.has_limit_stops is True
+
+    html_path = tmp_path / "limits.html"
+    render_comparison_to_path(report, html_path)
+    text = html_path.read_text(encoding="utf-8")
+    assert 'class="limit-warning"' in text
+    assert "timed_out=1" in text
+    assert "capped=1" in text
+    assert "failed=1" in text

@@ -245,3 +245,15 @@ def test_gates_surface_environment_issues_without_penalizing_tool_use():
         ev.ref == "environment-issues.json" and ev.severity == "warning"
         for ev in comps["tool_use"].evidence
     )
+
+
+def test_end_result_fails_when_outcome_is_timed_out_or_capped():
+    for limit_outcome in ("timed_out", "capped"):
+        b = _bundle_with(task_pass=True, resiliency={})
+        b.outcome_class = limit_outcome
+        comps = {c.name: c for c in gates.score_deterministic(b, expected_outcome="complete")}
+        assert comps["end_result"].score == 0.0
+        assert any(
+            ev.severity == "critical" and ev.ref == f"run:{limit_outcome}"
+            for ev in comps["end_result"].evidence
+        )

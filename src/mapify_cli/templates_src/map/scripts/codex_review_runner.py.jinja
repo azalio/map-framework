@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import time
+from collections.abc import Callable
 from typing import Any
 
 import map_step_runner as runner
@@ -69,7 +70,16 @@ def compact_bundle(branch: str) -> str:
 class Delivery:
     """ACK only exact host-completed dynamic results, with durable replay after interruption."""
 
-    def __init__(self, branch: str, round_id: str, state: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        branch: str,
+        round_id: str,
+        state: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+        started_monotonic: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.branch, self.round_id, self.state = branch, round_id, state
         self.directory = runner._review_branch_dir(branch) / "review-context-delivery" / state["session_id"]
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -80,6 +90,38 @@ class Delivery:
         self.transfers = 0
         self.resize_pending = False
         self.finalization_token = ""
+        self._clock = clock
+        self._started_monotonic = (
+            float(clock())
+            if (
+                started_monotonic is None
+                or isinstance(started_monotonic, bool)
+                or not isinstance(started_monotonic, (int, float))
+                or not math.isfinite(started_monotonic)
+            )
+            else float(started_monotonic)
+        )
+        self._last_elapsed = 0.0
+        self.timeout_seconds: float | None = (
+            float(timeout_seconds)
+            if (
+                not isinstance(timeout_seconds, bool)
+                and isinstance(timeout_seconds, (int, float))
+                and math.isfinite(timeout_seconds)
+                and timeout_seconds > 0
+            )
+            else None
+        )
+
+    def _timing_fields(self) -> dict[str, float]:
+        now = float(self._clock())
+        elapsed = max(0.0, now - self._started_monotonic)
+        elapsed = max(self._last_elapsed, elapsed)
+        self._last_elapsed = elapsed
+        fields: dict[str, float] = {"elapsed_seconds": round(elapsed, 3)}
+        if self.timeout_seconds is not None:
+            fields["timeout_seconds"] = round(self.timeout_seconds, 3)
+        return fields
 
     def refresh(self) -> dict[str, Any]:
         self.state = require_success(runner.review_context_status(self.state["session_id"], self.round_id, branch=self.branch))
@@ -105,7 +147,12 @@ class Delivery:
                 read = self.read_cursor
         if state["status"] == "context_ready" and not read:
             self.finalization_token = state["finalization_token"]
-            text = json.dumps({**state, "instruction": "All required context is delivered. Finalize now with context_receipt."})
+            payload = {
+                **state,
+                **self._timing_fields(),
+                "instruction": "All required context is delivered. Finalize now with context_receipt.",
+            }
+            text = json.dumps(payload, ensure_ascii=True)
             return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
         pending = state.get("pending_chunk")
         missing = pending or (state["remaining"][0] if state["remaining"] else {})
@@ -131,9 +178,11 @@ class Delivery:
         require_success(chunk)
         if chunk.get("status") == "context_request_rejected":
             reply = {k: chunk[k] for k in ("status", "reason", "message", "total_lines", "candidates", "truncated") if k in chunk}
+            reply.update(self._timing_fields())
             return {"success": False, "contentItems": [{"type": "inputText", "text": json.dumps(reply)}]}
         visible = {name: chunk[name] for name in ("status", "resource_id", "content", "eof")}
         visible["delivery_id"] = params["callId"]  # Distinguish consecutive pages with identical text.
+        visible.update(self._timing_fields())
         text = json.dumps(visible, ensure_ascii=True)
         self.pending = {"call_id": params["callId"], "text": text, "chunk": chunk, "host_completed": False}
         if read:
@@ -142,9 +191,9 @@ class Delivery:
         runner._write_json_file(self.pending_file, self.pending)
         return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
 
-    @staticmethod
-    def reject(message: str) -> dict[str, Any]:
-        text = json.dumps({"status": "context_request_rejected", "message": message})
+    def reject(self, message: str) -> dict[str, Any]:
+        payload = {"status": "context_request_rejected", "message": message, **self._timing_fields()}
+        text = json.dumps(payload)
         return {"success": False, "contentItems": [{"type": "inputText", "text": text}]}
 
     def observe(self, event: dict[str, Any]) -> None:
@@ -238,7 +287,13 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
     state = require_success(runner.bind_review_context(role, context_id, identity, row["round_id"],
                                                       ordering=ordering, branch=branch))
     require_success(runner._record_codex_host_capability(state["session_id"], proof, row["round_id"], branch=branch))
-    delivery = Delivery(branch, row["round_id"], state)
+    delivery = Delivery(
+        branch,
+        row["round_id"],
+        state,
+        timeout_seconds=getattr(host, "timeout", None),
+        started_monotonic=getattr(host, "started_at", None),
+    )
     host.on_tool, host.on_event = delivery.respond, delivery.observe
     message = str(entry["prompt"]).split("\n\nPARENT-SERVED IMMUTABLE REVIEW CONTEXT", 1)[0]
     message += f"\nReviewer role: {role}. Context ID: {context_id}." + GUIDANCE
@@ -328,6 +383,7 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
     isolated = active.get("host_capability", {}).get("isolated_catalog") is True
     fresh = False
     reconnects = 0
+    role_started = time.monotonic()
     while True:
         previous, saved = _saved_review(branch, row, entry["context_transport"]["context_id"],
                                        role, ordering, shard, candidate_recheck)
@@ -336,6 +392,14 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
         host = None
         try:
             host = CodexReviewHost(timeout=timeout, isolated=isolated)
+            if getattr(host, "timeout", None) is None:
+                host.timeout = timeout
+            existing_start = getattr(host, "started_at", None)
+            host.started_at = (
+                role_started
+                if (isinstance(existing_start, bool) or not isinstance(existing_start, (int, float)))
+                else min(float(existing_start), role_started)
+            )
             return _review_one(host, branch, row, role, entry, ordering, shard, candidate_recheck,
                                previous="" if fresh else previous)
         except (TransportInterrupted, ConnectionError) as exc:

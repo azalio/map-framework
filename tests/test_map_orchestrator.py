@@ -7350,5 +7350,130 @@ def test_state_boolean_controls_plan_approval(tmp_path, approved):
         assert path.read_bytes() == before
 
 
+def test_orchestrator_step_responses_emit_monotonic_elapsed_without_countdown(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAP_RUN_TIMEOUT_SECONDS", "450")
+    branch_dir = tmp_path / ".map" / "feature"
+    branch_dir.mkdir(parents=True)
+    (branch_dir / "blueprint.json").write_text(
+        json.dumps(
+            {
+                "subtasks": [
+                    {
+                        "id": "ST-001",
+                        "title": "Step one",
+                        "description": "First step",
+                        "dependencies": [],
+                        "affected_files": ["a.py"],
+                        "validation_criteria": ["pytest passes"],
+                    }
+                ],
+                "execution_order": ["ST-001"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    current_now = [datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)]
+
+    class _FakeDateTime:
+        @staticmethod
+        def now(tz=None):
+            del tz
+            return current_now[0]
+
+        @staticmethod
+        def fromisoformat(value):
+            return datetime.fromisoformat(value)
+
+        @staticmethod
+        def fromtimestamp(value, tz=None):
+            return datetime.fromtimestamp(value, tz=tz)
+
+    monkeypatch.setattr(map_orchestrator, "datetime", _FakeDateTime)
+
+    init_res = map_orchestrator.initialize_workflow("Build feature", "feature")
+    assert init_res["elapsed_seconds"] >= 0.0
+    assert init_res["timeout_seconds"] == 450.0
+
+    # Mark plan reviewed so workflow progresses cleanly, then simulate compaction marker.
+    state_path = branch_dir / "step_state.json"
+    state = map_orchestrator.StepState.load(state_path)
+    state.started_at = "2026-12-15T10:00:00Z"
+    state.plan_approved = True
+    state.subtask_phases["ST-001"] = "2.2"
+    state.current_step_phase = "ACTOR"
+    state.current_step_id = "2.3"
+    state.pending_steps = ["2.3", "2.4"]
+    state.save(state_path)
+    (branch_dir / "pre_compact_snapshot.json").write_text(
+        json.dumps({"compacted": True}), encoding="utf-8"
+    )
+
+    current_now[0] = datetime(2026, 12, 15, 10, 0, 5, tzinfo=UTC)
+    peek1 = map_orchestrator.peek_current_step("feature")
+    current_now[0] = datetime(2026, 12, 15, 10, 0, 2, tzinfo=UTC)  # backward skew
+    nxt = map_orchestrator.get_next_step("feature")
+    current_now[0] = datetime(2026, 12, 15, 10, 0, 12, tzinfo=UTC)
+    peek2 = map_orchestrator.peek_current_step("feature")
+
+    assert peek1["elapsed_seconds"] == 5.0
+    assert nxt["elapsed_seconds"] >= peek1["elapsed_seconds"]
+    assert peek2["elapsed_seconds"] >= nxt["elapsed_seconds"]
+    for payload in (init_res, peek1, nxt, peek2):
+        assert payload["timeout_seconds"] == 450.0
+        for forbidden in (
+            "remaining_context_tokens",
+            "context_remaining_seconds",
+            "context_window_remaining",
+            "remaining_tokens",
+        ):
+            assert forbidden not in payload
+
+
+def test_orchestrator_monitor_cap_sets_capped_preserves_checkpoint_and_briefing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    branch_dir = tmp_path / ".map" / "feature"
+    branch_dir.mkdir(parents=True)
+    state_path = branch_dir / "step_state.json"
+    state = map_orchestrator.StepState(
+        started_at="2026-12-15T10:00:00Z",
+        subtask_sequence=["ST-001"],
+        current_subtask_id="ST-001",
+        current_step_id="2.4",
+        current_step_phase="MONITOR",
+        pending_steps=["2.3", "2.4"],
+        retry_count=2,
+        max_retries=2,
+    )
+    state.save(state_path)
+
+    res = map_orchestrator.monitor_failed("feature", feedback="still failing")
+    assert res["status"] == "max_retries"
+    assert res["outcome"] == "capped"
+    assert res["elapsed_seconds"] >= 0.0
+
+    saved = map_orchestrator.StepState.load(state_path)
+    assert saved.workflow_status == "CAPPED"
+    assert saved.pending_steps == ["2.3", "2.4"]
+
+    briefing = map_orchestrator.build_resume_briefing("feature")
+    assert briefing["stop_outcome"] == "capped"
+    assert any("capped" in item for item in briefing["next_action"])
+
+    # Also test timed_out surface via auto-route.json.
+    saved.workflow_status = "TIMED_OUT"
+    saved.save(state_path)
+    timed_briefing = map_orchestrator.build_resume_briefing("feature")
+    assert timed_briefing["stop_outcome"] == "timed_out"
+    assert any("timed_out" in item for item in timed_briefing["next_action"])
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

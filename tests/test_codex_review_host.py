@@ -1237,3 +1237,107 @@ def test_candidate_recheck_routes_dependency_witnesses_to_the_original_shard():
     outside = {"id": "RVC-2", "evidence_refs": [{"file_path": "outside.py"}]}
     with pytest.raises(host.HostError, match="outside the admitted shards"):
         driver._candidate_recheck_messages([candidate, outside], shards)
+
+
+def test_delivery_respond_emits_monotonic_elapsed_without_mutating_prompt_or_breaking_ack(
+    repo, monkeypatch
+):
+    del repo
+    Path("first.py").write_text("value = 2\n")
+    admission = runner.begin_review_run(
+        branch="feature", provider="codex", mode="lightweight", round_id="host-timing"
+    )
+    assert admission["status"] == "success", admission
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    prompts_before = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
+    state = runner.bind_review_context(
+        "monitor",
+        prompts_before["context_transport"]["context_id"],
+        "thread",
+        "host-timing",
+        branch="feature",
+    )
+
+    ticks = iter([100.0, 105.0, 103.0, 112.5, 118.0])  # 103.0 tests backward skew
+    delivery = driver.Delivery(
+        "feature",
+        "host-timing",
+        state,
+        timeout_seconds=300.0,
+        started_monotonic=100.0,
+        clock=lambda: next(ticks),
+    )
+
+    seen_elapsed: list[float] = []
+    # 1. Argument rejection carries elapsed_seconds & timeout_seconds.
+    bad_resp = delivery.respond({"arguments": {"bad_arg": 1}, "callId": "bad-1"})
+    assert bad_resp["success"] is False
+    bad_payload = json.loads(bad_resp["contentItems"][0]["text"])
+    seen_elapsed.append(bad_payload["elapsed_seconds"])
+    assert bad_payload["timeout_seconds"] == 300.0
+
+    # 2. Normal chunk delivery + ACK proof.
+    chunk_resp = delivery.respond({"arguments": {}, "callId": "chunk-1"})
+    assert chunk_resp["success"] is True
+    chunk_payload = json.loads(chunk_resp["contentItems"][0]["text"])
+    seen_elapsed.append(chunk_payload["elapsed_seconds"])
+    assert chunk_payload["timeout_seconds"] == 300.0
+    complete_result(delivery, chunk_resp, "chunk-1")
+    assert delivery.transfers == 1
+
+    # 3. Subsequent delivery/reject with backward clock tick stays monotonic (not below prior).
+    rej_resp = delivery.respond({"arguments": {"resource_id": "nonexistent.py"}, "callId": "bad-2"})
+    assert rej_resp["success"] is False
+    rej_payload = json.loads(rej_resp["contentItems"][0]["text"])
+    seen_elapsed.append(rej_payload["elapsed_seconds"])
+
+    # 4. Consume remaining chunks until context_ready.
+    ready_payload = None
+    for idx in range(20):
+        ticks = iter([112.5 + idx, 118.0 + idx])  # keep clock monotonic if needed
+        delivery._clock = lambda value=112.5 + idx: value  # type: ignore[method-assign]
+        resp = delivery.respond({"arguments": {}, "callId": f"step-{idx}"})
+        payload = json.loads(resp["contentItems"][0]["text"])
+        seen_elapsed.append(payload["elapsed_seconds"])
+        if payload["status"] == "context_ready":
+            ready_payload = payload
+            break
+        complete_result(delivery, resp, f"step-{idx}")
+
+    assert ready_payload is not None
+    assert ready_payload["timeout_seconds"] == 300.0
+    assert seen_elapsed == sorted(seen_elapsed)
+    assert seen_elapsed[0] == 0.0
+    assert seen_elapsed[-1] >= 12.5
+    for forbid in ("remaining_context_tokens", "context_window_remaining", "remaining_seconds"):
+        assert forbid not in chunk_payload
+        assert forbid not in ready_payload
+
+    # Base role prompt and previously built prompts remain byte-for-byte identical.
+    prompts_after = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
+    assert prompts_after["prompt"] == prompts_before["prompt"]
+    assert "elapsed_seconds" not in prompts_after["prompt"]
+
+
+def test_codex_review_driver_keeps_base_prompt_immutable_with_timeout(repo, monkeypatch):
+    del repo
+    Path("first.py").write_text("value = 2\n")
+    prompts_sent: list[str] = []
+
+    class RecordingHost(SimulatedHost):
+        def turn(self, message):
+            prompts_sent.append(message)
+            return super().turn(message)
+
+    runner.begin_review_run(
+        branch="feature",
+        provider="codex",
+        round_id="host-e2e",
+        mode="lightweight",
+        scheduled_reviewers=["monitor"],
+    )
+    runner.create_review_bundle(branch="feature")
+    monkeypatch.setattr(driver, "CodexReviewHost", RecordingHost)
+    driver.run("feature", timeout=240.0)
+    assert len(prompts_sent) == 1
+    assert "elapsed_seconds" not in prompts_sent[0]

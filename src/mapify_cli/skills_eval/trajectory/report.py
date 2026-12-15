@@ -20,6 +20,7 @@ from typing import Any
 from mapify_cli.skills_eval.trajectory.eval_schema import (
     COMPONENT_NAMES,
     REGRESSION_DELTA,
+    RUN_OUTCOME_CLASSES,
     TIE_EPSILON,
 )
 from mapify_cli.skills_eval.trajectory.repeated import (
@@ -88,6 +89,22 @@ class FixtureComparison:
     def failure_origin(self) -> str:
         return self.candidate.failure_origin
 
+    @property
+    def timed_out_count(self) -> int:
+        return self.candidate.timed_out_count
+
+    @property
+    def capped_count(self) -> int:
+        return self.candidate.capped_count
+
+    @property
+    def failed_count(self) -> int:
+        return self.candidate.failed_count
+
+    @property
+    def has_limit_stops(self) -> bool:
+        return self.timed_out_count > 0 or self.capped_count > 0
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "fixture": self.fixture,
@@ -99,6 +116,11 @@ class FixtureComparison:
             "regression_components": list(self.regression_components),
             "has_environment_issues": self.has_environment_issues,
             "failure_origin": self.failure_origin,
+            "timed_out_count": self.timed_out_count,
+            "capped_count": self.capped_count,
+            "failed_count": self.failed_count,
+            "has_limit_stops": self.has_limit_stops,
+            "outcome_counts": dict(self.candidate.outcome_counts),
         }
 
 
@@ -117,6 +139,29 @@ class ComparisonReport:
         return sum(1 for c in self.comparisons if c.has_environment_issues)
 
     @property
+    def n_limit_stop_fixtures(self) -> int:
+        return sum(1 for c in self.comparisons if c.has_limit_stops)
+
+    @property
+    def n_timed_out_runs(self) -> int:
+        return sum(c.timed_out_count for c in self.comparisons)
+
+    @property
+    def n_capped_runs(self) -> int:
+        return sum(c.capped_count for c in self.comparisons)
+
+    @property
+    def n_failed_runs(self) -> int:
+        return sum(c.failed_count for c in self.comparisons)
+
+    @property
+    def outcome_counts(self) -> dict[str, int]:
+        return {
+            name: sum(c.candidate.outcome_counts.get(name, 0) for c in self.comparisons)
+            for name in RUN_OUTCOME_CLASSES
+        }
+
+    @property
     def n_fixtures(self) -> int:
         return len(self.comparisons)
 
@@ -126,6 +171,11 @@ class ComparisonReport:
             "anchor_path": self.anchor_path,
             "comparisons": [c.to_dict() for c in self.comparisons],
             "n_environment_issue_fixtures": self.n_environment_issue_fixtures,
+            "n_limit_stop_fixtures": self.n_limit_stop_fixtures,
+            "n_timed_out_runs": self.n_timed_out_runs,
+            "n_capped_runs": self.n_capped_runs,
+            "n_failed_runs": self.n_failed_runs,
+            "outcome_counts": self.outcome_counts,
         }
 
 
@@ -260,6 +310,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .decision-no_anchor { color: #6e7781; font-style: italic; }
   .regressions { background: #ffeef0; border: 1px solid #ffb3b9; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
   .env-warning { background: #fff8c5; border: 1px solid #d4a72c; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
+  .limit-warning { background: #fff1e5; border: 1px solid #d17b24; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
   .failure-origin { color: #57606a; font-size: 0.85rem; margin-top: 0.25rem; }
   .ok { background: #effff4; border: 1px solid #b3e6c0; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
   code { background: #f6f8fa; padding: 0.1rem 0.25rem; border-radius: 3px; }
@@ -279,6 +330,9 @@ _HTML_TEMPLATE = """<!doctype html>
 {% endif %}
 {% if report.n_environment_issue_fixtures > 0 %}
 <div class="env-warning">⚠ Environment or harness issues were reported in <strong>{{ report.n_environment_issue_fixtures }}</strong> fixture(s) — separate stand/fixture failures from task-logic regressions before concluding a model regression.</div>
+{% endif %}
+{% if report.n_timed_out_runs > 0 or report.n_capped_runs > 0 %}
+<div class="limit-warning">⏱ Limit stops detected across candidate runs: <strong>timed_out={{ report.n_timed_out_runs }}</strong>, <strong>capped={{ report.n_capped_runs }}</strong> (failed={{ report.n_failed_runs }}) — separate limit stops from functional failures.</div>
 {% endif %}
 {% for c in report.comparisons %}
 <h2>{{ c.fixture }} — <span class="decision-{{ c.decision }}">{{ c.decision }}</span></h2>
@@ -303,6 +357,7 @@ _HTML_TEMPLATE = """<!doctype html>
 </table>
 <div>
   candidate: hard_pass {{ c.candidate.hard_pass_count }}/{{ c.candidate.n }},
+  outcomes: completed={{ c.candidate.completed_count }}, failed={{ c.candidate.failed_count }}, timed_out={{ c.candidate.timed_out_count }}, capped={{ c.candidate.capped_count }},
   stddev {{ "%.3f"|format(c.candidate.composite_stddev) }}
   {% if c.candidate.flaky %}<span class="flaky">⚠ flaky ({{ c.candidate.flaky_reasons|join("; ") }})</span>{% endif %}
 </div>

@@ -281,6 +281,8 @@ RUN_HEALTH_TERMINAL_STATUSES = {
     "blocked",
     "won't_do",
     "superseded",
+    "timed_out",
+    "capped",
 }
 RUN_HEALTH_REQUIRED_KEYS = {
     "schema_version",
@@ -783,6 +785,137 @@ def _cli_flags_guard(known: frozenset[str], usage: str) -> None:
 def _utc_timestamp() -> str:
     """Return an unambiguous RFC3339 UTC timestamp."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+_ELAPSED_HIGH_WATER: dict[tuple[str, str], float] = {}
+
+
+def _parse_positive_timeout(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def _resolve_autonomous_timeout(
+    explicit_timeout: object = None,
+    artifact: Mapping[str, object] | None = None,
+    state: Mapping[str, object] | None = None,
+) -> float | None:
+    for candidate in (
+        explicit_timeout,
+        artifact.get("timeout_seconds") if isinstance(artifact, Mapping) else None,
+        state.get("timeout_seconds") if isinstance(state, Mapping) else None,
+        os.environ.get("MAP_RUN_TIMEOUT_SECONDS"),
+        _read_map_config_scalars(Path.cwd()).get("run_timeout_seconds"),
+    ):
+        parsed = _parse_positive_timeout(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _parse_started_at(raw: object) -> datetime | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val):
+            try:
+                return datetime.fromtimestamp(val, tz=UTC)
+            except (OSError, OverflowError, ValueError):
+                return None
+        return None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except ValueError:
+        pass
+    try:
+        epoch = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(epoch):
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _compute_monotonic_elapsed(
+    started_raw: object,
+    previous_elapsed: object = None,
+    *,
+    scope_key: str = "",
+) -> float:
+    started_dt = _parse_started_at(started_raw)
+    raw_elapsed = (
+        max(0.0, (datetime.now(UTC) - started_dt).total_seconds())
+        if started_dt is not None
+        else 0.0
+    )
+    prev_saved = 0.0
+    if (
+        not isinstance(previous_elapsed, bool)
+        and isinstance(previous_elapsed, (int, float))
+        and math.isfinite(float(previous_elapsed))
+        and float(previous_elapsed) >= 0.0
+    ):
+        prev_saved = float(previous_elapsed)
+    hw_id = (
+        f"{scope_key}:{started_raw or ''}"
+        if scope_key
+        else str(started_raw or "__default__")
+    )
+    hw_key = (str(Path.cwd()), hw_id)
+    prev_mem = _ELAPSED_HIGH_WATER.get(hw_key, 0.0)
+    elapsed = max(0.0, raw_elapsed, prev_saved, prev_mem)
+    _ELAPSED_HIGH_WATER[hw_key] = elapsed
+    return round(elapsed, 3)
+
+
+def _timing_fields(
+    started_raw: object,
+    previous_elapsed: object = None,
+    *,
+    explicit_timeout: object = None,
+    artifact: Mapping[str, object] | None = None,
+    state: Mapping[str, object] | None = None,
+    scope_key: str = "",
+) -> dict[str, float]:
+    fields: dict[str, float] = {
+        "elapsed_seconds": _compute_monotonic_elapsed(
+            started_raw, previous_elapsed, scope_key=scope_key
+        )
+    }
+    timeout = _resolve_autonomous_timeout(
+        explicit_timeout=explicit_timeout,
+        artifact=artifact,
+        state=state,
+    )
+    if timeout is not None:
+        fields["timeout_seconds"] = round(timeout, 3)
+    return fields
 
 
 def _parse_boolish(value: object) -> bool:
@@ -5909,7 +6042,21 @@ def _derive_terminal_status(state: dict[str, object]) -> str:
         or current_phase == "COMPLETE"
     ):
         return "complete"
-    if workflow_status in {"BLOCKED", "MAX_RETRIES"}:
+    if workflow_status in {"TIMED_OUT", "TIMEOUT"}:
+        return "timed_out"
+    if workflow_status in {"CAPPED", "MAX_RETRIES", "CIRCUIT_BREAKER"}:
+        return "capped"
+    max_retries = _as_int(state.get("max_retries"))
+    retry_count = _as_int(state.get("retry_count"))
+    subtask_retry_counts = _as_dict(state.get("subtask_retry_counts"))
+    max_subtask_retry = max(
+        [_as_int(value) for value in subtask_retry_counts.values()] or [0]
+    )
+    if max_retries > 0 and (
+        retry_count > max_retries or max_subtask_retry > max_retries
+    ):
+        return "capped"
+    if workflow_status == "BLOCKED":
         return "blocked"
     if workflow_status in {"SUPERSEDED"}:
         return "superseded"
@@ -6201,18 +6348,20 @@ def write_run_health_report(
     workflow: str = "map-efficient",
     terminal_status: str = "",
     branch: str | None = None,
+    timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     """Write a machine-readable workflow health report for diagnosis/resume.
 
     The report intentionally summarizes existing branch artifacts instead of
     inventing a new workflow state source. Callers can run it at normal closeout,
-    after a blocked run, or during resume diagnostics.
+    after a blocked/timed_out/capped run, or during resume diagnostics.
     """
     branch_name = branch or get_branch_name()
     branch_dir = get_branch_dir(branch_name)
     branch_dir.mkdir(parents=True, exist_ok=True)
     step_state_path = branch_dir / "step_state.json"
     state = _read_json_file(step_state_path) or {}
+    auto_data = _read_json_file(branch_dir / "auto-route.json") or {}
 
     status = (terminal_status or "").strip().lower() or _derive_terminal_status(state)
     if status not in RUN_HEALTH_TERMINAL_STATUSES:
@@ -6220,6 +6369,30 @@ def write_run_health_report(
             "status": "error",
             "message": f"Invalid terminal_status: {terminal_status}",
         }
+
+    saved_elapsed_candidates = [
+        float(val)
+        for val in (state.get("last_elapsed_seconds"), auto_data.get("elapsed_seconds"))
+        if (
+            not isinstance(val, bool)
+            and isinstance(val, (int, float))
+            and math.isfinite(float(val))
+            and float(val) >= 0.0
+        )
+    ]
+    prev_elapsed = max(saved_elapsed_candidates) if saved_elapsed_candidates else 0.0
+    timing = _timing_fields(
+        started_raw=(
+            auto_data.get("started_at")
+            or state.get("started_at")
+            or os.environ.get("MAP_RUN_STARTED_AT")
+        ),
+        previous_elapsed=prev_elapsed,
+        explicit_timeout=timeout_seconds,
+        artifact=auto_data,
+        state=state,
+        scope_key=f"run:{branch_name}",
+    )
 
     completed_steps = state.get("completed_steps")
     pending_steps = state.get("pending_steps")
@@ -6242,6 +6415,12 @@ def write_run_health_report(
         "branch": branch_name,
         "minimality": _load_minimality_level(Path.cwd()),
         "terminal_status": status,
+        "elapsed_seconds": timing["elapsed_seconds"],
+        **(
+            {"timeout_seconds": timing["timeout_seconds"]}
+            if "timeout_seconds" in timing
+            else {}
+        ),
         "current_step_id": state.get("current_step_id") or None,
         "current_step_phase": state.get("current_step_phase") or None,
         "current_subtask_id": state.get("current_subtask_id") or None,
@@ -6298,6 +6477,7 @@ def write_run_health_report(
         "path": str(report_path),
         "manifest_path": manifest_result["path"],
         "terminal_status": status,
+        **timing,
     }
 
 
@@ -6336,6 +6516,8 @@ def _validate_run_health_report_shape(report: Mapping[str, object]) -> list[str]
         "current_subtask_id",
         "minimality",
         "research",
+        "elapsed_seconds",
+        "timeout_seconds",
     }
     for key in sorted(RUN_HEALTH_REQUIRED_KEYS - set(report)):
         errors.append(f"missing required field: {key}")
@@ -6349,6 +6531,24 @@ def _validate_run_health_report_shape(report: Mapping[str, object]) -> list[str]
     for key in ("schema_version", "generated_at", "workflow", "branch"):
         if key in report and not isinstance(report.get(key), str):
             errors.append(f"{key} must be a string")
+    if "elapsed_seconds" in report:
+        elapsed_val = report.get("elapsed_seconds")
+        if (
+            isinstance(elapsed_val, bool)
+            or not isinstance(elapsed_val, (int, float))
+            or not math.isfinite(float(elapsed_val))
+            or float(elapsed_val) < 0
+        ):
+            errors.append("elapsed_seconds must be a non-negative finite number")
+    if "timeout_seconds" in report:
+        timeout_val = report.get("timeout_seconds")
+        if (
+            isinstance(timeout_val, bool)
+            or not isinstance(timeout_val, (int, float))
+            or not math.isfinite(float(timeout_val))
+            or float(timeout_val) <= 0
+        ):
+            errors.append("timeout_seconds must be a positive finite number")
     minimality = report.get("minimality")
     if minimality is not None and (not isinstance(minimality, str) or minimality not in VALID_MINIMALITY_LEVELS):
         errors.append("minimality must be one of: off, lite, full, ultra")
@@ -6556,12 +6756,15 @@ def validate_run_health_report(
                 "complete report must include a final verifier signal or verification summary artifact"
             )
 
-    if max_retries > 0 and retry_count > max_retries:
-        errors.append(f"retry_count {retry_count} exceeds max_retries {max_retries}")
-    if max_retries > 0 and max_subtask_retry_count > max_retries:
-        errors.append(
-            f"max_subtask_retry_count {max_subtask_retry_count} exceeds max_retries {max_retries}"
-        )
+    if terminal_status != "capped":
+        if max_retries > 0 and retry_count > max_retries:
+            errors.append(
+                f"retry_count {retry_count} exceeds max_retries {max_retries}"
+            )
+        if max_retries > 0 and max_subtask_retry_count > max_retries:
+            errors.append(
+                f"max_subtask_retry_count {max_subtask_retry_count} exceeds max_retries {max_retries}"
+            )
 
     if hook_status in {"", "unknown", "skipped", "degraded", "error"} and not hook_reason:
         errors.append(
@@ -6570,7 +6773,7 @@ def validate_run_health_report(
 
     if terminal_status == "pending" and pending_step_count == 0:
         warnings.append("pending report has no pending steps")
-    if terminal_status in {"blocked", "superseded"} and not _artifact_present(report, "step_state"):
+    if terminal_status in {"blocked", "superseded", "timed_out", "capped"} and not _artifact_present(report, "step_state"):
         warnings.append(f"{terminal_status} report has no step_state artifact")
 
     valid = not errors
@@ -24578,6 +24781,11 @@ _AUTO_ROUTE_NEXT_COMMAND: dict[str, str] = {
 # statuses (e.g. "monitor_rejected") that fall through to in_progress.
 AUTO_PHASE_TERMINAL_SUCCESS_STATUSES = frozenset({"completed"})
 AUTO_PHASE_ABORT_STATUSES = frozenset({"aborted", "failed"})
+AUTO_PHASE_TIMED_OUT_STATUSES = frozenset({"timed_out", "timeout"})
+AUTO_PHASE_CAPPED_STATUSES = frozenset({"capped", "max_retries", "circuit_breaker"})
+AUTO_CHAIN_TERMINAL_STATUSES = frozenset(
+    {"aborted", "blocked", "completed", "timed_out", "capped"}
+)
 
 # /map-auto routed phase chains (issue #621): phase completion and route
 # completion are separate. A route reaches chain_status="completed" only when
@@ -24648,15 +24856,16 @@ def route_task(
     dry_run: bool = False,
     *,
     low_risk_scope: tuple[int, int] | None = None,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Select a route for /map-auto and persist the decision (issue #414).
 
     Wraps _select_route with the write side of the routing contract: writes
-    .map/<branch>/auto-route.json (all ten AUTO_ROUTE_SCHEMA fields) and
-    registers the `auto_route` manifest stage in the same call, so the route
-    selection is never observable only in stdout. `phases` is always
-    initialized empty here -- record_auto_phase (a later subcommand) is the
-    sole writer of that ledger.
+    .map/<branch>/auto-route.json (AUTO_ROUTE_SCHEMA fields + monotonic
+    elapsed_seconds and optional timeout_seconds) and registers the
+    `auto_route` manifest stage in the same call, so the route selection is
+    never observable only in stdout. `phases` is always initialized empty here
+    -- record_auto_phase (a later subcommand) is the sole writer of that ledger.
 
     `executed` and `chain_status` are always set together in one atomic
     artifact write: non-dry-run -> executed=True, chain_status="in_progress";
@@ -24671,8 +24880,10 @@ def route_task(
          chain_status "in_progress" refuses to re-route -- returns
          status="refused" with recovery guidance, leaving the artifact
          and manifest untouched. chain_status in
-         {recommended_only, blocked, completed, aborted} may be re-routed
-         (the prior selected_route is preserved in route_history).
+         {recommended_only, blocked, completed, aborted, timed_out, capped}
+         may be re-routed (the prior selected_route is preserved in
+         route_history; existing step_state.json checkpoint routes to
+         map-resume).
       2. Hard-stop holds: a pending dangerous_action or safety_guardrail
          hold (HARD_STOP_HOLD_KINDS) blocks the chain -- chain_status
          "blocked", executed False, blocked_by populated with the pending
@@ -24705,12 +24916,20 @@ def route_task(
                 "python3", ".map/scripts/map_step_runner.py", "record_auto_phase",
                 "map-fast", "aborted", f"--branch={branch_name}", "--reason", "Interrupted map-fast",
             ])
+        prior_timing = _timing_fields(
+            started_raw=prior.get("started_at") or os.environ.get("MAP_RUN_STARTED_AT"),
+            previous_elapsed=prior.get("elapsed_seconds"),
+            explicit_timeout=timeout_seconds,
+            artifact=prior,
+            scope_key=f"run:{branch_name}",
+        )
         return {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
             "reason": reason,
             "next_command": next_command,
+            **prior_timing,
         }
 
     if low_risk_scope is not None and (
@@ -24776,6 +24995,18 @@ def route_task(
                 "prior plan or confirm intent) before routing."
             )
 
+    started_at = _utc_timestamp()
+    _ELAPSED_HIGH_WATER[(str(Path.cwd()), f"run:{branch_name}:{started_at}")] = 0.0
+    step_state_snapshot = _read_json_file(artifact_path.parent / "step_state.json")
+    resolved_timeout = _resolve_autonomous_timeout(
+        explicit_timeout=timeout_seconds,
+        artifact=None,
+        state=step_state_snapshot if isinstance(step_state_snapshot, Mapping) else None,
+    )
+    timing: dict[str, float] = {"elapsed_seconds": 0.0}
+    if resolved_timeout is not None:
+        timing["timeout_seconds"] = round(resolved_timeout, 3)
+
     artifact: dict[str, object] = {
         "schema_version": "1.0",
         "task_summary": _sanitize_for_json(task),
@@ -24785,6 +25016,13 @@ def route_task(
         "next_command": next_command,
         "executed": executed,
         "chain_status": chain_status,
+        "started_at": started_at,
+        "elapsed_seconds": timing["elapsed_seconds"],
+        **(
+            {"timeout_seconds": timing["timeout_seconds"]}
+            if "timeout_seconds" in timing
+            else {}
+        ),
         "phases": [],
         "route_history": route_history,
     }
@@ -24814,6 +25052,7 @@ def route_task(
         "next_command": next_command,
         "executed": executed,
         "blocked_by": blocked_by,
+        **timing,
     }
     if chain_status == "blocked":
         result["block_reason"] = block_reason
@@ -24918,7 +25157,13 @@ def record_auto_phase(
         }
 
     terminal_chain_status = artifact.get("chain_status")
-    if terminal_chain_status in {"aborted", "blocked", "completed"}:
+    if terminal_chain_status in AUTO_CHAIN_TERMINAL_STATUSES:
+        prior_timing = _timing_fields(
+            started_raw=artifact.get("started_at") or os.environ.get("MAP_RUN_STARTED_AT"),
+            previous_elapsed=artifact.get("elapsed_seconds"),
+            artifact=artifact,
+            scope_key=f"run:{branch_name}",
+        )
         refusal: dict[str, Any] = {
             "status": "refused",
             "branch": branch_name,
@@ -24931,8 +25176,10 @@ def record_auto_phase(
                 "mutate a terminal chain -- call route_task to re-route "
                 "explicitly."
             ),
+            "stop_reason": artifact.get("stop_reason"),
             "abort_reason": artifact.get("abort_reason"),
             "block_reason": artifact.get("block_reason"),
+            **prior_timing,
         }
         if "environment_issues" in artifact:
             refusal["environment_issues"] = artifact["environment_issues"]
@@ -24948,23 +25195,35 @@ def record_auto_phase(
     manifest = load_artifact_manifest(branch_name)
 
     if attempt > AUTO_PHASE_MAX_ATTEMPTS:
-        # refusal: do not append an entry for this call -- force-abort
-        # the chain instead, with the reason visible at the top level.
-        abort_reason = (
+        # refusal: do not append an entry for this call -- mark chain capped
+        # instead, preserving any existing step_state.json checkpoint for /map-resume.
+        stop_reason = (
             f"phase '{phase}' refused at attempt {attempt} (max "
             f"{AUTO_PHASE_MAX_ATTEMPTS} attempts per HC-2); forcing "
-            "chain_status=aborted."
+            "chain_status=capped."
         )
         if reason:
-            abort_reason += f" caller reason: {reason}"
-        abort_reason = _sanitize_for_json(abort_reason)
+            stop_reason += f" caller reason: {reason}"
+        stop_reason = _sanitize_for_json(stop_reason)
 
-        artifact["chain_status"] = "aborted"
-        artifact["abort_reason"] = abort_reason
-        env_ref = _auto_route_environment_issues_ref(get_branch_dir(branch_name))
+        timing = _timing_fields(
+            started_raw=artifact.get("started_at") or os.environ.get("MAP_RUN_STARTED_AT"),
+            previous_elapsed=artifact.get("elapsed_seconds"),
+            artifact=artifact,
+            scope_key=f"run:{branch_name}",
+        )
+        artifact["chain_status"] = "capped"
+        artifact["stop_reason"] = stop_reason
+        artifact["abort_reason"] = stop_reason
+        artifact["elapsed_seconds"] = timing["elapsed_seconds"]
+        if "timeout_seconds" in timing:
+            artifact["timeout_seconds"] = timing["timeout_seconds"]
+        branch_dir = get_branch_dir(branch_name)
+        env_ref = _auto_route_environment_issues_ref(branch_dir)
         stage_artifacts = [_artifact_ref(artifact_path, "auto-route-decision")]
         stage_metadata: dict[str, object] = {
-            "chain_status": "aborted",
+            "chain_status": "capped",
+            "capped_phase": phase,
             "aborted_phase": phase,
             "attempt": attempt,
         }
@@ -24981,20 +25240,24 @@ def record_auto_phase(
         _set_manifest_stage(
             manifest,
             "auto_route",
-            "aborted",
+            "capped",
             artifacts=stage_artifacts,
             metadata=stage_metadata,
         )
         save_artifact_manifest(manifest, branch_name)
 
+        checkpoint_preserved = (branch_dir / "step_state.json").is_file()
         refusal_result: dict[str, Any] = {
             "status": "refused",
             "branch": branch_name,
             "path": str(artifact_path),
             "phase": phase,
             "attempt": attempt,
-            "chain_status": "aborted",
-            "abort_reason": abort_reason,
+            "chain_status": "capped",
+            "stop_reason": stop_reason,
+            "abort_reason": stop_reason,
+            "checkpoint_preserved": checkpoint_preserved,
+            **timing,
         }
         if env_ref is not None:
             refusal_result["environment_issues"] = env_ref
@@ -25011,7 +25274,8 @@ def record_auto_phase(
     phases.append(entry)
     artifact["phases"] = phases
 
-    if status in AUTO_PHASE_TERMINAL_SUCCESS_STATUSES:
+    status_norm = (status or "").strip().lower()
+    if status_norm in AUTO_PHASE_TERMINAL_SUCCESS_STATUSES:
         # Issue #621: a phase completing is not the route completing. Only the
         # LAST phase of the routed chain closes chain_status; earlier completed
         # phases keep the chain in_progress so the next phase is accepted
@@ -25020,20 +25284,44 @@ def record_auto_phase(
             chain_status = "completed"
         else:
             chain_status = "in_progress"
-    elif status in AUTO_PHASE_ABORT_STATUSES:
+    elif status_norm in AUTO_PHASE_TIMED_OUT_STATUSES:
+        chain_status = "timed_out"
+    elif status_norm in AUTO_PHASE_CAPPED_STATUSES:
+        chain_status = "capped"
+    elif status_norm in AUTO_PHASE_ABORT_STATUSES:
         chain_status = "aborted"
     else:
         chain_status = "in_progress"
     artifact["chain_status"] = chain_status
     if chain_status == "aborted":
-        artifact["abort_reason"] = _sanitize_for_json(
+        stop_msg = _sanitize_for_json(
             reason or f"phase '{phase}' reported status '{status}'"
         )
+        artifact["abort_reason"] = stop_msg
+        artifact["stop_reason"] = stop_msg
+    elif chain_status in {"timed_out", "capped"}:
+        artifact["stop_reason"] = _sanitize_for_json(
+            reason or f"phase '{phase}' reported status '{status}'"
+        )
+        artifact.pop("abort_reason", None)
     else:
         artifact.pop("abort_reason", None)
+        artifact.pop("stop_reason", None)
+
+    timing = _timing_fields(
+        started_raw=artifact.get("started_at") or os.environ.get("MAP_RUN_STARTED_AT"),
+        previous_elapsed=artifact.get("elapsed_seconds"),
+        artifact=artifact,
+        scope_key=f"run:{branch_name}",
+    )
+    artifact["elapsed_seconds"] = timing["elapsed_seconds"]
+    if "timeout_seconds" in timing:
+        artifact["timeout_seconds"] = timing["timeout_seconds"]
+
+    branch_dir = get_branch_dir(branch_name)
     env_ref = (
-        _auto_route_environment_issues_ref(get_branch_dir(branch_name))
-        if chain_status in {"aborted", "completed"}
+        _auto_route_environment_issues_ref(branch_dir)
+        if chain_status in {"aborted", "completed", "timed_out", "capped"}
         else None
     )
     stage_artifacts = [_artifact_ref(artifact_path, "auto-route-decision")]
@@ -25068,7 +25356,12 @@ def record_auto_phase(
         "phase": phase,
         "attempt": attempt,
         "chain_status": chain_status,
+        **timing,
     }
+    if chain_status in {"timed_out", "capped"}:
+        recorded_result["checkpoint_preserved"] = (branch_dir / "step_state.json").is_file()
+    if "stop_reason" in artifact:
+        recorded_result["stop_reason"] = artifact["stop_reason"]
     if env_ref is not None:
         recorded_result["environment_issues"] = env_ref
     return recorded_result
@@ -29329,9 +29622,41 @@ def auto_decide_holds(branch: str | None = None) -> dict[str, Any]:
       (still `pending`) and collected into `hard_stops[]`.
     """
     branch_name = branch or get_branch_name()
+    branch_dir = get_branch_dir(branch_name)
+    auto_data = _read_json_file(branch_dir / "auto-route.json")
+    step_state_data = _read_json_file(branch_dir / "step_state.json")
+    auto_map = auto_data if isinstance(auto_data, dict) else {}
+    state_map = step_state_data if isinstance(step_state_data, dict) else {}
+    prev_candidates = [
+        float(val)
+        for val in (auto_map.get("elapsed_seconds"), state_map.get("last_elapsed_seconds"))
+        if (
+            not isinstance(val, bool)
+            and isinstance(val, (int, float))
+            and math.isfinite(float(val))
+            and float(val) >= 0.0
+        )
+    ]
+    timing = _timing_fields(
+        started_raw=(
+            auto_map.get("started_at")
+            or state_map.get("started_at")
+            or os.environ.get("MAP_RUN_STARTED_AT")
+        ),
+        previous_elapsed=max(prev_candidates) if prev_candidates else 0.0,
+        artifact=auto_map,
+        state=state_map,
+        scope_key=f"run:{branch_name}",
+    )
+
     pending = get_pending_holds(branch_name)
     if pending.get("status") == "error":
-        return {**pending, "auto_approved": [], "hard_stops": [{"reason": pending.get("message", "Invalid holds")}]}
+        return {
+            **pending,
+            "auto_approved": [],
+            "hard_stops": [{"reason": pending.get("message", "Invalid holds")}],
+            **timing,
+        }
     auto_approved: list[dict[str, str]] = []
     hard_stops: list[dict[str, str]] = []
 
@@ -29377,6 +29702,7 @@ def auto_decide_holds(branch: str | None = None) -> dict[str, Any]:
         "branch": branch_name,
         "auto_approved": auto_approved,
         "hard_stops": hard_stops,
+        **timing,
     }
 
 
@@ -32919,8 +33245,21 @@ if __name__ == "__main__":
         _p = _ap.ArgumentParser(prog="map_step_runner.py write_run_health_report")
         _p.add_argument("workflow", nargs="?", default="map-efficient")
         _p.add_argument("terminal_status", nargs="?", default="")
+        _p.add_argument("--branch", default=None, help="Branch name (default: current branch)")
+        _p.add_argument(
+            "--timeout-seconds",
+            type=float,
+            default=None,
+            dest="timeout_seconds",
+            help="Explicit run timeout budget in seconds",
+        )
         _args = _p.parse_args(sys.argv[2:])
-        result = write_run_health_report(_args.workflow, _args.terminal_status)
+        result = write_run_health_report(
+            _args.workflow,
+            _args.terminal_status,
+            branch=_args.branch,
+            timeout_seconds=_args.timeout_seconds,
+        )
         print(json.dumps(result, indent=2, ensure_ascii=True))
 
     elif func_name == "validate_run_health_report":
@@ -35056,7 +35395,7 @@ if __name__ == "__main__":
             sys.exit(1)
 
     elif func_name == "route_task" and (len(sys.argv) >= 3 or _cli_help_requested(sys.argv[2:])):
-        # CLI: route_task <task> [--low-risk-scope FILES LINES] [--branch B] [--dry-run]
+        # CLI: route_task <task> [--low-risk-scope FILES LINES] [--branch B] [--dry-run] [--timeout-seconds S]
         import argparse as _ap
 
         _p = _ap.ArgumentParser(prog="map_step_runner.py route_task")
@@ -35072,10 +35411,18 @@ if __name__ == "__main__":
             dest="dry_run",
             help="Recommend a route without marking the chain in_progress",
         )
+        _p.add_argument(
+            "--timeout-seconds",
+            type=float,
+            default=None,
+            dest="timeout_seconds",
+            help="Explicit time budget in seconds for this autonomous run",
+        )
         _a = _p.parse_args(sys.argv[2:])
         _r = route_task(
             _a.task, branch=_a.branch, dry_run=_a.dry_run,
             low_risk_scope=tuple(_a.low_risk_scope) if _a.low_risk_scope else None,
+            timeout_seconds=_a.timeout_seconds,
         )
         print(json.dumps(_r, indent=2))
         if _r.get("status") == "error":
@@ -35089,7 +35436,8 @@ if __name__ == "__main__":
         _p = _ap.ArgumentParser(prog="map_step_runner.py record_auto_phase")
         _p.add_argument("phase", help="Phase name to record (e.g. map-plan, map-efficient)")
         _p.add_argument(
-            "status", help="Phase status (e.g. completed, in_progress, failed, aborted)"
+            "status",
+            help="Phase status (e.g. completed, in_progress, failed, aborted, timed_out, capped)",
         )
         _p.add_argument("--branch", default=None, help="Branch name (default: current branch)")
         _p.add_argument(

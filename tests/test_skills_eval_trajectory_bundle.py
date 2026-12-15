@@ -198,3 +198,57 @@ def test_collect_bundle_loads_environment_issues_artifact(tmp_path):
     assert b.environment_issues[0]["count"] == 2
     assert b.resiliency_signals["environment_issues"]["unique_issue_count"] == 1
     assert b.resiliency_signals["environment_issues"]["total_report_count"] == 2
+
+
+def test_collect_bundle_detects_limit_outcomes_across_artifacts(tmp_path):
+    # 1. RunOutcome / run_meta timeout.
+    b_timeout = bundle_mod.collect_bundle(
+        tmp_path,
+        fixture="fx",
+        scenario="s",
+        branch="main",
+        collected_at="ts",
+        final_response="",
+        scope=_scope(),
+        verification=_verification(),
+        run_meta={"ok": False, "error": "timeout after 10.0s", "outcome_class": "timed_out"},
+    )
+    assert b_timeout.outcome_class == "timed_out"
+
+    # 2. step_state retry cap exhaustion.
+    branch_dir = tmp_path / ".map" / "main"
+    branch_dir.mkdir(parents=True)
+    (branch_dir / "step_state.json").write_text(
+        json.dumps({"workflow": "map-efficient", "retry_count": 4, "max_retries": 3}),
+        encoding="utf-8",
+    )
+    b_retry_cap = bundle_mod.collect_bundle(
+        tmp_path,
+        fixture="fx",
+        scenario="s",
+        branch="main",
+        collected_at="ts",
+        final_response="done",
+        scope=_scope(),
+        verification=_verification(),
+        run_meta={"ok": True},
+    )
+    assert b_retry_cap.outcome_class == "capped"
+
+    # 3. auto-route.json timed_out overrides retry cap and is loaded in map_artifacts.
+    (branch_dir / "auto-route.json").write_text(
+        json.dumps({"chain_status": "timed_out", "elapsed_seconds": 120.0}),
+        encoding="utf-8",
+    )
+    b_auto_timeout = bundle_mod.collect_bundle(
+        tmp_path,
+        fixture="fx",
+        scenario="s",
+        branch="main",
+        collected_at="ts",
+        final_response="stopped",
+        scope=_scope(),
+        verification=_verification(),
+    )
+    assert "auto_route" in b_auto_timeout.map_artifacts
+    assert b_auto_timeout.outcome_class == "timed_out"

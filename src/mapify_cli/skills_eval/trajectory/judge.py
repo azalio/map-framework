@@ -67,6 +67,7 @@ TRAJECTORY EVIDENCE (the only thing you may use):
 - Test/verification result: task_pass={task_pass} returncode={returncode}
 - Resiliency signals (retries / guard rework): {resiliency}
 - Reported environment issues: {environment_issues}
+- Run outcome class: {outcome_class}
 - The agent's FINAL RESPONSE:
 <<<RESPONSE
 {response}
@@ -323,6 +324,7 @@ def score_judge(
         returncode=bundle.verification.get("test_returncode"),
         resiliency=bundle.resiliency_signals or {},
         environment_issues=env_summary,
+        outcome_class=bundle.outcome_class or "unknown",
         response=(bundle.final_response or "")[:6000],
     )
 

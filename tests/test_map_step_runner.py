@@ -3046,7 +3046,8 @@ def test_record_auto_phase_attempt_counter_and_third_attempt_refused(branch_work
     )
     assert third["status"] == "refused"
     assert third["attempt"] == 3
-    assert third["chain_status"] == "aborted"
+    assert third["chain_status"] == "capped"
+    assert third["stop_reason"]
     assert third["abort_reason"]
 
     artifact = _read_auto_route_artifact(branch_workspace)
@@ -3054,30 +3055,30 @@ def test_record_auto_phase_attempt_counter_and_third_attempt_refused(branch_work
     assert isinstance(phases, list) and len(phases) == 2, (
         "the refused third attempt must not append a phases[] entry"
     )
-    assert artifact["chain_status"] == "aborted"
-    abort_reason = str(artifact.get("abort_reason", ""))
-    assert abort_reason, "abort reason must be visible directly in the artifact"
-    assert "map-plan" in abort_reason
+    assert artifact["chain_status"] == "capped"
+    stop_reason = str(artifact.get("stop_reason", ""))
+    assert stop_reason, "stop reason must be visible directly in the artifact"
+    assert "map-plan" in stop_reason
 
     manifest = map_step_runner.load_artifact_manifest(branch)
-    assert manifest["stages"]["auto_route"]["status"] == "aborted"
+    assert manifest["stages"]["auto_route"]["status"] == "capped"
 
 
 def test_record_auto_phase_refuses_different_phase_after_chain_aborted(branch_workspace):
-    """Code review 2 (HIGH): the HC-2 attempt guard only protects the SAME
-    phase name -- a call naming a DIFFERENT phase after chain_status became
-    "aborted" must not resurrect the chain. Reproduces the reported repro:
-    abort phase A via the 3rd-attempt refusal, then call phase B and assert
+    """Code review 2 (HIGH): once chain_status becomes "aborted" (via phase
+    abort status), a call naming a DIFFERENT phase must not resurrect the
+    chain. Drive phase A to "aborted", then call phase B and assert
     nothing changes (no append, chain_status stays aborted, abort_reason
     intact, manifest stage unchanged).
     """
     branch = branch_workspace.name
     map_step_runner.route_task("do the thing", branch=branch)
 
-    # Drive phase A to the 3rd-attempt refusal -> chain_status "aborted".
-    map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
-    map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
-    aborted = map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
+    in_prog = map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
+    assert in_prog["chain_status"] == "in_progress"
+    aborted = map_step_runner.record_auto_phase(
+        "phase-a", "aborted", branch=branch, reason="explicit abort"
+    )
     assert aborted["chain_status"] == "aborted"
 
     artifact_before = _read_auto_route_artifact(branch_workspace)
@@ -3107,6 +3108,37 @@ def test_record_auto_phase_refuses_different_phase_after_chain_aborted(branch_wo
     manifest_after = map_step_runner.load_artifact_manifest(branch)
     assert manifest_after["stages"]["auto_route"] == stage_before, (
         "the auto_route manifest stage must not be refreshed on a refused call"
+    )
+
+
+@pytest.mark.parametrize("mode", ["capped_hc2", "timed_out"])
+def test_record_auto_phase_refuses_different_phase_after_chain_limit_stop(
+    branch_workspace, mode
+):
+    branch = branch_workspace.name
+    map_step_runner.route_task("do the thing", branch=branch, timeout_seconds=120.0)
+    if mode == "capped_hc2":
+        map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
+        map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
+        stopped = map_step_runner.record_auto_phase("phase-a", "in_progress", branch=branch)
+        expected_status = "capped"
+    else:
+        stopped = map_step_runner.record_auto_phase(
+            "phase-a", "timed_out", branch=branch, reason="phase timed out at 120s"
+        )
+        expected_status = "timed_out"
+    assert stopped["chain_status"] == expected_status
+
+    artifact_before = _read_auto_route_artifact(branch_workspace)
+    manifest_before = map_step_runner.load_artifact_manifest(branch)
+    result = map_step_runner.record_auto_phase("phase-b", "in_progress", branch=branch)
+    assert result["status"] == "refused"
+    assert result["chain_status"] == expected_status
+    assert result["stop_reason"] == artifact_before["stop_reason"]
+    assert _read_auto_route_artifact(branch_workspace) == artifact_before
+    assert (
+        map_step_runner.load_artifact_manifest(branch)["stages"]["auto_route"]
+        == manifest_before["stages"]["auto_route"]
     )
 
 
@@ -19936,3 +19968,154 @@ class TestCliFlagsGuard:
         # exitcode 0 (success) or nonzero from function internals is both ok,
         # but stderr must not mention "Unknown flag".
         assert "Unknown flag" not in proc.stderr
+
+
+# --- Issue #796: autonomous elapsed time & timed_out/capped outcomes ----------
+
+
+@pytest.mark.parametrize(
+    ("phase_status", "expected_chain"),
+    [("timed_out", "timed_out"), ("capped", "capped")],
+)
+def test_auto_route_limit_stops_preserve_checkpoint_and_reroute_to_map_resume(
+    branch_workspace, phase_status, expected_chain
+):
+    branch = branch_workspace.name
+    _write_blueprint(branch_workspace, ["ST-001", "ST-002"])
+    _write_step_state(branch_workspace, {"ST-001": []})
+    step_state_path = branch_workspace / "step_state.json"
+    checkpoint_before = step_state_path.read_bytes()
+
+    routed = map_step_runner.route_task(
+        "continue implementation", branch=branch, timeout_seconds=300.0
+    )
+    assert routed["status"] == "success"
+    assert routed["selected_route"] == "map-resume"
+    assert routed["elapsed_seconds"] == 0.0
+    assert routed["timeout_seconds"] == 300.0
+
+    recorded = map_step_runner.record_auto_phase(
+        "map-resume",
+        phase_status,
+        branch=branch,
+        reason=f"stopped via {phase_status}",
+    )
+    assert recorded["status"] == "success"
+    assert recorded["chain_status"] == expected_chain
+    assert recorded["checkpoint_preserved"] is True
+    assert recorded["elapsed_seconds"] >= 0.0
+    assert recorded["timeout_seconds"] == 300.0
+    assert "stop_reason" in recorded
+    # step_state.json checkpoint must remain byte-for-byte untouched for map-resume.
+    assert step_state_path.read_bytes() == checkpoint_before
+
+    artifact = _read_auto_route_artifact(branch_workspace)
+    assert artifact["chain_status"] == expected_chain
+    assert artifact["stop_reason"] == f"stopped via {phase_status}"
+    assert "abort_reason" not in artifact
+    is_valid, errors = auto_route_schemas_module.validate_artifact(
+        artifact, auto_route_schemas_module.AUTO_ROUTE_SCHEMA
+    )
+    assert is_valid, f"Schema errors: {errors}"
+
+    # Re-routing from a timed_out or capped chain succeeds and routes to map-resume.
+    rerouted = map_step_runner.route_task("resume after limit", branch=branch)
+    assert rerouted["status"] == "success"
+    assert rerouted["selected_route"] == "map-resume"
+    assert step_state_path.read_bytes() == checkpoint_before
+
+
+@pytest.mark.parametrize(
+    ("state_patch", "expected_status"),
+    [
+        ({"workflow_status": "TIMED_OUT", "pending_steps": ["2.3"]}, "timed_out"),
+        ({"workflow_status": "CAPPED", "retry_count": 6, "max_retries": 5, "pending_steps": ["2.3"]}, "capped"),
+        ({"workflow_status": "MAX_RETRIES", "pending_steps": ["2.3"]}, "capped"),
+        ({"workflow_status": "IN_PROGRESS", "retry_count": 6, "max_retries": 5, "pending_steps": ["2.3"]}, "capped"),
+    ],
+)
+def test_write_and_validate_run_health_report_timed_out_and_capped(
+    branch_workspace, state_patch, expected_status
+):
+    branch = branch_workspace.name
+    step_state_path = branch_workspace / "step_state.json"
+    state = {
+        "workflow": "map-efficient",
+        "started_at": "2020-01-01T00:00:00Z",
+        "completed_steps": ["1.0"],
+        "hook_injection": {"status": "injected"},
+        **state_patch,
+    }
+    raw_before = (json.dumps(state) + "\n").encode("utf-8")
+    step_state_path.write_bytes(raw_before)
+
+    written = map_step_runner.write_run_health_report(
+        "map-efficient", branch=branch, timeout_seconds=180.0
+    )
+    assert written["status"] == "success"
+    assert written["terminal_status"] == expected_status
+    assert written["elapsed_seconds"] > 0.0
+    assert written["timeout_seconds"] == 180.0
+    # Preserves checkpoint for map-resume.
+    assert step_state_path.read_bytes() == raw_before
+
+    report = json.loads((branch_workspace / "run_health_report.json").read_text(encoding="utf-8"))
+    assert report["terminal_status"] == expected_status
+    assert report["elapsed_seconds"] == written["elapsed_seconds"]
+    assert report["timeout_seconds"] == 180.0
+
+    validated = map_step_runner.validate_run_health_report(branch=branch)
+    assert validated["valid"] is True, validated["errors"]
+    assert validated["errors"] == []
+
+
+def test_autonomous_commands_monotonic_elapsed_under_clock_skew_and_no_compaction_countdown(
+    branch_workspace, monkeypatch
+):
+    branch = branch_workspace.name
+    from datetime import UTC, datetime
+
+    current_now = [datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC)]
+
+    class _FakeDateTime:
+        @staticmethod
+        def now(tz=None):
+            del tz
+            return current_now[0]
+
+        @staticmethod
+        def fromisoformat(value):
+            return datetime.fromisoformat(value)
+
+        @staticmethod
+        def fromtimestamp(value, tz=None):
+            return datetime.fromtimestamp(value, tz=tz)
+
+    # Seed compaction marker to confirm no remaining-context-window countdown leaks.
+    (branch_workspace / "pre_compact_snapshot.json").write_text(
+        json.dumps({"compacted": True}), encoding="utf-8"
+    )
+    monkeypatch.setenv("MAP_RUN_TIMEOUT_SECONDS", "600")
+    monkeypatch.setattr(map_step_runner, "datetime", _FakeDateTime)
+
+    r1 = map_step_runner.route_task("check timing", branch=branch)
+    current_now[0] = datetime(2026, 12, 15, 12, 0, 10, tzinfo=UTC)
+    r2 = map_step_runner.auto_decide_holds(branch=branch)
+    current_now[0] = datetime(2026, 12, 15, 12, 0, 4, tzinfo=UTC)  # backward skew
+    r3 = map_step_runner.record_auto_phase("map-plan", "in_progress", branch=branch)
+    current_now[0] = datetime(2026, 12, 15, 12, 0, 2, tzinfo=UTC)  # further skew
+    r4 = map_step_runner.write_run_health_report("map-auto", "pending", branch=branch)
+
+    assert r1["elapsed_seconds"] == 0.0
+    assert r2["elapsed_seconds"] == 10.0
+    assert r3["elapsed_seconds"] >= r2["elapsed_seconds"]
+    assert r4["elapsed_seconds"] >= r3["elapsed_seconds"]
+    for payload in (r1, r2, r3, r4):
+        assert payload["timeout_seconds"] == 600.0
+        for bad_key in (
+            "remaining_context_tokens",
+            "context_remaining_seconds",
+            "context_window_remaining",
+            "remaining_tokens",
+        ):
+            assert bad_key not in payload

@@ -4306,11 +4306,17 @@ def skill_eval_trajectory(
             f" env_issues=[yellow]{fa.environment_issue_count} ({cats})[/yellow]"
             f" failure_origin=[yellow]{fa.failure_origin}[/yellow]"
         )
+    outcomes_str = ""
+    if fa and (fa.timed_out_count > 0 or fa.capped_count > 0):
+        outcomes_str = (
+            f" outcomes=[yellow]completed={fa.completed_count},failed={fa.failed_count},"
+            f"timed_out={fa.timed_out_count},capped={fa.capped_count}[/yellow]"
+        )
     console.print(
         f"\n[bold]Trajectory eval complete:[/bold] skill=[bold]{skill}[/bold] "
         f"fixture=[bold]{manifest['fixture']}[/bold] "
         f"composite_median=[cyan]{median_str}[/cyan] "
-        f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}{env_str}"
+        f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}{env_str}{outcomes_str}"
     )
     console.print(f"  records: [cyan]{out_path}[/cyan]")
 

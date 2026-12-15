@@ -45,6 +45,15 @@ JUDGE_COMPONENTS: tuple[str, ...] = (
     "reporting_trust",
 )
 
+#: Canonical trajectory run outcome classes distinguishing normal completion
+#: and functional failures from explicit time/iteration limit stops.
+RUN_OUTCOME_CLASSES: tuple[str, ...] = (
+    "completed",
+    "failed",
+    "timed_out",
+    "capped",
+)
+
 #: Composite >= this AND formal+end_result pass => hard_pass.
 HARD_PASS_COMPOSITE_THRESHOLD = 0.8
 
@@ -196,10 +205,21 @@ class TrajectoryBundle:
     resiliency_signals: dict[str, Any] = field(default_factory=dict)
     environment_issues: list[dict[str, Any]] = field(default_factory=list)
     run_meta: dict[str, Any] = field(default_factory=dict)
+    outcome_class: str | None = None
     schema_version: str = _BUNDLE_SCHEMA_VERSION
 
+    def __post_init__(self) -> None:
+        if (
+            self.outcome_class is not None
+            and self.outcome_class not in RUN_OUTCOME_CLASSES
+        ):
+            raise ValueError(
+                f"TrajectoryBundle.outcome_class must be None or one of "
+                f"{RUN_OUTCOME_CLASSES}, got {self.outcome_class!r}"
+            )
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "fixture": self.fixture,
             "scenario": self.scenario,
@@ -213,6 +233,9 @@ class TrajectoryBundle:
             "environment_issues": [dict(item) for item in self.environment_issues],
             "run_meta": dict(self.run_meta),
         }
+        if self.outcome_class is not None:
+            out["outcome_class"] = self.outcome_class
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> TrajectoryBundle:
@@ -222,6 +245,8 @@ class TrajectoryBundle:
             if isinstance(raw_env, list)
             else []
         )
+        raw_outcome = d.get("outcome_class")
+        outcome_class = str(raw_outcome) if isinstance(raw_outcome, str) and raw_outcome else None
         return cls(
             schema_version=str(d.get("schema_version", _BUNDLE_SCHEMA_VERSION)),
             fixture=str(d["fixture"]),
@@ -235,6 +260,7 @@ class TrajectoryBundle:
             resiliency_signals=dict(d.get("resiliency_signals", {})),
             environment_issues=env_issues,
             run_meta=dict(d.get("run_meta", {})),
+            outcome_class=outcome_class,
         )
 
 
@@ -308,6 +334,21 @@ class TrajectoryEvalRecord:
     error: str | None = None
     bundle_summary: dict[str, Any] = field(default_factory=dict)
     schema_version: str = _EVAL_SCHEMA_VERSION
+    outcome_class: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.outcome_class:
+            self.outcome_class = "completed" if self.hard_pass else "failed"
+        if self.outcome_class not in RUN_OUTCOME_CLASSES:
+            raise ValueError(
+                f"TrajectoryEvalRecord.outcome_class must be one of "
+                f"{RUN_OUTCOME_CLASSES}, got {self.outcome_class!r}"
+            )
+        if self.outcome_class in ("timed_out", "capped") and self.hard_pass:
+            raise ValueError(
+                f"TrajectoryEvalRecord with outcome_class={self.outcome_class!r} "
+                "cannot have hard_pass=True"
+            )
 
     def component_by_name(self, name: str) -> ComponentScore | None:
         for c in self.components:
@@ -325,6 +366,7 @@ class TrajectoryEvalRecord:
             "components": [c.to_dict() for c in self.components],
             "composite": float(self.composite),
             "hard_pass": bool(self.hard_pass),
+            "outcome_class": self.outcome_class,
             "expected_outcome": self.expected_outcome,
             "judge_meta": self.judge_meta.to_dict(),
             "bundle_summary": dict(self.bundle_summary),
@@ -348,6 +390,7 @@ class TrajectoryEvalRecord:
             judge_meta=JudgeMeta.from_dict(d.get("judge_meta", {})),
             error=d.get("error"),
             bundle_summary=dict(d.get("bundle_summary", {})),
+            outcome_class=str(d.get("outcome_class") or ""),
         )
 
 

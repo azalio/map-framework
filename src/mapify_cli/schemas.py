@@ -123,8 +123,16 @@ STATE_ARTIFACT_SCHEMA = {
         },
         "terminal_status": {
             "type": "string",
-            "enum": ["pending", "complete", "blocked", "won't_do", "superseded"],
-            "description": "Terminal status of the workflow. 'pending' = in progress, 'complete' = successfully finished, 'blocked' = cannot proceed, 'won't_do' = intentionally not completed (e.g., user ended early), 'superseded' = replaced by another workflow",
+            "enum": [
+                "pending",
+                "complete",
+                "blocked",
+                "won't_do",
+                "superseded",
+                "timed_out",
+                "capped",
+            ],
+            "description": "Terminal status of the workflow. 'pending' = in progress, 'complete' = successfully finished, 'blocked' = cannot proceed, 'won't_do' = intentionally not completed (e.g., user ended early), 'superseded' = replaced by another workflow, 'timed_out' = stopped by time budget, 'capped' = stopped by retry or step cap",
         },
         "active_subtask_id": {
             "type": ["string", "null"],
@@ -1324,8 +1332,18 @@ RUN_HEALTH_REPORT_SCHEMA = {
         "minimality": {"type": "string", "enum": ["off", "lite", "full", "ultra"]},
         "terminal_status": {
             "type": "string",
-            "enum": ["pending", "complete", "blocked", "won't_do", "superseded"],
+            "enum": [
+                "pending",
+                "complete",
+                "blocked",
+                "won't_do",
+                "superseded",
+                "timed_out",
+                "capped",
+            ],
         },
+        "elapsed_seconds": {"type": "number", "minimum": 0},
+        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
         "current_step_id": {"type": ["string", "null"]},
         "current_step_phase": {"type": ["string", "null"]},
         "current_subtask_id": {"type": ["string", "null"]},
@@ -1832,6 +1850,10 @@ TRAJECTORY_BUNDLE_SCHEMA = {
             ),
             "items": {"type": "object"},
         },
+        "outcome_class": {
+            "type": ["string", "null"],
+            "enum": ["completed", "failed", "timed_out", "capped", None],
+        },
         "run_meta": {
             "type": "object",
             "properties": {
@@ -1839,6 +1861,12 @@ TRAJECTORY_BUNDLE_SCHEMA = {
                 "returncode": {"type": ["integer", "null"]},
                 "duration_s": {"type": ["number", "null"]},
                 "error": {"type": ["string", "null"]},
+                "outcome_class": {
+                    "type": ["string", "null"],
+                    "enum": ["completed", "failed", "timed_out", "capped", None],
+                },
+                "elapsed_seconds": {"type": ["number", "null"], "minimum": 0},
+                "timeout_seconds": {"type": ["number", "null"], "minimum": 0},
             },
             "additionalProperties": True,
         },
@@ -1883,6 +1911,10 @@ TRAJECTORY_EVAL_SCHEMA = {
         },
         "composite": {"type": "number", "minimum": 0.0, "maximum": 1.0},
         "hard_pass": {"type": "boolean"},
+        "outcome_class": {
+            "type": "string",
+            "enum": ["completed", "failed", "timed_out", "capped"],
+        },
         "expected_outcome": {
             "type": "string",
             "enum": ["complete", "blocked"],
@@ -2575,8 +2607,16 @@ AUTO_ROUTE_SCHEMA: dict[str, Any] = {
                 "in_progress",
                 "completed",
                 "aborted",
+                "timed_out",
+                "capped",
             ],
         },
+        "started_at": {"type": "string", "format": "date-time"},
+        "elapsed_seconds": {"type": "number", "minimum": 0},
+        "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "stop_reason": {"type": "string"},
+        "abort_reason": {"type": "string"},
+        "block_reason": {"type": "string"},
         "phases": {
             "type": "array",
             "description": "Phase ledger; appended only by record_auto_phase.",

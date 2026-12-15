@@ -117,6 +117,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -471,6 +472,109 @@ def _map_config_int(project_dir: Path, key: str, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+_ELAPSED_HIGH_WATER: dict[tuple[str, str], float] = {}
+
+
+def _parse_positive_timeout(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def _resolve_run_timeout_seconds(state: "StepState | None") -> float | None:
+    if state is not None:
+        state_timeout = _parse_positive_timeout(state.timeout_seconds)
+        if state_timeout is not None:
+            return state_timeout
+    env_timeout = _parse_positive_timeout(os.environ.get("MAP_RUN_TIMEOUT_SECONDS"))
+    if env_timeout is not None:
+        return env_timeout
+    project_dir = Path(os.environ.get("CLAUDE_PROJECT_DIR", os.getcwd()))
+    return _parse_positive_timeout(
+        _read_map_config_scalars(project_dir).get("run_timeout_seconds")
+    )
+
+
+def _parse_started_at(raw: object) -> datetime | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val):
+            try:
+                return datetime.fromtimestamp(val, tz=UTC)
+            except (OSError, OverflowError, ValueError):
+                return None
+        return None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except ValueError:
+        pass
+    try:
+        epoch = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(epoch):
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _timing_payload(state: "StepState", *, persist: bool = False) -> dict[str, float]:
+    started_raw = state.started_at or os.environ.get("MAP_RUN_STARTED_AT", "")
+    started_dt = _parse_started_at(started_raw)
+    raw_elapsed = (
+        max(0.0, (datetime.now(UTC) - started_dt).total_seconds())
+        if started_dt is not None
+        else 0.0
+    )
+    prev_saved = (
+        float(state.last_elapsed_seconds)
+        if (
+            not isinstance(state.last_elapsed_seconds, bool)
+            and isinstance(state.last_elapsed_seconds, (int, float))
+            and math.isfinite(float(state.last_elapsed_seconds))
+            and float(state.last_elapsed_seconds) >= 0.0
+        )
+        else 0.0
+    )
+    hw_key = (str(Path.cwd()), str(started_raw or "__default__"))
+    prev_mem = _ELAPSED_HIGH_WATER.get(hw_key, 0.0)
+    elapsed = max(0.0, raw_elapsed, prev_saved, prev_mem)
+    _ELAPSED_HIGH_WATER[hw_key] = elapsed
+    rounded = round(elapsed, 3)
+    if persist:
+        state.last_elapsed_seconds = rounded
+    payload: dict[str, float] = {"elapsed_seconds": rounded}
+    timeout = _resolve_run_timeout_seconds(state)
+    if timeout is not None:
+        payload["timeout_seconds"] = round(timeout, 3)
+    return payload
+
+
 def _extract_transcript_usage(entry: dict) -> int | None:
     message = entry.get("message")
     if not isinstance(message, dict):
@@ -762,7 +866,33 @@ def build_resume_briefing(branch: str) -> dict:
             "Workflow appears complete; review PR and verification artifacts"
         )
 
-    return {
+    auto_chain_status: str | None = None
+    auto_route_file = Path(f".map/{branch}/auto-route.json")
+    if auto_route_file.is_file():
+        try:
+            auto_data = json.loads(auto_route_file.read_text(encoding="utf-8"))
+            if isinstance(auto_data, dict) and isinstance(auto_data.get("chain_status"), str):
+                auto_chain_status = auto_data["chain_status"].strip().lower()
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    stop_outcome: str | None = None
+    normalized_wf = (workflow_status or "").strip().upper()
+    if normalized_wf in {"TIMED_OUT", "TIMEOUT"} or auto_chain_status == "timed_out":
+        stop_outcome = "timed_out"
+    elif normalized_wf in {"CAPPED", "MAX_RETRIES", "CIRCUIT_BREAKER"} or auto_chain_status == "capped":
+        stop_outcome = "capped"
+
+    if stop_outcome == "timed_out":
+        next_action.append(
+            "Resume from checkpoint after prior time-limit stop (timed_out)"
+        )
+    elif stop_outcome == "capped":
+        next_action.append(
+            "Resume from checkpoint after prior retry/step cap (capped)"
+        )
+
+    result: dict[str, object] = {
         "branch": branch,
         "current_subtask": current_subtask,
         "current_phase": current_phase,
@@ -775,6 +905,9 @@ def build_resume_briefing(branch: str) -> dict:
         "resume_briefing": briefing,
         "next_action": next_action,
     }
+    if stop_outcome is not None:
+        result["stop_outcome"] = stop_outcome
+    return result
 
 
 def _unique_state_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -925,6 +1058,8 @@ class StepState:
     # Added 2026-05-25 so post-run audits can tell intent apart instead
     # of squinting at synthetic "no-op" summaries.
     subtask_completion_reasons: dict[str, dict] = field(default_factory=dict)
+    last_elapsed_seconds: int | float = 0.0
+    timeout_seconds: int | float | None = None
 
     _extra_fields: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -1002,6 +1137,8 @@ class StepState:
             "retry_quarantine_paths": self.retry_quarantine_paths,
             "completed_at": self.completed_at,
             "subtask_completion_reasons": self.subtask_completion_reasons,
+            "last_elapsed_seconds": self.last_elapsed_seconds,
+            "timeout_seconds": self.timeout_seconds,
         }
 
     @classmethod
@@ -1058,6 +1195,8 @@ class StepState:
             subtask_completion_reasons=data.get(
                 "subtask_completion_reasons", {}
             ),
+            last_elapsed_seconds=data.get("last_elapsed_seconds", 0.0),
+            timeout_seconds=data.get("timeout_seconds"),
         )
 
         known = state.to_dict()
@@ -1612,9 +1751,12 @@ def peek_current_step(branch: str) -> dict:
         return {"status": "no_workflow"}
 
     if state.workflow_status in {"WORKFLOW_COMPLETE", "FINAL_VERIFICATION"}:
-        return _acceptance_completion(
-            branch, state, finalizing=state.workflow_status == "WORKFLOW_COMPLETE"
-        )
+        return {
+            **_acceptance_completion(
+                branch, state, finalizing=state.workflow_status == "WORKFLOW_COMPLETE"
+            ),
+            **_timing_payload(state, persist=False),
+        }
 
     if state.workflow_status == "CONTRACT_READY":
         return {
@@ -1622,6 +1764,7 @@ def peek_current_step(branch: str) -> dict:
             "phase": "CONTRACT_READY",
             "is_complete": False,
             "current_subtask": state.current_subtask_id,
+            **_timing_payload(state, persist=False),
         }
 
     next_id = state.pending_steps[0] if state.pending_steps else state.current_step_id
@@ -1632,6 +1775,7 @@ def peek_current_step(branch: str) -> dict:
         "is_complete": False,
         "current_subtask": state.current_subtask_id,
         "subtask_progress": f"{state.subtask_index + 1}/{max(len(state.subtask_sequence), 1)}",
+        **_timing_payload(state, persist=False),
     }
 
 
@@ -1661,13 +1805,18 @@ def get_next_step(branch: str) -> dict:
         if state.workflow_status == "WORKFLOW_COMPLETE" and result.get("feature_checks") and not result["is_complete"]:
             state.workflow_status = state.current_step_id = state.current_step_phase = "FINAL_VERIFICATION"
             state.completed_at = None
+            timing = _timing_payload(state, persist=True)
             state.save(state_file)
-        return result
+            return {**result, **timing}
+        return {**result, **_timing_payload(state, persist=False)}
 
     if state.workflow_status == "CONTRACT_READY":
         if state.pending_steps != ["CONTRACT_READY"]:
             state.pending_steps = ["CONTRACT_READY"]
+            timing = _timing_payload(state, persist=True)
             state.save(state_file)
+        else:
+            timing = _timing_payload(state, persist=False)
         return {
             "step_id": "CONTRACT_READY",
             "phase": "CONTRACT_READY",
@@ -1678,6 +1827,7 @@ def get_next_step(branch: str) -> dict:
             "is_complete": False,
             "current_subtask": state.current_subtask_id,
             "subtask_progress": f"{state.subtask_index + 1}/{len(state.subtask_sequence)}",
+            **timing,
         }
 
     # Auto-skip CHOOSE_MODE: always batch, set mode automatically
@@ -1711,7 +1861,7 @@ def get_next_step(branch: str) -> dict:
             for sid in state.subtask_sequence
         )
         if not has_forward_slot and not has_deferred:
-            return _acceptance_completion(branch, state)
+            return {**_acceptance_completion(branch, state), **_timing_payload(state, persist=False)}
         ready_idx, skipped_for_deps = _find_next_ready_subtask_index(
             state, branch, start_after_index=state.subtask_index,
             treat_current_as_done=True,
@@ -1742,12 +1892,13 @@ def get_next_step(branch: str) -> dict:
                 sid for sid in state.subtask_sequence if sid not in completed
             ]
             if not remaining:
-                return _acceptance_completion(branch, state)
+                return {**_acceptance_completion(branch, state), **_timing_payload(state, persist=False)}
             # Deadlock: subtasks remain but every one of them has an
             # unmet dep. Surface BLOCKED_ON_DEPS so the caller doesn't
             # silently spin or report COMPLETE prematurely.
             state.current_step_id = "BLOCKED_ON_DEPS"
             state.current_step_phase = "BLOCKED_ON_DEPS"
+            timing = _timing_payload(state, persist=True)
             state.save(state_file)
             return {
                 "step_id": "BLOCKED_ON_DEPS",
@@ -1761,6 +1912,7 @@ def get_next_step(branch: str) -> dict:
                 "is_complete": False,
                 "blocked_subtasks": remaining,
                 "skipped_for_deps": skipped_for_deps,
+                **timing,
             }
 
     # Get next pending step
@@ -1777,7 +1929,8 @@ def get_next_step(branch: str) -> dict:
         integrity = _acceptance_integrity(branch, state.current_subtask_id)
         if not integrity.get("allowed"):
             return {"step_id": "ACCEPTANCE_BLOCKED", "phase": "ACCEPTANCE_BLOCKED",
-                    "is_complete": False, "acceptance": integrity}
+                    "is_complete": False, "acceptance": integrity,
+                    **_timing_payload(state, persist=False)}
         if _consume_acceptance_authoring(state, state.current_subtask_id):
             state.save(state_file)
 
@@ -1818,6 +1971,7 @@ def get_next_step(branch: str) -> dict:
     # Update current step in state
     state.current_step_id = next_step_id
     state.current_step_phase = phase
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     response: dict[str, object] = {
@@ -1827,6 +1981,7 @@ def get_next_step(branch: str) -> dict:
         "is_complete": False,
         "current_subtask": state.current_subtask_id,
         "subtask_progress": f"{state.subtask_index + 1}/{len(state.subtask_sequence)}",
+        **timing,
     }
     if research_skip_warning:
         response["warning"] = research_skip_warning
@@ -2073,6 +2228,7 @@ def validate_step(
             **performance,
             "next_step": state.current_step_id,
             "idempotent": True,
+            **_timing_payload(state, persist=False),
         }
 
     # Transactional MONITOR pass: validate_step("2.4") implicitly closes
@@ -2530,6 +2686,7 @@ def validate_step(
         next_step_signal = state.current_step_id
 
     # Save updated state
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     response: dict = {
@@ -2537,6 +2694,7 @@ def validate_step(
         "message": f"Step {step_id} completed successfully",
         "next_step": next_step_signal,
         **performance,
+        **timing,
     }
     if advanced_to_subtask is not None:
         response["subtask_advanced_from"] = advanced_from_subtask
@@ -2572,7 +2730,12 @@ def initialize_workflow(task: str, branch: str) -> dict:
     prior = StepState.load_if_present(state_file)
     if prior is not None:
         if not _is_workflow_complete(prior):
-            return {"status": "already_initialized", "state_file": str(state_file), "branch": branch}
+            return {
+                "status": "already_initialized",
+                "state_file": str(state_file),
+                "branch": branch,
+                **_timing_payload(prior, persist=False),
+            }
         archive_result = archive_completed_workflow(branch)
         if archive_result.get("status") == "archived":
             archived_prior = archive_result.get("archive_file")
@@ -2581,6 +2744,10 @@ def initialize_workflow(task: str, branch: str) -> dict:
 
     # Create fresh state
     state = StepState()
+    resolved_timeout = _resolve_run_timeout_seconds(None)
+    if resolved_timeout is not None:
+        state.timeout_seconds = resolved_timeout
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     result = {
@@ -2588,6 +2755,7 @@ def initialize_workflow(task: str, branch: str) -> dict:
         "state_file": str(state_file),
         "task": task,
         "branch": branch,
+        **timing,
     }
     if archived_prior:
         result["archived_prior"] = archived_prior
@@ -3090,6 +3258,7 @@ def get_wave_step(branch: str) -> dict:
             "reason": WAVE_REASON_NO_WAVES,
             "message": "No execution waves configured. Use sequential mode.",
             **_acceptance_completion(branch, state),
+            **_timing_payload(state, persist=False),
         }
 
     if state.current_wave_index >= len(state.execution_waves):
@@ -3103,6 +3272,7 @@ def get_wave_step(branch: str) -> dict:
             "isolation_active": isolation_active,
             "reason": WAVE_REASON_WAVE_COMPLETE,
             **_acceptance_completion(branch, state),
+            **_timing_payload(state, persist=False),
         }
 
     wave = state.execution_waves[state.current_wave_index]
@@ -3132,7 +3302,8 @@ def get_wave_step(branch: str) -> dict:
             if not integrity.get("allowed"):
                 return {"mode": "blocked", "is_complete": False, "acceptance": integrity,
                         "dispatch_mode": dispatch_mode, "isolation_active": isolation_active,
-                        "reason": "acceptance_integrity"}
+                        "reason": "acceptance_integrity",
+                        **_timing_payload(state, persist=False)}
             if _consume_acceptance_authoring(state, st_id):
                 state.save(state_file)
             isolation = state.retry_isolation_status.get(st_id)
@@ -3150,7 +3321,10 @@ def get_wave_step(branch: str) -> dict:
     # The isolation preview can inspect a wave before the plan has a subtask sequence.
     if state.subtask_sequence and state.execution_driver != "wave_loop":
         state.execution_driver = "wave_loop"
+        timing = _timing_payload(state, persist=True)
         state.save(state_file)
+    else:
+        timing = _timing_payload(state, persist=False)
     return {
         "mode": mode,
         "wave_index": state.current_wave_index,
@@ -3161,6 +3335,7 @@ def get_wave_step(branch: str) -> dict:
         "dispatch_mode": dispatch_mode,
         "isolation_active": isolation_active,
         "reason": dispatch_reason,
+        **timing,
         **{key: gate[key] for key in ("degraded", "degraded_reason", "warning") if key in gate},
     }
 
@@ -3210,6 +3385,7 @@ def validate_wave_step(subtask_id: str, step_id: str, branch: str, *, benchmark:
         if blocked:
             return blocked
     state.subtask_phases[subtask_id] = next_phase
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     return {
@@ -3218,6 +3394,7 @@ def validate_wave_step(subtask_id: str, step_id: str, branch: str, *, benchmark:
         "next_phase": next_phase,
         "subtask_id": subtask_id,
         **performance,
+        **timing,
     }
 
 
@@ -3274,6 +3451,7 @@ def advance_wave(branch: str) -> dict:
     completion = _finish_implementation(state, branch) if is_complete else {}
     if is_complete:
         state.pending_steps = []
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     return {
@@ -3282,6 +3460,7 @@ def advance_wave(branch: str) -> dict:
         "current_wave_index": state.current_wave_index,
         "is_complete": completion.get("is_complete", False),
         "wave_total": len(state.execution_waves),
+        **timing,
     }
 
 
@@ -3659,6 +3838,7 @@ def _check_retry_limit(
     if current_retries > max_retries:
         return {
             "status": "max_retries",
+            "outcome": "capped",
             "retry_count": current_retries,
             "max_retries": max_retries,
             **context,
@@ -3716,8 +3896,10 @@ def monitor_failed(branch: str, feedback: str = "") -> dict:
         },
     )
     if escalation is not None:
+        state.workflow_status = "CAPPED"
+        timing = _timing_payload(state, persist=True)
         state.save(state_file)
-        return escalation
+        return {**escalation, **timing}
 
     # Requeue only ACTOR (2.3) and MONITOR (2.4) on retry.
     # TDD pre-steps (2.25/2.26) are NOT re-run — tests were already written
@@ -3744,6 +3926,7 @@ def monitor_failed(branch: str, feedback: str = "") -> dict:
         retry_feedback,
     )
 
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     return {
@@ -3754,6 +3937,7 @@ def monitor_failed(branch: str, feedback: str = "") -> dict:
         "feedback_file": feedback_file,
         "retry_isolation": retry_isolation,
         "retry_quarantine_path": quarantine_path,
+        **timing,
         "message": (
             f"Monitor failed. Retry {state.retry_count}/{state.max_retries}. "
             f"Phase reset to ACTOR for subtask {state.current_subtask_id}."
@@ -3797,8 +3981,10 @@ def wave_monitor_failed(
         },
     )
     if escalation is not None:
+        state.workflow_status = "CAPPED"
+        timing = _timing_payload(state, persist=True)
         state.save(state_file)
-        return escalation
+        return {**escalation, **timing}
 
     # Reset subtask phase back to ACTOR
     state.subtask_phases[subtask_id] = "2.3"
@@ -3816,6 +4002,7 @@ def wave_monitor_failed(
         branch, state, subtask_id, current_retries, feedback_file, retry_feedback
     )
 
+    timing = _timing_payload(state, persist=True)
     state.save(state_file)
 
     return {
@@ -3827,6 +4014,7 @@ def wave_monitor_failed(
         "feedback_file": feedback_file,
         "retry_isolation": retry_isolation,
         "retry_quarantine_path": quarantine_path,
+        **timing,
         "message": (
             f"Monitor failed for {subtask_id}. "
             f"Retry {current_retries}/{state.max_retries}. "
@@ -4915,13 +5103,17 @@ def check_circuit_breaker(branch: str) -> dict:
 
     tool_count = len(state.completed_steps)
     max_iterations = len(state.subtask_sequence) * len(_get_step_order(state.tdd_mode))
+    triggered = tool_count >= max_iterations
+    timing = _timing_payload(state, persist=False)
 
     return {
         "tool_count": tool_count,
         "max_iterations": max_iterations,
-        "triggered": tool_count >= max_iterations,
+        "triggered": triggered,
         "retry_count": state.retry_count,
         "max_retries": state.max_retries,
+        **timing,
+        **({"outcome": "capped"} if triggered else {}),
     }
 
 
