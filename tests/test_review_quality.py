@@ -884,3 +884,355 @@ def test_disappeared_findings_multi_config_and_cli_selection(tmp_path, monkeypat
         )
         assert quality.main() == 2
         capsys.readouterr()
+
+
+def test_comparison_classifies_within_noise_vs_more_than_chance(tmp_path):
+    corpus, results = _run(tmp_path)
+    template = results["runs"][0]
+    sha_base = "a" * 64
+    sha_cand = "b" * 64
+
+    # Baseline repeats have recall after = [4/6, 5/6, 6/6] -> median 5/6, empirical spread 2/6.
+    base_runs = [
+        _clone_run(template, f"base-{i}", model="model-x", prompt_sha256=sha_base)
+        for i in range(1, 4)
+    ]
+    _target_cand(_case_by_id(base_runs[0])["r001"]).update(reviewer_claimed=False, verdict="refuted")
+    _target_cand(_case_by_id(base_runs[0])["r003"]).update(reviewer_claimed=False, verdict="refuted")
+    _target_cand(_case_by_id(base_runs[1])["r001"]).update(reviewer_claimed=False, verdict="refuted")
+
+    # Candidate A improves recall to 6/6 -> delta = +1/6 <= baseline_spread (2/6) => within_noise.
+    cand_noise = [
+        _clone_run(template, f"noise-{i}", model="model-x", prompt_sha256=sha_cand)
+        for i in range(1, 4)
+    ]
+    results["runs"] = [*base_runs, *cand_noise]
+    noise_report = quality.score(corpus, results, tmp_path)
+    cmp_noise = noise_report["comparisons"][0]
+    after_recall = cmp_noise["stages"]["after"]["recall"]
+    assert after_recall["baseline_spread"] == pytest.approx(2 / 6)
+    assert after_recall["delta"] == pytest.approx(1 / 6)
+    assert after_recall["classification"] == "within_noise"
+    assert cmp_noise["classification"] == "within_noise"
+    assert cmp_noise["regression_verdict"] == "within_noise"
+
+    # Boundary check: |delta| == baseline_spread (1/6 == 1/6) is also within_noise.
+    _target_cand(_case_by_id(base_runs[2])["r001"]).update(reviewer_claimed=False, verdict="refuted")
+    results["runs"] = [*base_runs, *cand_noise]
+    boundary_report = quality.score(corpus, results, tmp_path)
+    boundary_recall = boundary_report["comparisons"][0]["stages"]["after"]["recall"]
+    assert boundary_recall["baseline_spread"] == pytest.approx(1 / 6)
+    assert boundary_recall["delta"] == pytest.approx(1 / 6)
+    assert boundary_recall["classification"] == "within_noise"
+
+    # Candidate B drops recall to 2/6 -> |delta| = 3/6 > min_threshold and > baseline_spread => more_than_chance.
+    sha_reg = "c" * 64
+    cand_reg = [
+        _clone_run(template, f"reg-{i}", model="model-x", prompt_sha256=sha_reg)
+        for i in range(1, 4)
+    ]
+    for run in cand_reg:
+        for cid in ("r001", "r003", "r005", "r011"):
+            _target_cand(_case_by_id(run)[cid]).update(reviewer_claimed=False, verdict="refuted")
+    results["runs"] = [*base_runs, *cand_reg]
+    reg_report = quality.score(corpus, results, tmp_path)
+    cmp_reg = reg_report["comparisons"][0]
+    assert cmp_reg["stages"]["after"]["recall"]["classification"] == "more_than_chance"
+    assert cmp_reg["stages"]["after"]["recall"]["direction"] == "regression"
+    assert cmp_reg["classification"] == "more_than_chance"
+    assert cmp_reg["regression_verdict"] == "regression"
+
+    # Even with zero baseline spread, |delta| <= min_threshold stays within_noise.
+    strict_report = quality.score(corpus, results, tmp_path, min_threshold=0.6)
+    assert strict_report["comparisons"][0]["stages"]["after"]["recall"]["classification"] == "within_noise"
+
+
+def test_comparison_single_baseline_run_is_uncalibrated(tmp_path):
+    corpus, results = _run(tmp_path)
+    template = results["runs"][0]
+    sha_base, sha_cand = "a" * 64, "b" * 64
+    base_run = _clone_run(template, "base-1", model="model-x", prompt_sha256=sha_base)
+    cand_run = _clone_run(template, "cand-1", model="model-x", prompt_sha256=sha_cand)
+    _target_cand(_case_by_id(cand_run)["r001"]).update(reviewer_claimed=False, verdict="refuted")
+
+    results["runs"] = [base_run, cand_run]
+    report = quality.score(corpus, results, tmp_path)
+    cmp_entry = report["comparisons"][0]
+    assert cmp_entry["baseline_repeats"] == 1
+    assert cmp_entry["classification"] == "uncalibrated_single_run"
+    assert cmp_entry["regression_verdict"] == "uncalibrated_single_run"
+    assert cmp_entry["stages"]["after"]["recall"]["baseline_spread"] is None
+    assert cmp_entry["stages"]["after"]["recall"]["classification"] == "uncalibrated_single_run"
+
+    base_only = quality.score(corpus, {**results, "runs": [base_run]}, tmp_path)
+    cand_only = quality.score(corpus, {**results, "runs": [cand_run]}, tmp_path)
+    cross = quality.compare_reports(base_only, cand_only)
+    assert cross["classification"] == "uncalibrated_single_run"
+
+
+def test_comparison_model_and_corpus_hash_mismatch_are_incomparable(tmp_path):
+    corpus, results = _run(tmp_path)
+    template = results["runs"][0]
+    sha_base, sha_cand = "a" * 64, "b" * 64
+
+    base_runs = [_clone_run(template, f"b-{i}", model="model-a", prompt_sha256=sha_base) for i in range(1, 3)]
+    cand_runs = [_clone_run(template, f"c-{i}", model="model-b", prompt_sha256=sha_cand) for i in range(1, 3)]
+    results["runs"] = [*base_runs, *cand_runs]
+    model_mismatch = quality.score(corpus, results, tmp_path)
+    cmp_model = model_mismatch["comparisons"][0]
+    assert cmp_model["comparable"] is False
+    assert cmp_model["incomparable_reasons"] == ["model_mismatch"]
+    assert cmp_model["classification"] == "incomparable"
+    assert cmp_model["regression_verdict"] == "incomparable"
+
+    # Same model, mismatched per-run corpus_sha256.
+    cand_same_model = [_clone_run(template, f"cm-{i}", model="model-a", prompt_sha256=sha_cand) for i in range(1, 3)]
+    for run in cand_same_model:
+        run["corpus_sha256"] = "0" * 64
+    results["runs"] = [*base_runs, *cand_same_model]
+    hash_mismatch = quality.score(corpus, results, tmp_path)
+    cmp_hash = hash_mismatch["comparisons"][0]
+    assert cmp_hash["comparable"] is False
+    assert cmp_hash["incomparable_reasons"] == ["corpus_sha256_mismatch"]
+    assert cmp_hash["classification"] == "incomparable"
+
+    # Cross-report comparison with different corpus and model.
+    other_corpus = copy.deepcopy(corpus)
+    other_corpus["cases"][6]["input"]["head"] += "\n"
+    other_results = copy.deepcopy(results)
+    other_results["corpus_sha256"] = quality.digest(other_corpus)
+    other_results["runs"] = [_clone_run(template, "o-1", model="model-b", prompt_sha256=sha_cand)]
+    rep_a = quality.score(corpus, {**results, "runs": base_runs}, tmp_path)
+    rep_b = quality.score(other_corpus, other_results, tmp_path)
+    cross = quality.compare_reports(rep_a, rep_b)
+    assert cross["comparable"] is False
+    assert cross["classification"] == "incomparable"
+    assert cross["incomparable_reasons"] == ["model_mismatch", "corpus_sha256_mismatch"]
+
+
+def test_split_validation_accepts_valid_and_rejects_invalid_or_split_pair(tmp_path):
+    corpus = quality.load_corpus(CORPUS)
+    for case in corpus["cases"]:
+        case["split"] = "holdout" if case["id"] in {"r011", "r012"} else "tuning"
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_text(json.dumps(corpus))
+    loaded = quality.load_corpus(valid_path)
+    splits = quality.assign_splits(loaded)
+    assert splits["r011"] == "holdout" and splits["r012"] == "holdout"
+    assert splits["r001"] == "tuning"
+
+    # Invalid split string rejected.
+    bad_split = copy.deepcopy(corpus)
+    bad_split["cases"][0]["split"] = "train"
+    bad_path = tmp_path / "bad_split.json"
+    bad_path.write_text(json.dumps(bad_split))
+    with pytest.raises(ValueError, match="split"):
+        quality.load_corpus(bad_path)
+
+    # Pair split across tuning and holdout must be rejected by load_corpus AND score.
+    mixed_pair = copy.deepcopy(corpus)
+    mixed_pair["cases"][0]["split"] = "tuning"
+    mixed_pair["cases"][1]["split"] = "holdout"
+    mixed_path = tmp_path / "mixed_pair.json"
+    mixed_path.write_text(json.dumps(mixed_pair))
+    with pytest.raises(ValueError, match="same split"):
+        quality.load_corpus(mixed_path)
+
+    _, results = _run(tmp_path)
+    results["corpus_sha256"] = quality.digest(mixed_pair)
+    with pytest.raises(ValueError, match="same split"):
+        quality.score(mixed_pair, results, tmp_path)
+
+    # Also reject when one pair member specifies holdout and the other omits split.
+    partial_pair = quality.load_corpus(CORPUS)
+    partial_pair["cases"][0]["split"] = "holdout"
+    partial_path = tmp_path / "partial_pair.json"
+    partial_path.write_text(json.dumps(partial_pair))
+    with pytest.raises(ValueError, match="same split"):
+        quality.load_corpus(partial_path)
+
+
+def test_auto_holdout_split_deterministic_and_keeps_pairs_together():
+    small = quality.load_corpus(CORPUS)
+    assert set(quality.assign_splits(small).values()) == {"tuning"}
+
+    # Build a 22-case paired+singleton corpus (10 counterfactual pairs + 2 singletons) without explicit splits.
+    large_cases = []
+    for idx in range(10):
+        base_code = f"def fn_{idx}(x):\n    return x\n"
+        large_cases.append(
+            {
+                "id": f"pair_{idx:02d}_bug",
+                "pair_id": f"p_{idx:02d}",
+                "input": {"base": base_code, "head": f"def fn_{idx}(x):\n    return x + 1\n", "contract": f"c{idx}"},
+                "targets": [{"id": "primary", "truth": "defect", "priority": "P1", "rationale": "bug"}],
+            }
+        )
+        large_cases.append(
+            {
+                "id": f"pair_{idx:02d}_safe",
+                "pair_id": f"p_{idx:02d}",
+                "input": {"base": base_code, "head": f"def fn_{idx}(x):\n    return x + 2\n", "contract": f"c{idx}"},
+                "targets": [{"id": "primary", "truth": "safe", "priority": "P1", "rationale": "safe"}],
+            }
+        )
+    for idx in range(2):
+        large_cases.append(
+            {
+                "id": f"single_{idx:02d}",
+                "input": {"base": "def s():\n    return 1\n", "head": "def s():\n    return 2\n", "contract": f"s{idx}"},
+                "targets": [{"id": "primary", "truth": "defect", "priority": "P2", "rationale": "single"}],
+            }
+        )
+    corpus = {"schema_version": 1, "cases": large_cases}
+    first = quality.assign_splits(corpus)
+    second = quality.assign_splits(corpus)
+    assert first == second
+    assert len(first) == 22
+    for idx in range(10):
+        assert first[f"pair_{idx:02d}_bug"] == first[f"pair_{idx:02d}_safe"]
+    holdout_count = sum(1 for v in first.values() if v == "holdout")
+    assert 2 <= holdout_count <= 14
+    assert "tuning" in set(first.values()) and "holdout" in set(first.values())
+
+
+def test_blind_holdout_hides_case_ids_and_per_case_lists_in_json_html_and_cli(
+    tmp_path, monkeypatch, capsys
+):
+    base_corpus = quality.load_corpus(CORPUS)
+    holdout_ids = {
+        "r011": "secret_holdout_defect_99",
+        "r012": "secret_holdout_clean_88",
+        "r007": "secret_holdout_unknown_77",
+    }
+    corpus = copy.deepcopy(base_corpus)
+    for case in corpus["cases"]:
+        if case["id"] in holdout_ids:
+            case["id"] = holdout_ids[case["id"]]
+            case["split"] = "holdout"
+        else:
+            case["split"] = "tuning"
+
+    corpus_path = tmp_path / "corpus.json"
+    corpus_path.write_text(json.dumps(corpus))
+    text = "Raw reviewer report retained for independent adjudication.\n"
+    (tmp_path / "report.txt").write_text(text)
+    (tmp_path / "after.txt").write_text(text)
+    report_ref = {"path": "report.txt", "sha256": hashlib.sha256(text.encode()).hexdigest(), "complete": True}
+
+    template_run = {
+        "run_id": "tpl",
+        "model": "model-x",
+        "prompt_sha256": "a" * 64,
+        "cases": [
+            {
+                "case_id": case["id"],
+                "before_report": report_ref.copy(),
+                "after_report": {**report_ref, "path": "after.txt"},
+                "candidates": [
+                    {
+                        "candidate_id": target["id"],
+                        "target_id": target["id"],
+                        "reviewer_claimed": target["truth"] == "defect",
+                        "verdict": quality.EXPECTED[target["truth"]],
+                        "adjudication": target["rationale"],
+                    }
+                    for target in case["targets"]
+                ],
+            }
+            for case in corpus["cases"]
+        ],
+    }
+
+    sha_base, sha_cand = "a" * 64, "b" * 64
+    base_runs = [_clone_run(template_run, f"b-{i}", model="model-x", prompt_sha256=sha_base) for i in range(1, 4)]
+    cand_runs = [_clone_run(template_run, f"c-{i}", model="model-x", prompt_sha256=sha_cand) for i in range(1, 4)]
+
+    # Deliberately introduce lost_true_defects, disappeared_findings, and clean-case FP on holdout cases!
+    for run in base_runs:
+        _target_cand(_case_by_id(run)["secret_holdout_defect_99"]).update(reviewer_claimed=True, verdict="refuted")
+    for run in cand_runs:
+        _target_cand(_case_by_id(run)["secret_holdout_defect_99"]).update(reviewer_claimed=False, verdict="refuted")
+        _case_by_id(run)["secret_holdout_clean_88"]["candidates"].append(
+            {
+                "candidate_id": "fp-holdout",
+                "target_id": "false-positive:holdout-noise",
+                "reviewer_claimed": True,
+                "verdict": "confirmed",
+                "reported_severity": "important",
+                "adjudication": "False positive on holdout.",
+            }
+        )
+
+    results = {"schema_version": 1, "corpus_sha256": quality.digest(corpus), "runs": [*base_runs, *cand_runs]}
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps(results))
+    html_path = tmp_path / "blind.html"
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "review_quality",
+            "score",
+            "--corpus",
+            str(corpus_path),
+            "--results",
+            str(results_path),
+            "--blind-holdout",
+            "--html-out",
+            str(html_path),
+        ],
+    )
+    assert quality.main() == 0
+    cli_json_str = capsys.readouterr().out
+    report = json.loads(cli_json_str)
+    html_text = html_path.read_text(encoding="utf-8")
+
+    # Zero holdout case IDs in either JSON or HTML output.
+    for secret_id in holdout_ids.values():
+        assert secret_id not in cli_json_str
+        assert secret_id not in html_text
+
+    # Tuning cases still appear normally.
+    assert "r001" in cli_json_str
+    assert report["blind_holdout"] is True
+    assert report["split_summary"] == {"tuning_cases": 9, "holdout_cases": 3, "auto_split": False}
+
+    holdout = report["holdout"]
+    assert holdout["case_count"] == 3
+    assert holdout["known_defects"] == 1
+    assert holdout["clean_case_count"] == 1
+    for forbidden_key in (
+        "lost_true_defects",
+        "recovered_true_defects",
+        "missing_targets",
+        "majority_defects",
+        "important_majority_defects",
+        "disappeared_findings",
+        "runs",
+    ):
+        assert forbidden_key not in holdout
+    for cfg in holdout["configurations"]:
+        assert "run_ids" not in cfg
+        assert "majority_defects" not in cfg
+        assert "important_majority_defects" not in cfg
+    assert holdout["configurations"][1]["noise_per_clean_case"]["after"] == pytest.approx(1.0)
+    assert holdout["comparisons"][0]["regression_verdict"] == "regression"
+    assert "Holdout Slice Summary (aggregate only)" in html_text
+
+    # All-holdout corpus produces empty tuning arrays and zero leaked holdout case IDs.
+    all_holdout = copy.deepcopy(corpus)
+    for case in all_holdout["cases"]:
+        case["split"] = "holdout"
+    all_results = copy.deepcopy(results)
+    all_results["corpus_sha256"] = quality.digest(all_holdout)
+    all_report = quality.score(all_holdout, all_results, tmp_path, blind_holdout=True)
+    assert all_report["runs"] == []
+    assert all_report["configurations"] == []
+    assert all_report["disappeared_findings"] == {"before": [], "after": []}
+    assert all_report["comparisons"] == []
+    all_json = json.dumps(all_report)
+    all_html = quality.render_report_html(all_report)
+    for case in all_holdout["cases"]:
+        assert case["id"] not in all_json
+        assert case["id"] not in all_html

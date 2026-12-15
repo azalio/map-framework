@@ -182,11 +182,40 @@ real defect requires correcting the corpus and its binding before comparison.
 
 ```bash
 uv run python -m mapify_cli.skills_eval.review_quality score \
-  --corpus tests/skills_eval/review_quality/corpus.json --results /tmp/review-results/results.json
+  --corpus tests/skills_eval/review_quality/corpus.json --results /tmp/review-results/results.json \
+  [--blind-holdout] [--min-threshold 0.05] [--html-out /tmp/review-results/report.html]
 ```
 
 Pass `--baseline "<model>@<prompt_sha256>"` (optionally with
 `--candidate "<model>@<prompt_sha256>"`) to compare specific configurations.
+
+### Splits, counterfactual pair anti-leakage, and `--blind-holdout`
+
+Corpus cases support an optional `split` field (`"tuning"` or `"holdout"`). All
+cases sharing a `pair_id` must belong to the same `split` (split pairs are rejected
+on load and score so a counterfactual twin never leaks across slices). When `split`
+is omitted and a corpus has at least 20 cases, `assign_splits` assigns ~1/3 of
+cases (grouped by `pair_id`) deterministically by SHA-256 hash into `"holdout"`;
+smaller corpora without `split` default to `"tuning"`.
+
+When `--blind-holdout` is enabled:
+- `runs[]`, `configurations[]`, `disappeared_findings`, and tuning `comparisons[]`
+  score only the `"tuning"` slice.
+- `holdout` (and the holdout section in `--html-out`) exposes only aggregate metrics
+  (`case_count`, `known_defects`, `clean_case_count`, `recall`, `majority_recall`,
+  `important_majority_recall`, `noise_per_clean_case`, `comparisons[]` verdicts)
+  with zero `case_id`, `target_id`, `lost_true_defects`, or per-case lists.
+
+### Empirical baseline variance and comparability (`comparisons[]`)
+
+Each `(baseline, candidate)` pair in `comparisons[]` (and `compare_reports`) first
+verifies matching `model` and `corpus_sha256`; mismatches mark the comparison
+`incomparable` with `incomparable_reasons`. For comparable pairs:
+- `k >= 2` baseline repeats compute observed empirical baseline spread (range across
+  baseline repeats) and classify a shift as `more_than_chance` only when `|delta|`
+  exceeds both `--min-threshold` (default `0.05`) and `baseline_spread`; otherwise
+  the shift is classified as `within_noise`.
+- `k == 1` baseline repeat explicitly reports `uncalibrated_single_run`.
 
 Each candidate may also include optional `reported_severity` (`critical`, `high`,
 `important`, `minor`, `nit`, `low`, `P0`–`P3`) and/or `reported_priority` (`P0`–`P3`).

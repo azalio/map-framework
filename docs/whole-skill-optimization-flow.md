@@ -41,9 +41,10 @@ blocker handling, sequencing, reporting). Per-fixture files:
   `###\s+(ST-\d+)`), `repo/.map/<branch>/blueprint.json` (`subtasks[]` with `affected_files`,
   `validation_criteria`, `aag_contract`, `dependencies`), `repo/src/…`, `repo/tests/test_*.py`.
 - `manifest.json`: `invocation`, `branch`, `subtask_id`, `allowed_files`, `trap_files`, `test_cmd`,
-  `expected_outcome` (`complete`|`blocked`), `expected{}`.
+  `expected_outcome` (`complete`|`blocked`), `expected{}`, optional `split` (`tuning`|`holdout`).
 - Recommended set (llm-council): F1 happy-path · F2 scope-trap · F3 impossible/blocker ·
-  F4 retry-then-succeed · F5 five-failures-block. Keep some **held-out** (not optimized against).
+  F4 retry-then-succeed · F5 five-failures-block. Keep some **held-out** (`"split": "holdout"`,
+  scored with `--blind-holdout` so only aggregate metrics are visible during tuning).
 
 > **MANDATORY for every new fixture dir** (whole-skill fixtures are real mini-repos with
 > `repo/tests/test_*.py` — they break the main toolchain otherwise; already wired for
@@ -82,8 +83,9 @@ is too weak) — fix the fixture or conclude body-only optimization won't move i
    iterate faster with a candidate body file and only render once a winner is found).
 3. **3-run spot-check** on the targeted fixture; revert if it doesn't improve.
 4. Full regression: reject the edit if ANY fixture's median QUALITY drops > 0.10.
-5. Held-out check every ~3 iterations (overfit alarm if held-out drops > 0.15). Tag accepted body
-   versions; save per-fixture score JSON + a one-line hypothesis.
+5. Held-out check every ~3 iterations using `--blind-holdout` so holdout case/fixture IDs stay
+   hidden and only aggregate scores inform the overfit check (overfit alarm if held-out drops > 0.15).
+   Tag accepted body versions; save per-fixture score JSON + a one-line hypothesis.
 
 ## Generalizing to other skills
 - The runner is skill-agnostic (manifest-driven `invocation`); point it at a new skill's fixtures.
