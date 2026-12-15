@@ -8,12 +8,12 @@ import argparse
 import fcntl
 import hashlib
 import json
-import math
 import time
 from collections.abc import Callable
 from typing import Any
 
 import map_step_runner as runner
+from codex_review_budget import Budget, BudgetExpired, Limits
 from codex_review_host import (
     CodexReviewHost,
     HostError,
@@ -369,7 +369,7 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
 
 
 def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], ordering: str,
-                  shard: str, candidate_recheck: str, timeout: float) -> dict[str, Any]:
+                  shard: str, candidate_recheck: str, budget: Budget) -> dict[str, Any]:
     directory = runner._review_branch_dir(branch)
     key = runner._review_session_key(ordering or "default", role, shard)
     def current_round() -> dict[str, Any]:
@@ -385,15 +385,20 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
     reconnects = 0
     role_started = time.monotonic()
     while True:
+        budget.check()
         previous, saved = _saved_review(branch, row, entry["context_transport"]["context_id"],
                                        role, ordering, shard, candidate_recheck)
         if saved is not None:
             return saved
         host = None
         try:
-            host = CodexReviewHost(timeout=timeout, isolated=isolated)
-            if getattr(host, "timeout", None) is None:
-                host.timeout = timeout
+            # Startup and retries can spend only the balance left after setup and prior jobs.
+            startup = min(budget.allowance(), budget.limits.timeout or budget.limits.host)
+            host = CodexReviewHost(timeout=startup, isolated=isolated)
+            # The constructor also stores its timeout for future RPCs and turns.
+            # Waiting for the reader does not consume a host-operation allowance.
+            remaining = budget.allowance()
+            host.timeout = min(remaining, budget.limits.timeout or remaining)
             existing_start = getattr(host, "started_at", None)
             host.started_at = (
                 role_started
@@ -441,10 +446,17 @@ def _candidate_recheck_messages(selected: list[dict[str, Any]], shards: list[dic
     return messages
 
 
-def run(branch: str | None = None, *, timeout: float = 900, review_preferences: str | None = None,
-        recheck_candidates: list[str] | None = None) -> dict[str, Any]:
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise HostError("timeout must be a finite positive number")
+def run(branch: str | None = None, *, timeout: float | None = None, review_preferences: str | None = None,
+        recheck_candidates: list[str] | None = None, delivery_timeout: float | None = None,
+        review_timeout: float | None = None, inactivity_timeout: float | None = None,
+        host_timeout: float | None = None, overall_timeout: float | None = None) -> dict[str, Any]:
+    try:
+        limits = Limits.parse(timeout=timeout, delivery_timeout=delivery_timeout, review_timeout=review_timeout,
+                              inactivity_timeout=inactivity_timeout, host_timeout=host_timeout,
+                              overall_timeout=overall_timeout)
+    except ValueError as exc:
+        raise HostError(str(exc)) from exc
+    budget = Budget(limits)
     branch = runner._sanitize_branch(branch) if branch else runner.get_branch_name()
     directory = runner._review_branch_dir(branch)
     binding = runner._review_admitted_binding(branch)
@@ -505,11 +517,13 @@ def run(branch: str | None = None, *, timeout: float = 900, review_preferences: 
         while pending:
             deferred = []
             for ordering, shard, role in pending:
+                budget.select(runner._review_session_key(ordering or "default", role, shard))
                 job = {"reviewer": role, "ordering": ordering, "shard": shard}
                 print(json.dumps({"status": "reviewing", **job}), flush=True)
                 try:
                     result = _collect_role(branch, row["round_id"], role, built_by_shard[shard]["prompts"][role],
-                                           ordering, shard, rechecks[shard], timeout)
+                                           ordering, shard, rechecks[shard], budget)
+                    budget.check()
                 except (RejectedTurn, UnverifiedReader) as exc:
                     result = {"status": "unverified" if isinstance(exc, UnverifiedReader) else "rejected",
                               **job, "reason": str(exc)}
@@ -521,6 +535,8 @@ def run(branch: str | None = None, *, timeout: float = 900, review_preferences: 
                         continue
                     result = {"status": "unavailable", **job, "reason": str(exc)}
                     print(json.dumps(result), flush=True)
+                finally:
+                    budget.select(None)
                 if role == "complexity_lens":
                     require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
                 results.append({key: value for key, value in result.items() if key != "output"}
@@ -545,23 +561,36 @@ def run(branch: str | None = None, *, timeout: float = 900, review_preferences: 
                     delay = 1
                 print(json.dumps({"status": "waiting_for_reader", "remaining": len(deferred),
                                   "retry_in_seconds": delay}), flush=True)
-                time.sleep(delay)
+                time.sleep(min(delay, budget.remaining()["overall"]))
+                budget.check()
                 delay = min(300, delay * 2)
             pending = deferred
         incomplete = any(item["reviewer"] in required and item["status"] != "success" for item in results)
         return {"status": "incomplete" if incomplete else "success", "reviewers": results}
 
 
+class _UniqueTimeout(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"Duplicate timeout option: {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--branch")
-    parser.add_argument("--timeout", type=float, default=900)
+    parser.add_argument("--timeout", type=float, action=_UniqueTimeout,
+                        help="Legacy seconds per RPC and turn, incompatible with progress timeouts")
+    for name in ("delivery", "review", "inactivity", "host", "overall"):
+        parser.add_argument(f"--{name}-timeout", type=float, action=_UniqueTimeout,
+                            help=f"Progress mode {name} limit in seconds (default: {getattr(Limits, name)})")
     parser.add_argument("--review-preferences")
-    parser.add_argument("--recheck-candidate", action="append", default=[], help="Re-evaluate a ledger RVC ID in the pending round; repeat for a bounded batch")
+    parser.add_argument("--recheck-candidate", dest="recheck_candidates", action="append", default=[], help="Re-evaluate a ledger RVC ID in the pending round; repeat for a bounded batch")
     args = parser.parse_args()
     try:
-        result = run(args.branch, timeout=args.timeout, review_preferences=args.review_preferences, recheck_candidates=args.recheck_candidate)
-    except (HostError, OSError, ValueError) as exc:
+        result = run(**vars(args))
+    except (HostError, BudgetExpired, OSError, ValueError) as exc:
         print(json.dumps({"status": "error", "message": str(exc),
                           "recovery": "After an interruption, rerun this command with the same review inputs. "
                                       "If the review inputs changed or cannot be verified, abandon and re-admit the round."}))

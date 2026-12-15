@@ -341,9 +341,11 @@ def _cached_review_rules(path: Path, script: str, expected_sha: str, *stat_key: 
                 declarations[node.name] = _review_prompt_entries(node, returns_entry=True)
             case ast.FunctionDef(name="run") if script == "codex_review_runner.py":
                 declarations[node.name] = _codex_review_setup(node)
-                # This keyword-only deadline controls the host, not the instructions it receives.
+                # Only delivery controls are omitted. Prompt, recheck and roster arguments remain bound.
+                timing = {"timeout", "delivery_timeout", "review_timeout", "inactivity_timeout",
+                          "host_timeout", "overall_timeout"}
                 keywords = [(arg, default) for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
-                            if arg.arg != "timeout"]
+                            if arg.arg not in timing]
                 node.args.kwonlyargs = [arg for arg, _ in keywords]
                 node.args.kw_defaults = [default for _, default in keywords]
             case ast.FunctionDef(name="_review_one"):
