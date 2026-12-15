@@ -49,6 +49,8 @@ semantics and map-efficient's explicit human-consent baseline rules are unchange
 
 Include the documented project adapter in `CHECK_SPECS_JSON` as `consumer:<property>`. Run it against the current producer output and the pinned client revision. On a successful read it exits zero and prints one JSON object containing `revision`, `expected` and `observed`, including when the values differ. When the client cannot run, use a nonzero exit. The runner compares the values and publishes the outcome alongside other findings.
 
+Inside the repository, `create_review_bundle` also computes deterministic `contract_consumers` (`candidate_callers` with exact snapshot-admitted `repo:<path>` IDs for 1-hop untouched Python/Go/TypeScript/JavaScript importers and paired tests, plus base-to-current `contract_delta` for JSON Schema breaks, removed/renamed CLI flags, and `phantom_wire_key` serialized keys). Round 1 freezes it inside `inventory.contract_consumers` and the compact bundle summary for non-`diff_only` roles; it complements `consumer:<property>`, never bypasses `diff_only` limits, and never exempts `required_files`.
+
 ## Sensitive and Unknown Review Gates
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.

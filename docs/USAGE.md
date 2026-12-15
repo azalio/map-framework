@@ -438,6 +438,8 @@ candidate ID and snapshot/content binding, writes an audit file, and calls
 Every reviewer must declare `discarded_candidates`, using `[]` when none.
 For a cross-repository compatibility review, the coordinator can admit the project's existing decoder check as `consumer:<property>`. For example, a check of `consumer:order.total` runs the pinned client against the current producer's message and prints `{"revision":"<client commit>","expected":17,"observed":0}` on exit zero. The review ledger reports the value mismatch even when decoding succeeds. A nonzero exit or missing evidence leaves the property unverified alongside the other findings.
 
+Inside the repository, `create_review_bundle` automatically computes deterministic `contract_consumers` for Round 1 non-`diff_only` roles (`candidate_callers` with exact snapshot-admitted `repo:<path>` IDs across Python, Go, and TypeScript/JavaScript, plus `contract_delta` comparing `attribution.base` vs current snapshot for JSON Schema removals/new `required` keys, removed/renamed CLI flags, and `phantom_wire_key` keys). It complements external `consumer:<property>` checks and does not reduce `required_files` coverage or diff-only isolation.
+
 The generated `map-review/review-reference.md` documents the full JSON contract.
 For a candidate that needs another reader pass in the pending Codex round, run
 `python3 .map/scripts/codex_review_runner.py --recheck-candidate RVC-<id>`.
