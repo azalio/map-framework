@@ -129,6 +129,7 @@ Windowed sources carry `line_mapping_scope: "windowed"`: their `line_mapping` co
 windows, so a line outside every window is unknown, not new. `base:<path>` / `current:<path>` return the full
 mapping. A renamed file is windowed against its old blob (`renamed_from`); the old path is a `renamed_to` stub.
 The complete `shadow_risk` record is the optional resource `risk:shadow`.
+When non-test files strip `WORKAROUND`/`HACK`/`SAFETY`/`INVARIANT` comments over unchanged code (`chestertons_fence_stripped`) or verification configs weaken (`shadow_risk["config_weakenings"]`, promoting `shadow_risk["tier"]` to `sensitive` without marking `.toml` configs `unknown`), the required frozen resource `config_fence_signals` delivers structured findings (`base -> current` / `file:line`) to `monitor`, `maintainer`, and (for config weakenings under `strict` gates) `security`. Config tightenings are not flagged.
 
 ## Carried Findings
 
