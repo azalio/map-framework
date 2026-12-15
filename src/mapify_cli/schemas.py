@@ -1529,6 +1529,50 @@ REVIEW_BUNDLE_SCHEMA = {
                 },
             },
         },
+        "sensor_signals": {
+            "type": "object",
+            "properties": {
+                "schema": {"type": "string"},
+                "base": {"type": "string"},
+                "head": {"type": "string"},
+                "chestertons_fence_stripped": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "signal": {"type": "string"},
+                            "path": {"type": "string"},
+                            "line": {"type": "integer", "minimum": 1},
+                            "location": {"type": "string"},
+                            "base_line": {"type": "integer", "minimum": 1},
+                            "marker": {"type": "string"},
+                            "warning_text": {"type": "string"},
+                            "symbol": {"type": "string"},
+                        },
+                        "required": ["signal", "path", "line", "location", "base_line", "marker", "warning_text", "symbol"],
+                        "additionalProperties": False,
+                    },
+                },
+                "config_weakenings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "tool": {"type": "string"},
+                            "kind": {"type": "string"},
+                            "setting": {"type": "string"},
+                            "base": {"type": "string"},
+                            "current": {"type": "string"},
+                        },
+                        "required": ["path", "tool", "kind", "setting", "base", "current"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["schema", "base", "head", "chestertons_fence_stripped", "config_weakenings"],
+            "additionalProperties": False,
+        },
         "generated_at": {"type": "string"},
         "artifacts": {
             "type": "object",
