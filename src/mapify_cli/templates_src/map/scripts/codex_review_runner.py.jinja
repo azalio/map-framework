@@ -75,18 +75,21 @@ class Delivery:
         branch: str,
         round_id: str,
         state: dict[str, Any],
+        budget: Budget | None = None,
         *,
         timeout_seconds: float | None = None,
         started_monotonic: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.branch, self.round_id, self.state = branch, round_id, state
+        self.budget = budget
         self.directory = runner._review_branch_dir(branch) / "review-context-delivery" / state["session_id"]
         self.directory.mkdir(parents=True, exist_ok=True)
         self.pending_file = self.directory / "codex-pending.json"
         self.pending: dict[str, Any] | None = None
         saved = json.loads(self.pending_file.read_text()) if self.pending_file.exists() else {}
         self.read_cursor: dict[str, Any] | None = saved.get("read")
+        self.read_ranges: dict[str, list[list[list[int]]]] = saved.get("read_ranges", {})
         self.transfers = 0
         self.resize_pending = False
         self.finalization_token = ""
@@ -146,13 +149,14 @@ class Delivery:
             else:
                 read = self.read_cursor
         if state["status"] == "context_ready" and not read:
-            self.finalization_token = state["finalization_token"]
             payload = {
                 **state,
                 **self._timing_fields(),
                 "instruction": "All required context is delivered. Finalize now with context_receipt.",
             }
             text = json.dumps(payload, ensure_ascii=True)
+            self.pending = {"call_id": params["callId"], "text": text, "host_completed": False,
+                            "finalization_token": state["finalization_token"]}
             return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
         pending = state.get("pending_chunk")
         missing = pending or (state["remaining"][0] if state["remaining"] else {})
@@ -188,13 +192,43 @@ class Delivery:
         if read:
             self.read_cursor = {**read, "limit": chunk_bytes}
             self.pending["read"] = self.read_cursor
-        runner._write_json_file(self.pending_file, self.pending)
+        runner._write_json_file(self.pending_file, {**self.pending, "read_ranges": self.read_ranges})
         return {"success": True, "contentItems": [{"type": "inputText", "text": text}]}
 
     def reject(self, message: str) -> dict[str, Any]:
         payload = {"status": "context_request_rejected", "message": message, **self._timing_fields()}
         text = json.dumps(payload)
         return {"success": False, "contentItems": [{"type": "inputText", "text": text}]}
+
+    def _record_lookup(self, read: dict[str, Any], chunk: dict[str, Any]) -> bool:
+        """Merge intact pages in source coordinates, independent of the requested window."""
+        arguments = read["arguments"]
+        resource = chunk["resource_id"]
+        # An unbounded repo lookup returns its JSON record, not a source slice.
+        if resource.startswith("repo:") and "start_line" not in arguments:
+            resource = "record:" + resource
+        # Positions are [LF line, UTF-8 byte column]. A pre-upgrade cursor
+        # midway through a page sequence cannot establish its source line.
+        if read["offset"] and "position" not in read:
+            return False
+        start = read.get("position", [arguments.get("start_line", 1), 0])
+        content = chunk["content"].encode("utf-8")
+        lines = content.count(b"\n")
+        end = [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
+        read["position"] = end
+        ranges = self.read_ranges.setdefault(resource, [])
+        if start == end or any(left <= start and end <= right for left, right in ranges):
+            return False
+        # Coalesce touching ranges so replaying a union of earlier windows
+        # cannot earn another reset, even after a reconnect.
+        merged = []
+        for left, right in sorted([*ranges, [start, end]]):
+            if merged and left <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], right)
+            else:
+                merged.append([left, right])
+        self.read_ranges[resource] = merged
+        return True
 
     def observe(self, event: dict[str, Any]) -> None:
         params = event.get("params", {})
@@ -222,20 +256,34 @@ class Delivery:
             except (ValueError, TypeError):
                 pass
         if not intact:
-            self.resize_pending = True
+            self.resize_pending = "chunk" in self.pending
+            return
+        if "finalization_token" in self.pending:
+            self.finalization_token = self.pending["finalization_token"]
+            self.pending = None
+            if self.budget is not None and self.budget.job is not None and self.budget.job.phase == "delivery":
+                self.budget.progress(finalized=True)
             return
         chunk = self.pending["chunk"]
         if self.read_cursor is not None:
+            advanced = self._record_lookup(self.read_cursor, chunk)
             self.read_cursor = None if chunk["eof"] else {**self.read_cursor, "offset": chunk["next_offset"]}
         else:
+            before = self.state
             self.state = require_success(runner.ack_review_context(self.state["session_id"], self.state["agent_id"],
                                          json.dumps(chunk), self.round_id, branch=self.branch))
-        if self.read_cursor is None:
+            advanced = (self.state["remaining_count"] < before["remaining_count"]
+                        or any(resource["resource_id"] == chunk["resource_id"]
+                               and resource["offset"] == chunk["next_offset"] > chunk["offset"]
+                               for resource in self.state["remaining"]))
+        if self.read_cursor is None and not self.read_ranges:
             self.pending_file.unlink(missing_ok=True)
         else:
-            runner._write_json_file(self.pending_file, {"read": self.read_cursor})
+            runner._write_json_file(self.pending_file, {"read": self.read_cursor, "read_ranges": self.read_ranges})
         self.transfers += 1
         self.pending = None
+        if advanced and self.budget is not None:
+            self.budget.progress()
 
 
 def _saved_review(branch: str, row: dict[str, Any], context_id: str, role: str, ordering: str,
@@ -291,6 +339,7 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
         branch,
         row["round_id"],
         state,
+        getattr(host, "budget", None),
         timeout_seconds=getattr(host, "timeout", None),
         started_monotonic=getattr(host, "started_at", None),
     )
@@ -347,6 +396,7 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
                                                        "finalization_token": state["finalization_token"]}))
             if not finalization_sent and delivery.finalization_token != state["finalization_token"]:
                 finalization_sent = True
+                host.finalization_pending = True
                 continue  # Initial post-delivery request is not a malformed-final retry.
         else:
             # Every reviewer kind, hunters included, has its own schema; the gate checks the paraphrase too.
@@ -395,6 +445,7 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
             # Startup and retries can spend only the balance left after setup and prior jobs.
             startup = min(budget.allowance(), budget.limits.timeout or budget.limits.host)
             host = CodexReviewHost(timeout=startup, isolated=isolated)
+            host.budget = budget
             # The constructor also stores its timeout for future RPCs and turns.
             # Waiting for the reader does not consume a host-operation allowance.
             remaining = budget.allowance()

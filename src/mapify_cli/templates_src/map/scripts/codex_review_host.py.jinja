@@ -19,6 +19,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from codex_review_budget import Budget
+
 DISABLED_FEATURES = (
     "shell_tool", "apps", "multi_agent_v2", "codex_hooks", "browser_use", "computer_use",
     "image_generation", "imagegenext", "view_image", "goals", "plugins", "plugin_hooks",
@@ -184,10 +186,31 @@ def _temporary_process_error(exc: Exception) -> bool:
     return isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
 
 
+def _wait_deadline(host: CodexReviewHost) -> Callable[[], float]:
+    """Keep the per-RPC/turn cutoff fixed only for startup and legacy clients."""
+    budget = getattr(host, "budget", None)
+    if budget is not None and budget.limits.mode == "progress":
+        return budget.check
+    fixed = time.monotonic() + host.timeout
+    return lambda: budget.check(fixed) if budget is not None else fixed
+
+
+def _next_event(host: CodexReviewHost, deadline: Callable[[], float]) -> dict[str, Any]:
+    try:
+        event = host.receive(deadline())
+    except TransportInterrupted:
+        deadline()  # An exhausted budget must not enter transport recovery.
+        raise
+    deadline()  # Includes buffered messages and the time spent decoding them.
+    return event
+
+
 class CodexReviewHost:
     """One persistent app-server connection; safe dynamic tools and denied approvals."""
 
     def __init__(self, *, timeout: float = 300, executable: str = "codex", isolated: bool = False) -> None:
+        self.budget: Budget | None = None
+        self.finalization_pending = False
         binary = shutil.which(executable)
         if not binary:
             raise HostError("Codex executable is unavailable on PATH")
@@ -313,6 +336,8 @@ class CodexReviewHost:
     def handle(self, event: dict[str, Any]) -> None:
         params = event.get("params", {})
         item = params.get("item", {})
+        current = (self.active_turn and params.get("threadId") == self.thread_id
+                   and params.get("turnId") == self.active_turn)
         if (event.get("method") == "rawResponseItem/completed" and params.get("threadId") == self.thread_id
                 and item.get("type") == "additional_tools"):
             check_outer_tools(item)
@@ -320,22 +345,22 @@ class CodexReviewHost:
             self.events.append(event)
         if "id" in event and "method" in event:
             params = event.get("params", {})
-            if (event["method"] == "item/tool/call" and params.get("threadId") == self.thread_id
+            if (event["method"] == "item/tool/call" and current
                     and params.get("tool") == "review_context" and params.get("namespace") in {None, ""}
                     and self.on_tool is not None):
                 self.send({"id": event["id"], "result": self.on_tool(params)})
             else:
                 self.send({"id": event["id"], **deny_request(event["method"])})
-        if self.on_event is not None:
+        if current and self.on_event is not None:
             self.on_event(event)
 
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.sequence += 1
         identity = self.sequence
         self.send({"id": identity, "method": method, "params": params})
-        deadline = time.monotonic() + self.timeout
+        deadline = _wait_deadline(self)
         while True:
-            event = self.receive(deadline)
+            event = _next_event(self, deadline)
             if event.get("id") == identity and "method" not in event:
                 if "error" in event:
                     error = event["error"]
@@ -398,7 +423,7 @@ class CodexReviewHost:
                         "threadId": self.thread_id, "item": item}})
             self.rollout_offset = stream.tell()
 
-    def _drain_rollout(self) -> None:
+    def _drain_rollout(self, deadline: Callable[[], float] | None = None) -> None:
         if self.rollout is None:
             return
         if self.rollout.is_symlink() or self.rollout.stat().st_size < self.rollout_offset:
@@ -406,6 +431,8 @@ class CodexReviewHost:
         with self.rollout.open("rb") as stream:
             stream.seek(self.rollout_offset)
             while line := stream.readline():
+                if deadline is not None:
+                    deadline()
                 if not line.endswith(b"\n"):
                     break  # An in-flight host append is not a completed event.
                 self.rollout_offset = stream.tell()
@@ -427,16 +454,25 @@ class CodexReviewHost:
             raise HostError("Review message exceeds the 512 KiB transport cap")
         self.events = list(self.outer_history) if self.record_events else []
         self.rollout_complete = False
+        self.active_turn = ""
         started = self.call("turn/start", {"threadId": self.thread_id, "environments": [],
                                  "input": [{"type": "text", "text": message}]})
         self.active_turn = started["turn"]["id"]
         self.turn_started_at = time.monotonic()
-        deadline = self.turn_started_at + self.timeout
+        budget = getattr(self, "budget", None)
+        if getattr(self, "finalization_pending", False):
+            self.finalization_pending = False
+            if budget is not None and budget.job is not None and budget.job.phase == "delivery":
+                budget.progress(finalized=True)
+        deadline = _wait_deadline(self)
         final = ""
+        answer_id = ""
+        prefix = ""
         while True:
-            event = self.receive(deadline)
+            event = _next_event(self, deadline)
             self.handle(event)
-            self._drain_rollout()
+            self._drain_rollout(deadline)
+            deadline()
             params = event.get("params", {})
             if params.get("threadId") != self.thread_id:
                 continue
@@ -445,6 +481,14 @@ class CodexReviewHost:
                     and params.get("turnId") == self.active_turn and item.get("delivery") is None
                     and item.get("phase") in (None, "final_answer")):
                 final = item.get("text", "")
+                # Bare deltas carry no offsets and can replay. Only a strictly
+                # growing snapshot of the same final answer proves new bytes.
+                if (budget is not None and budget.job is not None and budget.job.phase == "review"
+                        and not self.record_events and isinstance(item.get("id"), str) and item["id"]
+                        and (not answer_id or answer_id == item["id"]) and isinstance(final, str)
+                        and len(final) > len(prefix) and final.startswith(prefix)):
+                    answer_id, prefix = item["id"], final
+                    budget.progress()
             if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
                 if params["turn"].get("status") == "failed":
                     raise failed_turn(params["turn"].get("error") or {})
@@ -453,9 +497,10 @@ class CodexReviewHost:
                 if self.rollout is not None:
                     flush_deadline = time.monotonic() + 5
                     while not self.rollout_complete and time.monotonic() < flush_deadline:
-                        self._drain_rollout()
+                        self._drain_rollout(deadline)
                         if not self.rollout_complete:
-                            time.sleep(0.02)
+                            time.sleep(min(0.02, max(0, deadline() - time.monotonic())))
+                        deadline()
                     if not self.rollout_complete:
                         raise HostError("Codex transcript did not confirm turn completion")
                 return final
