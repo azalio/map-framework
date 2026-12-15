@@ -55,10 +55,17 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise RepairError("Duplicate repair metadata key")
+    return result
+
+
 def _read(path: Path) -> dict[str, Any]:
     if path.is_symlink():
         raise RepairError(f"Symlink metadata refused: {path.name}")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
         raise RepairError(f"Expected object metadata: {path.name}")
     return value
@@ -378,6 +385,51 @@ def _require_serial_repair_state(state: dict[str, Any], branch_dir: Path) -> Non
                 raise RepairError("Active managed worktrees or wave group; serial repair required")
 
 
+def _require_completed_repairs(root: Path, gitdir: Path) -> None:
+    """A done journal precedes the state write. Require its independent completion receipt."""
+    storage = gitdir / "map-repairs"
+    archive = root / ".map" / "archive"
+    if storage.is_symlink() or archive.is_symlink():
+        raise RepairError("Unsafe repair storage or archive")
+    pending = {}
+    branches = set()
+    for directory in storage.iterdir():
+        op = directory.name
+        path = _journal(gitdir, op)
+        if not path.is_file():
+            raise RepairError("Missing repair journal")
+        journal = _read(path)
+        receipt = journal.get("receipt")
+        if (journal.get("stage") != "done" or journal.get("operation_id") != op
+                or journal.get("root") != str(root) or journal.get("gitdir") != str(gitdir)
+                or not isinstance(journal.get("contract"), dict)
+                or not isinstance(journal.get("branch"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", journal["branch"])
+                or ".." in journal["branch"]
+                or not isinstance(receipt, dict) or receipt.get("status") != "completed"
+                or receipt.get("operation_id") != op or receipt.get("commit_sha") != journal["repair_commit"]
+                or receipt.get("repair_id") != journal["repair_id"]
+                or receipt.get("contract_digest") != journal["contract_digest"]
+                or _binding(journal["branch"], journal["contract"])[:2] != (op, journal["contract_digest"])):
+            raise RepairError("Unfinished or unverifiable repair without workflow state")
+        pending[op] = receipt
+        branches.add(root / ".map" / journal["branch"])
+    if not pending:
+        raise RepairError("Empty repair storage without workflow state")
+    # Other branches may still have the original state in place.
+    for entry in [*branches, *(archive.iterdir() if archive.is_dir() else ())]:
+        state_path = entry / "step_state.json"
+        if entry.is_symlink() or not state_path.is_file():
+            continue
+        state = _read(state_path)
+        completed = state.get("completed_repair_operations", {})
+        if state.get("active_interruption") is None and isinstance(completed, dict):
+            pending = {key: value for key, value in pending.items() if completed.get(key) != value}
+        if not pending:
+            return
+    raise RepairError("Missing archived workflow receipt for completed repair")
+
+
 def interruption_guard(branch: str) -> dict[str, Any] | None:
     try:
         # Ordinary workflows also support pre-Git planning. Only a clean,
@@ -391,11 +443,14 @@ def interruption_guard(branch: str) -> dict[str, Any] | None:
                 raise RepairError("Interruption marker without Git repository")
             return None
         root, gitdir, branch_dir = _context(branch)
-        if not (branch_dir / "step_state.json").exists():
-            if os.path.lexists(gitdir / "map-repairs"):
-                raise RepairError("Repair storage exists but workflow state is missing")
+        state_file = branch_dir / "step_state.json"
+        if not os.path.lexists(state_file) and not os.path.lexists(gitdir / "map-repairs"):
             return None
         with _lock(branch_dir):
+            if not os.path.lexists(state_file):
+                if os.path.lexists(gitdir / "map-repairs"):
+                    _require_completed_repairs(root, gitdir)
+                return None
             return _guard(root, gitdir, branch_dir)
     except (RepairError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         return {"status": "error", "reasons": [str(exc)]}
