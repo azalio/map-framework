@@ -9,52 +9,105 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type request struct {
-	Files []string
-	Tests []string
+	Files     []string
+	Tests     []string
+	TestFiles []string
 }
 
 type boundary struct {
-	Line   int
-	Column int
-	Op     string
+	Line        int
+	Column      int
+	Op          string
+	Replacement string
+	Kind        string
+	Function    string
 }
 
 type inspection struct {
-	Operators  map[string][]boundary
-	Assertions map[string]map[int]bool
+	Operators       map[string][]boundary
+	Assertions      map[string]map[int]bool
+	DiscoveredTests map[string][]string
+	TestParseErrors map[string]string
 }
 
-func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bool {
-	lines := map[int]bool{}
-	if fn.Recv != nil || fn.Body == nil || len(fn.Type.Params.List) != 1 {
-		return lines
+func unwrapParen(expr ast.Expr) ast.Expr {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = paren.X
+	}
+}
+
+func isErrNilComparison(bin *ast.BinaryExpr) bool {
+	xIdent, xOk := unwrapParen(bin.X).(*ast.Ident)
+	yIdent, yOk := unwrapParen(bin.Y).(*ast.Ident)
+	if !xOk || !yOk {
+		return false
+	}
+	return (xIdent.Name == "err" && yIdent.Name == "nil") || (xIdent.Name == "nil" && yIdent.Name == "err")
+}
+
+func exprTypeName(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return v.Name
+	case *ast.StarExpr:
+		return "*" + exprTypeName(v.X)
+	case *ast.IndexExpr:
+		return exprTypeName(v.X)
+	case *ast.IndexListExpr:
+		return exprTypeName(v.X)
+	case *ast.SelectorExpr:
+		return exprTypeName(v.X) + "." + v.Sel.Name
+	default:
+		return "recv"
+	}
+}
+
+func testingParamIdent(fn *ast.FuncDecl, file *ast.File) (*ast.Ident, bool) {
+	if fn.Recv != nil || fn.Body == nil || fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return nil, false
 	}
 	param := fn.Type.Params.List[0]
 	ptr, ok := param.Type.(*ast.StarExpr)
 	if !ok || len(param.Names) != 1 {
-		return lines
+		return nil, false
 	}
 	typ, ok := ptr.X.(*ast.SelectorExpr)
 	if !ok || typ.Sel.Name != "T" {
-		return lines
+		return nil, false
 	}
 	pkg, ok := typ.X.(*ast.Ident)
 	if !ok {
-		return lines
+		return nil, false
 	}
-	testingImport := false
 	for _, imp := range file.Imports {
 		name, _ := strconv.Unquote(imp.Path.Value)
 		if name == "testing" && ((imp.Name == nil && pkg.Name == "testing") || (imp.Name != nil && imp.Name.Name == pkg.Name)) {
-			testingImport = true
+			return param.Names[0], true
 		}
 	}
-	if !testingImport {
+	return nil, false
+}
+
+func isTestingTFunc(fn *ast.FuncDecl, file *ast.File) bool {
+	_, ok := testingParamIdent(fn, file)
+	return ok
+}
+
+func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bool {
+	lines := map[int]bool{}
+	paramIdent, ok := testingParamIdent(fn, file)
+	if !ok {
 		return lines
 	}
 	logCalls := map[int]int{}
@@ -72,7 +125,7 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 			return true
 		}
 		recv, ok := sel.X.(*ast.Ident)
-		if !ok || recv.Obj != param.Names[0].Obj {
+		if !ok || recv.Obj != paramIdent.Obj {
 			return true
 		}
 		receivers[recv] = true
@@ -93,7 +146,7 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch v := n.(type) {
 		case *ast.Ident:
-			if v.Obj == param.Names[0].Obj && !receivers[v] {
+			if v.Obj == paramIdent.Obj && !receivers[v] {
 				escapes = true
 			}
 		case *ast.CallExpr:
@@ -115,21 +168,110 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 }
 
 func inspect(req request) (inspection, error) {
-	out := inspection{map[string][]boundary{}, map[string]map[int]bool{}}
+	out := inspection{
+		Operators:       map[string][]boundary{},
+		Assertions:      map[string]map[int]bool{},
+		DiscoveredTests: map[string][]string{},
+		TestParseErrors: map[string]string{},
+	}
 	fs := token.NewFileSet()
 	for _, path := range req.Files {
 		file, err := parser.ParseFile(fs, path, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return out, err
 		}
+		type scopeFrame struct {
+			isScope bool
+		}
+		var frames []scopeFrame
+		scopes := []string{"<package>"}
 		ast.Inspect(file, func(n ast.Node) bool {
-			bin, ok := n.(*ast.BinaryExpr)
-			if ok && (bin.Op == token.LSS || bin.Op == token.LEQ || bin.Op == token.GTR || bin.Op == token.GEQ) {
-				pos := fs.PositionFor(bin.OpPos, false)
-				out.Operators[path] = append(out.Operators[path], boundary{pos.Line, pos.Column, bin.Op.String()})
+			if n == nil {
+				if len(frames) > 0 {
+					top := frames[len(frames)-1]
+					frames = frames[:len(frames)-1]
+					if top.isScope && len(scopes) > 1 {
+						scopes = scopes[:len(scopes)-1]
+					}
+				}
+				return true
 			}
+			isScope := false
+			switch node := n.(type) {
+			case *ast.FuncDecl:
+				line := fs.PositionFor(node.Pos(), false).Line
+				name := fmt.Sprintf("%s@%d", node.Name.Name, line)
+				if node.Recv != nil && len(node.Recv.List) > 0 {
+					name = fmt.Sprintf("(%s).%s@%d", exprTypeName(node.Recv.List[0].Type), node.Name.Name, line)
+				}
+				scopes = append(scopes, name)
+				isScope = true
+			case *ast.FuncLit:
+				line := fs.PositionFor(node.Pos(), false).Line
+				scopes = append(scopes, fmt.Sprintf("%s.func@%d", scopes[len(scopes)-1], line))
+				isScope = true
+			case *ast.BinaryExpr:
+				var rep, kind string
+				switch node.Op {
+				case token.LSS:
+					rep, kind = "<=", "boundary"
+				case token.LEQ:
+					rep, kind = "<", "boundary"
+				case token.GTR:
+					rep, kind = ">=", "boundary"
+				case token.GEQ:
+					rep, kind = ">", "boundary"
+				case token.EQL:
+					if !isErrNilComparison(node) {
+						rep, kind = "!=", "equality"
+					}
+				case token.NEQ:
+					if !isErrNilComparison(node) {
+						rep, kind = "==", "equality"
+					}
+				}
+				if rep != "" {
+					pos := fs.PositionFor(node.OpPos, false)
+					out.Operators[path] = append(out.Operators[path], boundary{
+						Line:        pos.Line,
+						Column:      pos.Column,
+						Op:          node.Op.String(),
+						Replacement: rep,
+						Kind:        kind,
+						Function:    scopes[len(scopes)-1],
+					})
+				}
+			case *ast.ReturnStmt:
+				for _, res := range node.Results {
+					ident, ok := unwrapParen(res).(*ast.Ident)
+					if ok && (ident.Name == "true" || ident.Name == "false") {
+						rep := "false"
+						if ident.Name == "false" {
+							rep = "true"
+						}
+						pos := fs.PositionFor(ident.Pos(), false)
+						out.Operators[path] = append(out.Operators[path], boundary{
+							Line:        pos.Line,
+							Column:      pos.Column,
+							Op:          ident.Name,
+							Replacement: rep,
+							Kind:        "bool_return",
+							Function:    scopes[len(scopes)-1],
+						})
+					}
+				}
+			}
+			frames = append(frames, scopeFrame{isScope: isScope})
 			return true
 		})
+		ops := out.Operators[path]
+		sort.SliceStable(ops, func(i, j int) bool {
+			if ops[i].Line != ops[j].Line {
+				return ops[i].Line < ops[j].Line
+			}
+			return ops[i].Column < ops[j].Column
+		})
+		out.Operators[path] = ops
 	}
 	for _, sel := range req.Tests {
 		path, name, _ := strings.Cut(sel, "::")
@@ -153,6 +295,37 @@ func inspect(req request) (inspection, error) {
 		}
 		if out.Assertions[sel] == nil {
 			return out, fmt.Errorf("selected test %s is absent from %s", name, path)
+		}
+	}
+	for _, path := range req.TestFiles {
+		active, err := build.Default.MatchFile(filepath.Dir(path), filepath.Base(path))
+		if err != nil {
+			out.TestParseErrors[path] = err.Error()
+			continue
+		}
+		if !active {
+			continue
+		}
+		file, err := parser.ParseFile(fs, path, nil, 0)
+		if err != nil {
+			out.TestParseErrors[path] = err.Error()
+			continue
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || !isTestingTFunc(fn, file) {
+				continue
+			}
+			name := fn.Name.Name
+			if !strings.HasPrefix(name, "Test") {
+				continue
+			}
+			if len(name) > 4 && unicode.IsLower(rune(name[4])) {
+				continue
+			}
+			sel := path + "::" + name
+			out.DiscoveredTests[path] = append(out.DiscoveredTests[path], sel)
+			out.Assertions[sel] = inspectTest(fn, file, fs)
 		}
 	}
 	return out, nil

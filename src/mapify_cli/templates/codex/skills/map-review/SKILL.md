@@ -263,6 +263,7 @@ for check_id in pending_checks:
     # Valid nonzero observations continue collection, never turn FAIL into PASS.
 PY
 [ "$?" -eq 0 ] || exit 1
+python3 .map/scripts/map_step_runner.py run_review_mutation_precheck >/dev/null || exit 1
 ```
 
 Start before any capture or fan-out. Stdout is a compact summary (full rows stay in the ledger); for `human_consent` `enforcement` see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates). Abort on a start error; in particular
@@ -284,7 +285,7 @@ Optional `--check-timeouts-json '{"suite":1200}'` binds positive finite seconds 
 The runner executes exact admitted `--check-specs-json` argv; `--command-json` substitutions are rejected.
 Require every check with `--required-check <id>` and its command specification; use this runner, never a second executor.
 Skipped, interrupted or stale checks cannot pass. If a check changes reviewed inputs, explicitly abandon and re-admit;
-never approve from its old receipt. Preserve runner IDs/output in prompts.
+never approve from its old receipt. Preserve runner IDs/output in prompts. After execution checks, `run_review_mutation_precheck` runs bounded diff-driven Python/Go mutations in an isolated temp copy and freezes `mutation_report`; `not_applicable` and `inconclusive` stay non-blocking ([details](review-reference.md#automatic-mutation-precheck)).
 
 Mode semantics:
 - **`full`** (default): four reviewers TOTAL — Monitor, Predictor + both roles (`complexity_lens` is advisory, extra), all four sections.
@@ -380,7 +381,7 @@ Preserve legacy findings visibly as `insufficient_evidence` until checked, never
 Apply the following compatibility checks without discarding unresolved claims; first compare every reviewer `paraphrase` with the PR/task intent per review-reference.md § Reviewer paraphrase check (a misread → `paraphrase_mismatch` objection on its findings, never a dismissal):
 
 1. **Evidence check.** Severity ≥ MEDIUM must carry `reach_evidence`
-   (grep proving path is reached, failing test name, or linter line).
+   (grep proving path is reached, failing test name, linter line, or a `survived` `mutation_report` entry with exact replacement and `file:line`; `detected` cites the catching check).
    No evidence ⇒ downgrade to `needs_investigation`, do NOT publish.
 2. **Pre-existing check.** If `was_present_before_pr=true`, route to
    backlog/follow-up file, NOT to the walkthrough's REVISE list. PR
