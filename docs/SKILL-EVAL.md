@@ -28,8 +28,10 @@ prompts** (trigger accuracy) and what it **costs** (tokens / wall-clock). It has
 A third command, **`view`**, re-renders a stored optimize result as an HTML report.
 
 A fourth command, **`trajectory`**, scores the OUTCOME of a full run (not just
-the trigger) with `MAP_RUN_STARTED_AT`/`MAP_RUN_TIMEOUT_SECONDS` budget propagation
-and explicit `completed`/`failed`/`timed_out`/`capped` outcome classification (`hard_pass=False` on limit stops) — it is documented separately in [TRAJECTORY-EVAL.md](TRAJECTORY-EVAL.md).
+the trigger) with `MAP_RUN_STARTED_AT`/`MAP_RUN_TIMEOUT_SECONDS` budget propagation,
+explicit `completed`/`failed`/`timed_out`/`capped` outcome classification (`hard_pass=False` on limit stops),
+comparability + empirical baseline variance checks (`more_than_chance`/`within_noise`/`uncalibrated_single_run`/`incomparable`),
+and `--blind-holdout` aggregate reporting — it is documented separately in [TRAJECTORY-EVAL.md](TRAJECTORY-EVAL.md).
 
 The lever it tunes is the **`description:` field** of a skill — the text Claude Code or Codex CLI reads to
 decide whether a prompt should activate that skill. Better description = fewer false triggers

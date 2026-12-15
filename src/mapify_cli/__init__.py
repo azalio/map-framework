@@ -4198,6 +4198,11 @@ def skill_eval_trajectory(
     open_html: bool = typer.Option(
         False, "--open", help="Open the side-by-side report in the default browser."
     ),
+    blind_holdout: bool = typer.Option(
+        False,
+        "--blind-holdout",
+        help="Hide holdout fixture identities and per-fixture details, reporting only aggregate holdout summary metrics.",
+    ),
 ) -> None:
     """Run a trajectory-level outcome eval over a full skill run (issue #351).
 
@@ -4254,11 +4259,14 @@ def skill_eval_trajectory(
     else:
         out_path = _trunner.default_run_path(root, skill, run_ts)
 
+    is_blind_holdout = bool(blind_holdout and manifest.get("split") == "holdout")
+
     # Dry-run: zero quota, NO dispatcher, NO claude required.
     if dry_run:
         planned = 1 * runs
+        fixture_label = "<holdout-redacted>" if is_blind_holdout else manifest["fixture"]
         console.print(
-            f"[bold]Dry-run:[/bold] fixture=[bold]{manifest['fixture']}[/bold] "
+            f"[bold]Dry-run:[/bold] fixture=[bold]{fixture_label}[/bold] "
             f"skill=[bold]{skill}[/bold] variant=[cyan]{variant}[/cyan] "
             f"runs=[cyan]{planned}[/cyan] judge=[cyan]{'off' if no_judge else 'on'}[/cyan] "
             f"— spends 0 quota"
@@ -4312,12 +4320,20 @@ def skill_eval_trajectory(
             f" outcomes=[yellow]completed={fa.completed_count},failed={fa.failed_count},"
             f"timed_out={fa.timed_out_count},capped={fa.capped_count}[/yellow]"
         )
-    console.print(
-        f"\n[bold]Trajectory eval complete:[/bold] skill=[bold]{skill}[/bold] "
-        f"fixture=[bold]{manifest['fixture']}[/bold] "
-        f"composite_median=[cyan]{median_str}[/cyan] "
-        f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}{env_str}{outcomes_str}"
-    )
+    if is_blind_holdout:
+        console.print(
+            f"\n[bold]Trajectory eval complete:[/bold] skill=[bold]{skill}[/bold] "
+            f"slice=[bold]holdout (blind)[/bold] "
+            f"composite_median=[cyan]{median_str}[/cyan] "
+            f"hard_pass=[cyan]{hp_str}[/cyan]{outcomes_str}"
+        )
+    else:
+        console.print(
+            f"\n[bold]Trajectory eval complete:[/bold] skill=[bold]{skill}[/bold] "
+            f"fixture=[bold]{manifest['fixture']}[/bold] "
+            f"composite_median=[cyan]{median_str}[/cyan] "
+            f"hard_pass=[cyan]{hp_str}[/cyan]{flaky_str}{env_str}{outcomes_str}"
+        )
     console.print(f"  records: [cyan]{out_path}[/cyan]")
 
     # Side-by-side regression report against an anchor run.
@@ -4327,17 +4343,32 @@ def skill_eval_trajectory(
             console.print(f"[bold red]Error:[/bold red] anchor run not found: {anchor}")
             raise typer.Exit(1)
         anchor_records = _trunner.read_records(anchor_path)
+        explicit_splits = (
+            {str(manifest["fixture"]): str(manifest["split"])}
+            if isinstance(manifest.get("split"), str)
+            else None
+        )
         report = build_report(
             records,
             anchor_records,
             candidate_path=str(out_path),
             anchor_path=str(anchor_path),
+            fixture_splits=explicit_splits,
+            blind_holdout=blind_holdout,
         )
         html_path = out_path.with_suffix(".html")
         render_comparison_to_path(report, html_path)
         reg = report.n_regressions
+        extra = ""
+        if report.comparability == "incomparable":
+            extra = f" [incomparable: {', '.join(report.incomparable_reasons)}]"
+        elif report.holdout_summary is not None and report.blind_holdout:
+            extra = (
+                f" [holdout: {report.holdout_summary.regression_verdict}, "
+                f"{report.holdout_summary.significance}]"
+            )
         console.print(
-            f"  side-by-side: [cyan]{html_path}[/cyan] ({reg} regression(s) vs anchor)"
+            f"  side-by-side: [cyan]{html_path}[/cyan] ({reg} regression(s) vs anchor){extra}"
         )
         if open_html:
             _open_best_effort(html_path)

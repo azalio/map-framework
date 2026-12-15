@@ -69,6 +69,7 @@ mapify skill-eval trajectory <skill> --fixture PATH [options]
 | `--judge-timeout S` | Per-run batched judge timeout (default 360s). |
 | `--no-judge` | Skip the LLM judge — deterministic components only. Cheapest. |
 | `--anchor PATH\|latest` | Compare candidate vs a prior run; renders side-by-side HTML. |
+| `--blind-holdout` | Hide holdout fixture identities and per-fixture details, reporting only aggregate holdout summary metrics. |
 | `--out PATH` | Output `.jsonl` path (default `.map/eval-runs/trajectory/<skill>/<ts>.jsonl`). |
 | `--resume` | Skip `run_id`s already present in the output `.jsonl`. |
 | `--dry-run` | Validate fixture + print planned runs; spends nothing. |
@@ -114,15 +115,42 @@ across `--runs`:
 ## Side-by-side regression report
 
 `--anchor PATH` (or `--anchor latest`) compares the candidate distribution
-against a prior run for each fixture and metric. Decision buckets:
+against a prior run for each fixture and metric. Comparability and empirical
+baseline variance checks run before accepting a delta:
+
+- **Comparability**: `compare` / `build_report` verify matching `model` and
+  fixture-set / manifest hashes; mismatches classify the comparison as
+  `incomparable` (`is_regression=False`) with `incomparable_reasons`.
+- **Empirical baseline spread (`significance`)**:
+  - `uncalibrated_single_run`: anchor has only `n == 1` repeat (`baseline_spread=None`).
+  - `more_than_chance`: anchor has `n >= 2` repeats AND `|delta|` exceeds both the
+    minimum threshold (`REGRESSION_DELTA` 0.10) and `anchor.composite_stddev`.
+  - `within_noise`: anchor has `n >= 2` repeats AND `|delta|` does not exceed
+    both `REGRESSION_DELTA` and `anchor.composite_stddev` (downgrading noisy
+    `improvement`/`regression` swings to `decision="within_noise"`).
+
+Decision buckets:
 
 | Decision | Meaning |
 |---|---|
-| `improvement` | candidate beats anchor beyond `REGRESSION_DELTA` (0.10) |
-| `regression` | candidate drops beyond `REGRESSION_DELTA` |
+| `improvement` | candidate beats anchor beyond `REGRESSION_DELTA` (0.10) and anchor stddev (when `n >= 2`) |
+| `regression` | candidate drops beyond `REGRESSION_DELTA` and anchor stddev (when `n >= 2`) |
+| `within_noise` | `n >= 2` swing within observed anchor stddev (`is_regression=False`) |
+| `incomparable` | mismatched `model` or fixture-set hash (`is_regression=False`) |
 | `tie` | within `TIE_EPSILON` (0.05) — noise band |
 | `small` | real but inconclusive change between the bands |
 | `no_anchor` | fixture exists only in candidate |
+
+### Splits and `--blind-holdout`
+
+Fixture `manifest.json` files accept an optional `"split": "tuning" | "holdout"`
+field (validated by `load_fixture_manifest`). When omitted and a comparison spans
+20 or more fixtures, `assign_fixture_splits` assigns ~1/3 deterministically by hash
+to `"holdout"`; smaller sets default to `"tuning"`. With `--blind-holdout`, CLI
+output, `ComparisonReport.to_dict()`, and HTML reports emit only aggregate metrics
+for the `"holdout"` slice (`HoldoutAggregateSummary` — `candidate_composite_median`,
+`anchor_composite_median`, `candidate_hard_pass_rate`, `significance`,
+`regression_verdict`) with zero holdout fixture names, `run_id`s, or per-fixture tables.
 
 A component-level regression (one judge dimension drops even if composite is a
 tie) is flagged separately and counts toward `n_regressions`. When `timed_out`

@@ -385,3 +385,62 @@ def test_score_one_marks_timed_out_and_capped_with_hard_pass_false():
         assert rec.bundle_summary["outcome_class"] == limit_outcome
         assert rec.bundle_summary["elapsed_seconds"] == 12.5
         assert rec.bundle_summary["timeout_seconds"] == 60.0
+
+
+def test_load_fixture_manifest_validates_split(tmp_path):
+    for split_val in ("tuning", "holdout"):
+        fx = tmp_path / f"fx_{split_val}"
+        fx.mkdir()
+        (fx / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "fixture": f"fx_{split_val}",
+                    "skill": "map-task",
+                    "invocation": "/map-task ST-001",
+                    "test_cmd": "true",
+                    "allowed_files": ["src/a.py"],
+                    "split": split_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert runner.load_fixture_manifest(fx)["split"] == split_val
+
+    bad_fx = tmp_path / "fx_bad"
+    bad_fx.mkdir()
+    (bad_fx / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fixture": "fx_bad",
+                "skill": "map-task",
+                "invocation": "/map-task ST-001",
+                "test_cmd": "true",
+                "allowed_files": ["src/a.py"],
+                "split": "train",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split"):
+        runner.load_fixture_manifest(bad_fx)
+
+
+def test_score_one_records_split_model_and_manifest_hashes():
+    bundle = _bundle(task_pass=True)
+    bundle.run_meta = {"model": "claude-sonnet-4-5"}
+    rec = runner.score_one(
+        bundle,
+        run_id="ffx-r0",
+        run=0,
+        ts="ts",
+        expected_outcome="complete",
+        judge_runner=None,
+        judge_timeout=10.0,
+        split="holdout",
+        manifest_sha256="manhash123",
+        fixture_set_sha256="sethash456",
+    )
+    assert rec.bundle_summary["split"] == "holdout"
+    assert rec.bundle_summary["model"] == "claude-sonnet-4-5"
+    assert rec.bundle_summary["fixture_manifest_sha256"] == "manhash123"
+    assert rec.bundle_summary["fixture_set_sha256"] == "sethash456"

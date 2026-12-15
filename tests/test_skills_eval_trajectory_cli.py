@@ -441,3 +441,146 @@ def test_full_run_surfaces_timed_out_outcome_in_cli_and_jsonl(tmp_path, monkeypa
     row = json.loads(jsonls[0].read_text(encoding="utf-8").splitlines()[0])
     assert row["outcome_class"] == "timed_out"
     assert row["hard_pass"] is False
+
+
+def test_invalid_split_in_manifest_exits_2(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    fx = tmp_path / "fx"
+    fx.mkdir()
+    (fx / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fixture": "fx",
+                "skill": _SKILL,
+                "invocation": "/map-task ST-001",
+                "test_cmd": "true",
+                "allowed_files": ["src/a.py"],
+                "split": "invalid_split",
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = runner.invoke(
+        app, ["skill-eval", "trajectory", _SKILL, "--fixture", str(fx), "--dry-run"]
+    )
+    assert result.exit_code == 2
+    assert "split" in result.output
+
+
+def test_blind_holdout_cli_hides_holdout_fixture_name_in_stdout_and_html(tmp_path, monkeypatch):
+    secret_name = "secret_holdout_cli_fx"
+    fx = tmp_path / secret_name
+    fx.mkdir(parents=True)
+    (fx / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fixture": secret_name,
+                "skill": _SKILL,
+                "invocation": "/map-task ST-001",
+                "test_cmd": "true",
+                "allowed_files": ["src/a.py"],
+                "trap_files": [],
+                "expected_outcome": "complete",
+                "branch": "main",
+                "split": "holdout",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("shutil.which", _which_absent)
+
+    dry = runner.invoke(
+        app,
+        [
+            "skill-eval",
+            "trajectory",
+            _SKILL,
+            "--fixture",
+            str(fx),
+            "--runs",
+            "1",
+            "--dry-run",
+            "--blind-holdout",
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+    assert secret_name not in dry.output
+    assert "<holdout-redacted>" in dry.output
+
+    monkeypatch.setattr("shutil.which", _which_present)
+    from mapify_cli.skills_eval.trajectory.dispatcher import (
+        MockTrajectoryDispatcher,
+        RunOutcome,
+    )
+
+    seed_dir = tmp_path / "seeded"
+    seed_dir.mkdir()
+    (seed_dir / ".map" / "main").mkdir(parents=True)
+
+    anchor_dir = tmp_path / ".map" / "eval-runs" / "trajectory" / _SKILL
+    anchor_dir.mkdir(parents=True)
+    anchor_path = anchor_dir / "20260101T000000Z.jsonl"
+    anchor_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "run_id": f"f{secret_name}-r0",
+                "fixture": secret_name,
+                "run": 0,
+                "ts": "old",
+                "components": [
+                    {
+                        "name": "formal",
+                        "kind": "deterministic",
+                        "score": 1.0,
+                        "evidence": [{"severity": "info", "ref": "x", "detail": "d"}],
+                    }
+                ],
+                "composite": 0.5,
+                "hard_pass": False,
+                "expected_outcome": "complete",
+                "judge_meta": {"prompt_version": "v", "ordering": "o", "skipped": True},
+                "bundle_summary": {"split": "holdout"},
+                "error": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.seeding.seed_temp",
+        lambda fixture_dir, **kw: seed_dir,
+    )
+    monkeypatch.setattr(
+        "mapify_cli.skills_eval.trajectory.dispatcher.ClaudeTrajectoryDispatcher",
+        lambda **kw: MockTrajectoryDispatcher(
+            outcome=RunOutcome(ok=True, returncode=0, raw_output="done")
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "skill-eval",
+            "trajectory",
+            _SKILL,
+            "--fixture",
+            str(fx),
+            "--runs",
+            "1",
+            "--no-judge",
+            "--anchor",
+            str(anchor_path),
+            "--blind-holdout",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert secret_name not in result.output
+    assert "holdout (blind)" in result.output
+    htmls = sorted(anchor_dir.glob("*.html"))
+    assert htmls, "expected HTML report"
+    html_text = htmls[-1].read_text(encoding="utf-8")
+    assert secret_name not in html_text
+    assert "Holdout Slice Summary (blind)" in html_text

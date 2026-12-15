@@ -458,8 +458,10 @@ Changes to retries, ownership, ACKs or cursor/checkpoint state also use the bund
 preserved data from a healthy worker's ability to make progress after failure.
 
 The [paired offline evaluator](REVIEW_QUALITY.md) measures precision/recall before
-and after verification, including lost true defects. It exports neutral cases and
-scores independent adjudication; it never starts reviewers automatically.
+and after verification, including lost true defects, comparability + empirical
+baseline variance checks (`more_than_chance`, `within_noise`, `uncalibrated_single_run`,
+`incomparable`), and `--blind-holdout` aggregate holdout scoring. It exports neutral
+cases and scores independent adjudication; it never starts reviewers automatically.
 
 ## Offline historical review corpus
 

@@ -248,3 +248,43 @@ def test_aggregate_repeated_tracks_completed_failed_timed_out_and_capped():
     assert fx.failed_count == 1
     assert fx.timed_out_count == 1
     assert fx.capped_count == 1
+
+
+def test_aggregate_repeated_computes_range_component_stddevs_and_validates_split():
+    r0 = TrajectoryEvalRecord(
+        run_id="ffx-r0",
+        fixture="fx",
+        run=0,
+        ts="ts",
+        components=[_comp("formal", 1.0)],
+        composite=0.6,
+        hard_pass=True,
+        expected_outcome="complete",
+        judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=False, model="m1"),
+        bundle_summary={"model": "sonnet", "split": "holdout", "fixture_manifest_sha256": "abc"},
+    )
+    r1 = TrajectoryEvalRecord(
+        run_id="ffx-r1",
+        fixture="fx",
+        run=1,
+        ts="ts",
+        components=[_comp("formal", 0.0)],
+        composite=0.9,
+        hard_pass=False,
+        expected_outcome="complete",
+        judge_meta=JudgeMeta(prompt_version="v", ordering="o", skipped=False, model="m1"),
+        bundle_summary={"model": "sonnet", "split": "holdout", "fixture_manifest_sha256": "abc"},
+    )
+    agg = aggregate_repeated([r0, r1])
+    fx = agg.fixture("fx")
+    assert fx is not None
+    assert fx.composite_range == pytest.approx(0.3)
+    assert fx.component_stddevs["formal"] == pytest.approx(0.5)
+    assert fx.models == ["sonnet"]
+    assert fx.judge_models == ["m1"]
+    assert fx.split == "holdout"
+    assert fx.fixture_manifest_sha256 == "abc"
+
+    r1.bundle_summary["split"] = "tuning"
+    with pytest.raises(ValueError, match="conflicting splits"):
+        aggregate_repeated([r0, r1])

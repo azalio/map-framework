@@ -41,7 +41,13 @@ class FixtureAggregate:
     composite_stddev: float
     hard_pass_count: int
     hard_pass_rate: float
+    composite_range: float = 0.0
     component_medians: dict[str, float] = field(default_factory=dict)
+    component_stddevs: dict[str, float] = field(default_factory=dict)
+    models: list[str] = field(default_factory=list)
+    judge_models: list[str] = field(default_factory=list)
+    split: str | None = None
+    fixture_manifest_sha256: str | None = None
     flaky: bool = False
     flaky_reasons: list[str] = field(default_factory=list)
     run_ids: list[str] = field(default_factory=list)
@@ -70,9 +76,15 @@ class FixtureAggregate:
             "composite_median": round(self.composite_median, 4),
             "composite_mean": round(self.composite_mean, 4),
             "composite_stddev": round(self.composite_stddev, 4),
+            "composite_range": round(self.composite_range, 4),
             "hard_pass_count": self.hard_pass_count,
             "hard_pass_rate": round(self.hard_pass_rate, 4),
             "component_medians": {k: round(v, 4) for k, v in self.component_medians.items()},
+            "component_stddevs": {k: round(v, 4) for k, v in self.component_stddevs.items()},
+            "models": list(self.models),
+            "judge_models": list(self.judge_models),
+            "split": self.split,
+            "fixture_manifest_sha256": self.fixture_manifest_sha256,
             "flaky": self.flaky,
             "flaky_reasons": list(self.flaky_reasons),
             "run_ids": list(self.run_ids),
@@ -152,6 +164,7 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
     hard_passes = [bool(r.hard_pass) for r in records]
     hard_pass_count = sum(1 for hp in hard_passes if hp)
     stddev = _safe_stddev(composites)
+    composite_range = (max(composites) - min(composites)) if len(composites) >= 2 else 0.0
 
     reasons: list[str] = []
     if stddev > FLAKY_STDDEV_THRESHOLD:
@@ -165,10 +178,16 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         )
 
     component_medians: dict[str, float] = {}
+    component_stddevs: dict[str, float] = {}
     for name, scores in _component_scores_by_name(records).items():
         if scores:
             component_medians[name] = statistics.median(scores)
+            component_stddevs[name] = _safe_stddev(scores)
 
+    models_seen: set[str] = set()
+    judge_models_seen: set[str] = set()
+    splits_seen: set[str] = set()
+    manifest_shas_seen: set[str] = set()
     env_issue_runs = 0
     failed_with_env = 0
     failed_without_env = 0
@@ -184,6 +203,25 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         )
         outcome_counts[rec_outcome] += 1
         summary = rec.bundle_summary if isinstance(rec.bundle_summary, dict) else {}
+        if (
+            rec.judge_meta
+            and isinstance(rec.judge_meta.model, str)
+            and rec.judge_meta.model.strip()
+        ):
+            judge_models_seen.add(rec.judge_meta.model.strip())
+        raw_model = summary.get("model")
+        if isinstance(raw_model, str) and raw_model.strip():
+            models_seen.add(raw_model.strip())
+        raw_split = summary.get("split")
+        if raw_split is not None:
+            if not isinstance(raw_split, str) or raw_split not in ("tuning", "holdout"):
+                raise ValueError(
+                    f"invalid fixture split {raw_split!r} in record {rec.run_id}"
+                )
+            splits_seen.add(raw_split)
+        raw_msha = summary.get("fixture_manifest_sha256")
+        if isinstance(raw_msha, str) and raw_msha.strip():
+            manifest_shas_seen.add(raw_msha.strip())
         raw_env = summary.get("environment_issues")
         env_items = (
             [item for item in raw_env if isinstance(item, dict)]
@@ -249,15 +287,33 @@ def aggregate_fixture(records: list[TrajectoryEvalRecord]) -> FixtureAggregate:
         )
     )
 
+    if len(splits_seen) > 1:
+        raise ValueError(
+            f"conflicting splits {sorted(splits_seen)} for fixture {fixture_name!r}"
+        )
+    resolved_split = next(iter(splits_seen)) if splits_seen else None
+    if len(manifest_shas_seen) == 1:
+        resolved_manifest_sha: str | None = next(iter(manifest_shas_seen))
+    elif len(manifest_shas_seen) > 1:
+        resolved_manifest_sha = "<mixed>"
+    else:
+        resolved_manifest_sha = None
+
     return FixtureAggregate(
         fixture=fixture_name,
         n=len(records),
         composite_median=statistics.median(composites),
         composite_mean=statistics.fmean(composites),
         composite_stddev=stddev,
+        composite_range=composite_range,
         hard_pass_count=hard_pass_count,
         hard_pass_rate=hard_pass_count / len(records),
         component_medians=component_medians,
+        component_stddevs=component_stddevs,
+        models=sorted(models_seen),
+        judge_models=sorted(judge_models_seen),
+        split=resolved_split,
+        fixture_manifest_sha256=resolved_manifest_sha,
         flaky=bool(reasons),
         flaky_reasons=reasons,
         run_ids=[r.run_id for r in records],

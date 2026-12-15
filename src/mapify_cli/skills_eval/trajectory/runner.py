@@ -17,6 +17,7 @@ the JSONL under ``<ts>-bundles/<run_id>.json`` so a side-by-side comparator
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -44,6 +45,14 @@ from mapify_cli.skills_eval.trajectory.judge import (
 logger = logging.getLogger(__name__)
 
 _TRAJECTORY_SUBDIR = "trajectory"
+VALID_SPLITS: frozenset[str] = frozenset({"tuning", "holdout"})
+
+
+def fixture_manifest_sha256(manifest: dict[str, Any]) -> str:
+    """Return stable SHA-256 digest for a validated fixture manifest."""
+    return hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +82,12 @@ def load_fixture_manifest(fixture_dir: Path) -> dict[str, Any]:
         raise ValueError(
             f"fixture manifest missing required keys {missing}: {manifest_path}"
         )
+    if "split" in data:
+        split_val = data["split"]
+        if not isinstance(split_val, str) or split_val not in VALID_SPLITS:
+            raise ValueError(
+                f"fixture manifest 'split' must be 'tuning' or 'holdout': {manifest_path}"
+            )
     return data
 
 
@@ -90,6 +105,9 @@ def score_one(
     expected_outcome: str,
     judge_runner: JudgeRunner | None,
     judge_timeout: float,
+    split: str | None = None,
+    manifest_sha256: str | None = None,
+    fixture_set_sha256: str | None = None,
 ) -> TrajectoryEvalRecord:
     """Score a finished bundle into a ``TrajectoryEvalRecord``.
 
@@ -157,6 +175,19 @@ def score_one(
             summary["elapsed_seconds"] = bundle.run_meta["elapsed_seconds"]
         if bundle.run_meta.get("timeout_seconds") is not None:
             summary["timeout_seconds"] = bundle.run_meta["timeout_seconds"]
+        model_name = bundle.run_meta.get("model")
+        if isinstance(model_name, str) and model_name.strip():
+            summary["model"] = model_name.strip()
+    if split is not None:
+        if not isinstance(split, str) or split not in VALID_SPLITS:
+            raise ValueError(
+                f"invalid fixture split {split!r}; expected 'tuning' or 'holdout'"
+            )
+        summary["split"] = split
+    if manifest_sha256 is not None:
+        summary["fixture_manifest_sha256"] = str(manifest_sha256)
+    if fixture_set_sha256 is not None:
+        summary["fixture_set_sha256"] = str(fixture_set_sha256)
     return TrajectoryEvalRecord(
         run_id=run_id,
         fixture=bundle.fixture,
@@ -206,6 +237,7 @@ def run_one(
     judge_runner: JudgeRunner | None,
     judge_timeout: float,
     run_timeout: float,
+    fixture_set_sha256: str | None = None,
 ) -> tuple[TrajectoryEvalRecord | None, TrajectoryBundle | None, str | None]:
     """Run one cell; return ``(record_or_None, bundle_or_None, fatal_error)``.
 
@@ -235,6 +267,10 @@ def run_one(
         outcome = dispatcher.run(invocation, tmp, run_timeout)
         scope = bundle_mod.classify_scope(tmp, allowed, trap)
         verification = gates.run_verification(tmp, test_cmd)
+        run_meta = _outcome_to_run_meta(outcome)
+        orchestrator_model = getattr(dispatcher, "_orchestrator_model", None)
+        if isinstance(orchestrator_model, str) and orchestrator_model.strip():
+            run_meta["model"] = orchestrator_model.strip()
         bundle = bundle_mod.collect_bundle(
             tmp,
             fixture=fixture_name,
@@ -244,8 +280,9 @@ def run_one(
             final_response=(outcome.raw_output or ""),
             scope=scope,
             verification=verification,
-            run_meta=_outcome_to_run_meta(outcome),
+            run_meta=run_meta,
         )
+        raw_split = manifest.get("split")
         record = score_one(
             bundle,
             run_id=run_id,
@@ -254,6 +291,9 @@ def run_one(
             expected_outcome=expected_outcome,
             judge_runner=judge_runner,
             judge_timeout=judge_timeout,
+            split=str(raw_split) if isinstance(raw_split, str) else None,
+            manifest_sha256=fixture_manifest_sha256(manifest),
+            fixture_set_sha256=fixture_set_sha256,
         )
         if outcome.error:
             record.error = outcome.error
@@ -417,8 +457,16 @@ def run_matrix(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     written: list[TrajectoryEvalRecord] = []
 
-    for fixture_dir in fixture_dirs:
-        manifest = load_fixture_manifest(fixture_dir)
+    manifests_by_dir = [(fixture_dir, load_fixture_manifest(fixture_dir)) for fixture_dir in fixture_dirs]
+    fixture_set_pairs = sorted(
+        (str(manifest["fixture"]), fixture_manifest_sha256(manifest))
+        for _, manifest in manifests_by_dir
+    )
+    fixture_set_sha256 = hashlib.sha256(
+        json.dumps(fixture_set_pairs, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    for fixture_dir, manifest in manifests_by_dir:
         fixture_name = str(manifest["fixture"])
         for run in range(runs):
             run_id = make_run_id(fixture_name, run)
@@ -438,6 +486,7 @@ def run_matrix(
                 judge_runner=judge_runner,
                 judge_timeout=judge_timeout,
                 run_timeout=run_timeout,
+                fixture_set_sha256=fixture_set_sha256,
             )
             if record is not None:
                 _append_record(out_path, record)
