@@ -283,7 +283,8 @@ class Account:
             if self.control.cleanup == "complete":
                 try:
                     with self.control.final_accounting():
-                        self.save(paused=True, reasons=reasons)
+                        reported = self.control.report.reasons if self.control.report else ()
+                        self.save(paused=True, reasons=tuple(dict.fromkeys((*reported, *reasons))))
                 except (BudgetExpired, OSError, ValueError):
                     self.control.cleanup = "blocked"
                     if timeout is None:

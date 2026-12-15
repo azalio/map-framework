@@ -17,12 +17,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import codex_review_supervisor as supervisor
-from codex_review_budget import Budget
+from codex_review_budget import Budget, BudgetExpired
 
 DISABLED_FEATURES = (
     "shell_tool", "apps", "multi_agent_v2", "codex_hooks", "browser_use", "computer_use",
@@ -189,15 +190,31 @@ def _temporary_process_error(exc: Exception) -> bool:
     return isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
 
 
-def _wait_deadline(host: CodexReviewHost) -> Callable[[], float]:
+@contextmanager
+def _wait_deadline(host: CodexReviewHost, scope: str) -> Iterator[Callable[[], float]]:
     """Keep the per-RPC/turn cutoff fixed only for startup and legacy clients."""
     budget = getattr(host, "budget", None)
     host.legacy_deadline = None
     if budget is not None and budget.limits.mode == "progress":
-        return budget.check
-    fixed = time.monotonic() + host.timeout
+        yield budget.check
+        return
+    started = budget.clock() if budget else time.monotonic()
+    fixed = started + host.timeout
     host.legacy_deadline = fixed
-    return lambda: budget.check(fixed) if budget is not None else fixed
+    driver = supervisor.current()
+    report = driver.report if driver else None
+    if report:
+        report.legacy_wait = (scope, started, fixed)
+    try:
+        yield lambda: budget.check(fixed) if budget is not None else fixed
+    except BudgetExpired as exc:
+        if report:
+            report.expired(exc)
+        raise
+    finally:
+        host.legacy_deadline = None
+        if report:
+            report.legacy_wait = None
 
 
 def _next_event(host: CodexReviewHost, deadline: Callable[[], float]) -> dict[str, Any]:
@@ -387,9 +404,12 @@ class CodexReviewHost:
                 self.on_event(event)
 
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        with _wait_deadline(self, "rpc") as deadline:
+            return self._call(method, params, deadline)
+
+    def _call(self, method: str, params: dict[str, Any], deadline: Callable[[], float]) -> dict[str, Any]:
         self.sequence += 1
         identity = self.sequence
-        deadline = _wait_deadline(self)
         self.send({"id": identity, "method": method, "params": params})
         while True:
             event = _next_event(self, deadline)
@@ -500,7 +520,12 @@ class CodexReviewHost:
             self.finalization_pending = False
             if budget is not None and budget.job is not None and budget.job.phase == "delivery":
                 budget.progress(finalized=True)
-        deadline = _wait_deadline(self)
+        with _wait_deadline(self, "turn") as deadline:
+            return self._collect_turn(deadline)
+
+    def _collect_turn(self, deadline: Callable[[], float]) -> str:
+        driver = supervisor.current()
+        budget = getattr(self, "budget", None)
         final = ""
         answer_id = ""
         prefix = ""

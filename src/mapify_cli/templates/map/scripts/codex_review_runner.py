@@ -39,6 +39,7 @@ from contextlib import ExitStack
 from typing import Any
 
 import codex_review_checkpoint as checkpoint
+import codex_review_progress as progress
 import codex_review_supervisor as supervisor
 import map_step_runner as runner
 from codex_review_budget import Budget, BudgetExpired, Limits
@@ -114,10 +115,14 @@ class Delivery:
         self.pending_file = self.directory / "codex-pending.json"
         self.pending: dict[str, Any] | None = None
         saved = {}
-        if self.pending_file.exists():
+        control = supervisor.current()
+        if self.pending_file.exists() or (control and control.report):
             row = runner._read_review_ledger(self.directory.parents[1])["convergence"]["rounds"][-1]
             session = runner._review_delivery_session(row, state["session_id"], state["agent_id"])
-            saved = checkpoint.read_journal(self.pending_file, session, state["session_id"])
+            if control and control.report and control.budget.key:
+                control.report.bind(control.budget.key, session)
+            if self.pending_file.exists():
+                saved = checkpoint.read_journal(self.pending_file, session, state["session_id"])
         self.read_cursor: dict[str, Any] | None = saved.get("read")
         self.read_ranges: dict[str, list[list[list[int]]]] = saved.get("read_ranges", {})
         self.transfers = 0
@@ -318,6 +323,9 @@ class Delivery:
                         or any(resource["resource_id"] == chunk["resource_id"]
                                and resource["offset"] == chunk["next_offset"] > chunk["offset"]
                                for resource in self.state["remaining"]))
+            control = supervisor.current()
+            if advanced and control and control.report and control.budget.key:
+                control.report.acknowledge(control.budget.key, chunk["next_offset"] - chunk["offset"])
         self.pending = None
         if self.read_cursor is None and not self.read_ranges:
             self.pending_file.unlink(missing_ok=True)
@@ -370,8 +378,7 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
     except MissingThread:
         if not previous:
             raise
-        print(json.dumps({"status": "replacing_lost_thread", "reviewer": role, "shard": shard,
-                          "thread_id": previous}), flush=True)
+        progress.emit({"status": "replacing_lost_thread", "reviewer": role, "shard": shard})
         previous = ""
         identity = host.start()
     # Do not displace the active session before its replacement proves isolation.
@@ -457,6 +464,9 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
                     captured = runner.capture_review_output(role, response, row["round_id"], ordering=ordering,
                                                             branch=branch, shard=shard)
                 if captured.get("status") == "success":
+                    control = supervisor.current()
+                    if control and control.report and control.budget.key:
+                        control.report.captures.add(control.budget.key)
                     return {**captured, "output": response, "thread_id": identity, "chunks": delivery.transfers}
                 message = "Correct the final envelope: " + json.dumps(captured)
             else:
@@ -471,6 +481,8 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
                   shard: str, candidate_recheck: str, budget: Budget) -> dict[str, Any]:
     directory = runner._review_branch_dir(branch)
     key = runner._review_session_key(ordering or "default", role, shard)
+    control = supervisor.current()
+    report = control.report if control else None
     def current_round() -> dict[str, Any]:
         with supervisor.work(budget, "check_round"):
             row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
@@ -490,12 +502,16 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
             previous, saved = _saved_review(branch, row, entry["context_transport"]["context_id"],
                                            role, ordering, shard, candidate_recheck)
         if saved is not None:
+            if report:
+                report.captures.add(key)
             return saved
         host = None
         try:
             # Startup and retries can spend only the balance left after setup and prior jobs.
             startup = min(budget.allowance(), budget.limits.timeout or budget.limits.host)
             with budget.startup():
+                if report:
+                    report.invocations += 1
                 host = CodexReviewHost(timeout=startup, isolated=isolated)
             host.budget = budget
             # The constructor also stores its timeout for future RPCs and turns.
@@ -515,18 +531,15 @@ def _collect_role(branch: str, round_id: str, role: str, entry: dict[str, Any], 
                 raise ReaderUnavailable(f"Codex connection is unavailable after reconnecting: {exc}") from exc
             reconnects += 1
             action = "reconnecting"
-            reason = str(exc)
-        except UnverifiedReader as exc:
+        except UnverifiedReader:
             if isolated:
                 raise
             isolated, fresh = True, True
             action = "starting_isolated_reader"
-            reason = str(exc)
         finally:
             if host is not None:
                 host.close()
-        print(json.dumps({"status": action, "reviewer": role, "ordering": ordering, "shard": shard,
-                          "reason": reason}), flush=True)
+        progress.emit({"status": action, "reviewer": role, "ordering": ordering, "shard": shard})
         updated = current_round()
         if action == "reconnecting" and updated.get("context_active", {}).get(key) != row.get("context_active", {}).get(key):
             fresh = False
@@ -578,17 +591,24 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise HostError("Another Codex review driver owns this admitted run") from exc
+        report = progress.Reporter(control, directory)
+        lifetime.enter_context(report.recording())
         with supervisor.work(budget, "admission"):
+            ledger = runner._read_review_ledger(directory)
+            rounds = ledger.get("convergence", {}).get("rounds", [])
+            if not rounds:
+                raise HostError("Admit a Codex review before starting the Codex runner")
+            row = rounds[-1]
+            control.round_id = row["round_id"]
+            report.previous_account = "codex_budget_id" in row
+            if runner._review_round_terminal(row):
+                raise HostError("Review round is terminal; do not dispatch new readers")
             binding = runner._review_admitted_binding(branch)
             if binding.get("provider") != "codex":
                 raise HostError("Admit a Codex review before starting the Codex runner")
-            ledger = runner._read_review_ledger(directory)
-            row = ledger["convergence"]["rounds"][-1]
-            control.round_id = row["round_id"]
-            if runner._review_round_terminal(row):
-                raise HostError("Review round is terminal; do not dispatch new readers")
         account = checkpoint.Account(control, branch)
         lifetime.enter_context(account.active(branch, requested, extend_reason))
+        report.start()
         selected = []
         registry = {item["id"]: item for item in ledger.get("discarded_candidates", [])}
         for identifier in dict.fromkeys(recheck_candidates or []):
@@ -632,36 +652,60 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
             roles.append("complexity_lens")
         pending = [(ordering, shard, role) for ordering in orderings for shard in shard_ids
                    for role in (list(reversed(roles)) if ordering == "reverse" else roles)]
+        for ordering, shard, role in pending:
+            key = runner._review_session_key(ordering or "default", role, shard)
+            report.schedule[key] = {"reviewer": role, "ordering": ordering or "default", "shard": shard}
+            if role in required:
+                report.required.add(key)
+            sid = row.get("context_active", {}).get(key)
+            if sid:
+                report.bind(key, row["context_sessions"][sid])
+                with supervisor.work(budget, "validate_capture"):
+                    _, prior = _saved_review(branch, row, built_by_shard[shard]["prompts"][role]["context_transport"]["context_id"],
+                                             role, ordering, shard, rechecks[shard])
+                if prior:
+                    report.captures.add(key)
         results = []
         groups: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
         delay = 1
         while pending:
             deferred = []
             for ordering, shard, role in pending:
-                budget.select(runner._review_session_key(ordering or "default", role, shard))
-                account.transition()
+                key = runner._review_session_key(ordering or "default", role, shard)
                 job = {"reviewer": role, "ordering": ordering, "shard": shard}
-                print(json.dumps({"status": "reviewing", **job}), flush=True)
+                if control.cleanup == "complete":
+                    control.cleanup_until = None
+                    control.timeout = None
                 try:
+                    budget.select(key)
+                    account.transition()
                     result = _collect_role(branch, row["round_id"], role, built_by_shard[shard]["prompts"][role],
                                            ordering, shard, rechecks[shard], budget)
                     budget.check()
+                except BudgetExpired as exc:
+                    report.expired(exc)
+                    # A blocked owner, exhausted round or shared host stall
+                    # cannot safely yield to another job in this invocation.
+                    if control.cleanup != "complete" or set(exc.reasons) & {"host", "overall", "cleanup"}:
+                        raise
+                    result = {"status": "timeout", **job, "reason": exc.reasons[0]}
                 except (RejectedTurn, UnverifiedReader) as exc:
+                    report.required_refused |= role in required
                     result = {"status": "unverified" if isinstance(exc, UnverifiedReader) else "rejected",
                               **job, "reason": str(exc)}
-                    print(json.dumps(result), flush=True)
                 except ReaderUnavailable as exc:
                     if role in required:
-                        print(json.dumps({"status": "retry_pending", **job, "reason": str(exc)}), flush=True)
                         deferred.append((ordering, shard, role))
                         continue
                     result = {"status": "unavailable", **job, "reason": str(exc)}
-                    print(json.dumps(result), flush=True)
                 finally:
+                    report.last = report.frame()
                     budget.select(None)
                 if role == "complexity_lens":
                     with supervisor.work(budget, "record_lens"):
                         require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
+                        if result["status"] == "success" and result.get("artifact"):
+                            report.captures.add(key)
                 results.append({key: value for key, value in result.items() if key != "output"}
                                | ({"shard": shard} if shard else {}))
                 if not normal:
@@ -684,9 +728,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                 account.transition()
                 if len(deferred) < len(pending):
                     delay = 1
-                print(json.dumps({"status": "waiting_for_reader", "remaining": len(deferred),
-                                  "retry_in_seconds": delay}), flush=True)
-                time.sleep(min(delay, budget.remaining()["overall"]))
+                time.sleep(min(delay, budget.allowance()))
                 budget.check()
                 delay = min(300, delay * 2)
             pending = deferred
@@ -718,10 +760,13 @@ if __name__ == "__main__":
     try:
         result = run(**vars(args))
     except (HostError, BudgetExpired, OSError, ValueError) as exc:
-        print(json.dumps({"status": "error", "message": str(exc),
-                          "recovery": "After an interruption, rerun this command with the same review inputs. "
-                                      "If the review inputs changed or cannot be verified, abandon and re-admit the round."}))
+        if not isinstance(exc, BudgetExpired) or not exc.reported:
+            progress.emit(progress.refusal(exc))
         raise SystemExit(1) from exc
-    print(json.dumps(result, ensure_ascii=True))
+    # Keep detailed Python results for the ledger, never relay arbitrary
+    # provider errors, report text or native identifiers to the operator.
+    safe = ("status", "reviewer", "ordering", "shard", "reused", "chunks")
+    progress.emit({"status": result["status"], "reviewers": [
+        {k: item[k] for k in safe if k in item} for item in result["reviewers"]]})
     if result["status"] == "incomplete":
         raise SystemExit(1)

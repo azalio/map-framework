@@ -19,7 +19,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from codex_review_progress import Reporter
 
 from codex_review_budget import Budget, BudgetExpired
 from review_check_supervisor import _live_group, _write
@@ -40,11 +43,17 @@ class Driver:
         self.cleanup = "complete"
         self.cleanup_until: float | None = None
         self.timeout: dict[str, Any] | None = None
+        self.report: Reporter | None = None
 
     def cleanup_deadline(self) -> float:
         if self.cleanup_until is None:
             self.cleanup_until = time.monotonic() + CLEANUP_SECONDS
         return self.cleanup_until
+
+    def cleanup_wait(self) -> float:
+        # Reserve a slice of the same allowance for final accounting and the
+        # operator's blocked-cleanup record, even when the owner cannot exit.
+        return max(0, self.cleanup_deadline() - time.monotonic() - min(.25, CLEANUP_SECONDS / 10))
 
     @contextmanager
     def final_accounting(self) -> Iterator[None]:
@@ -55,7 +64,8 @@ class Driver:
     def snapshot(self) -> dict[str, Any]:
         budget = self.budget
         job = budget.job
-        return {"round_id": self.round_id, "generation": self.generation,
+        return {**(self.report.frame() if self.report else {}),
+                "round_id": self.round_id, "generation": self.generation,
                 "job": budget.key, "operation": budget.operation,
                 "phase": job.phase if job else None, "overall": budget.overall,
                 "phase_elapsed": getattr(job, job.phase) if job else None}
@@ -98,7 +108,7 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
 
             writer = threading.Thread(target=publish, daemon=True)
             writer.start()
-            if not published.wait(max(0, driver.cleanup_deadline() - time.monotonic())):
+            if not published.wait(driver.cleanup_wait()):
                 driver.cleanup = "blocked"
         exc.cleanup = driver.cleanup
         raise
@@ -227,7 +237,7 @@ class Reader:
                 self.control.sendall((json.dumps({"stop": True, "reasons": reasons}) + "\n").encode())
         self.control.close()
         try:
-            status = self.wait(max(0, limit - time.monotonic()))
+            status = self.wait(driver.cleanup_wait() if reasons else max(0, limit - time.monotonic()))
         except subprocess.TimeoutExpired:
             status = -1
         if status == 2:
@@ -242,6 +252,7 @@ class Reader:
 
 def _pending(snapshot: dict[str, Any], reasons: list[str]) -> dict[str, Any]:
     return {**snapshot, "reason": reasons[0], "reasons": reasons, "collection_status": "pending",
+            "resumable": False, "recovery": "Confirm cleanup and reconcile the saved driver budget before dispatch.",
             "cleanup": "pending", "recorded_utc": time.time()}
 
 

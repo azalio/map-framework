@@ -5,6 +5,7 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 
 
@@ -47,6 +48,7 @@ class BudgetExpired(RuntimeError):
     def __init__(self, reasons: tuple[str, ...]) -> None:
         self.reasons = reasons
         self.cleanup = "pending"
+        self.reported = False
         super().__init__("Review timeout: " + ", ".join(reasons))
 
 
@@ -102,9 +104,10 @@ class Budget:
     def select(self, key: str | None) -> None:
         """None accounts for scheduling and backoff against the round only."""
         self._charge()
-        self.key = key
         if key is not None:
             self.jobs.setdefault(key, Job())
+        self.key = key
+        if key is not None:
             self.check()
 
     def bind(self, session: dict[str, str]) -> None:
@@ -138,6 +141,14 @@ class Budget:
 
     def remaining(self) -> dict[str, float]:
         return {key: max(0.0, left) for key, left in self._balances().items()}
+
+    def observe(self) -> Budget:
+        """Project the running interval without advancing the owner's clock."""
+        sample = copy(self)
+        if sample.key is not None:
+            sample.jobs = {sample.key: copy(sample.jobs[sample.key])}
+        sample._charge()
+        return sample
 
     def _next_expiry(self, legacy_deadline: float | None) -> tuple[float, tuple[str, ...]]:
         balances = self._balances()
