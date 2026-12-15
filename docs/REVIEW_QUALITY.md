@@ -185,8 +185,20 @@ uv run python -m mapify_cli.skills_eval.review_quality score \
   --corpus tests/skills_eval/review_quality/corpus.json --results /tmp/review-results/results.json
 ```
 
-Each run reports before/after precision and recall, recall by priority, lost and
-recovered true defects, and loss rate among defects found before verification.
+Pass `--baseline "<model>@<prompt_sha256>"` (optionally with
+`--candidate "<model>@<prompt_sha256>"`) to compare specific configurations.
+
+Each candidate may also include optional `reported_severity` (`critical`, `high`,
+`important`, `minor`, `nit`, `low`, `P0`–`P3`) and/or `reported_priority` (`P0`–`P3`).
+Important+ levels are `critical`, `high`, `important`, `P0`, `P1`, and `P2`; minor
+levels are `minor`, `nit`, `low`, and `P3`. Supplying both fields with conflicting
+important+ vs. minor classification is rejected. When semantic duplicates exist for
+one target in a stage, an explicit `important+` level takes precedence over `minor`.
+
+Each entry in `runs[]` reports before/after precision and recall, recall by priority,
+lost and recovered true defects, loss rate among defects found before verification,
+and clean-case noise (`clean_case_count`, `noise_per_clean_case`,
+`important_noise_per_clean_case`, and `important_noise_share`).
 Equal overall recall can hide a lost defect replaced by a different discovery;
 the separate identity lists expose that tradeoff. Duplicate targets do not inflate
 counts. Unknown contracts are excluded from precision/recall denominators; a DROP
@@ -194,6 +206,39 @@ is not credited as correct uncertainty handling. Pre-existing defects count as
 false alarms when asserted as introduced PR defects. Empty denominators are null.
 Verdict accuracy is over observed unique known targets, with coverage and missing
 targets reported separately. An absent question never counts as a correct verdict.
+
+Clean cases are corpus cases where every adjudicated target has `truth == "safe"`
+(no `defect`, `unknown`, or `pre_existing` targets — in the bundled corpus, `r002`,
+`r004`, `r006`, and `r012`; mixed `r009` is excluded because its `function-wrapper`
+target has `truth == "defect"`, keeping the whole case out of `clean_case_count` and
+clean-case noise). `noise_per_clean_case` averages false accusations on
+clean cases per review of a clean case for `before` and `after`. When every clean-case
+false accusation in a stage has `reported_severity` or `reported_priority`,
+`important_noise_per_clean_case` and `important_noise_share` measure the `important+`
+subset (`0.0` per clean case and `null` share when zero clean-case accusations occur);
+if any clean-case false accusation lacks reported severity, both fields report `null`.
+
+The top-level `configurations[]` section groups runs sharing `(model, prompt_sha256)`
+and sets `majority_threshold = (repeats // 2) + 1` (strictly `> repeats / 2`):
+- `majority_recall`: share of all `P0`–`P3` corpus defects (including `r009:function-wrapper`
+  and `r010:primary`) reported for `before` (claimed) and `after` (confirmed) in at
+  least `majority_threshold` repeats.
+- `important_majority_recall`: share of `P0`–`P2` corpus defects reported at an
+  `important+` level for `before` (claimed) and `after` (confirmed) in at least
+  `majority_threshold` repeats; when a candidate omits `reported_severity` and
+  `reported_priority`, importance falls back to the corpus target priority (`P0`–`P2`),
+  while explicit annotations override that fallback.
+- `noise_per_clean_case`, `important_noise_per_clean_case`, and `important_noise_share`:
+  aggregated across all `repeats * clean_case_count` clean-case reviews in the group.
+
+When two or more `(model, prompt_sha256)` configurations are present (or when
+`--baseline` / `--candidate` select explicit `<model>@<prompt_sha256>` pairs; by
+default the first configuration is compared against each later configuration),
+`disappeared_findings` (`before` and `after`) lists every `(case_id, target_id)` seen
+in the baseline configuration and absent (`0` repeats) in the candidate configuration,
+tagged with its ground-truth `truth_class` (`defect`, `safe`, `pre_existing`, or
+`false_positive`), corpus `priority`, repeat counts, and `was_majority` so a drop in
+`noise_per_clean_case` never hides a lost real defect.
 
 Do not treat removed hypotheses as removed false positives. Compare the same
 corpus hash, input evidence and prompt/model configuration; preserve each repeat.
