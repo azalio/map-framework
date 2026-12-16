@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `map-review` caches review targets for repositories with initialized submodules recursively, binds cached targets and multi-part captures to live submodule state, caches a self-verifying `observation_plan` for warm hits, recovers corrupt cache entries, and adds cache diagnostics and submodule delivery benchmarks. (#788)
+- `map-review` runs an automatic bounded diff-driven mutation precheck (`map_step_runner.py run_review_mutation_precheck`) in Step A.0b for edited Python and Go files in a temporary copy outside the repository. It freezes the full `mutation_report` resource for non-blind reviewers, includes a summary in `review-bundle.md` and the verdict ledger, and records `not_applicable` or `inconclusive` without blocking normal review when tests, tools, or eligible mutations are absent. (#809)
+- `map-review` collects a frozen `sensor:diff-hygiene` resource during bundle creation and delivers it to Monitor and `maintainer` to flag deleted or weakened tests, assertion-to-log downgrades, new linter or type suppressions in non-test files, and new mock-echo tests without calling an LLM. (#812)
+- `map-review` detects stripped `WORKAROUND`, `HACK`, `SAFETY`, and `INVARIANT` comments when the guarded code stays unchanged and detects weakenings in linter, type-checker, test, and CI configs. It delivers frozen `config_fence_signals` to Monitor and `maintainer`, and config weakenings elevate `shadow_risk["tier"]` to `"sensitive"` and pass `config_weakenings` to `security` under strict gates. (#806)
+- `map-review` computes bounded 1-hop `candidate_callers` (with `repo:<path>` IDs) and `contract_delta` (JSON Schema breaks, removed or renamed CLI flags, and `phantom_wire_key` mismatches) during bundle creation and passes compact summaries to repository-access reviewers from Round 1. (#807)
+- `map-review` records confirmed verdict-ledger defects per directory in `.map/review-pitfalls.json`, filters dead paths from pitfall history and learned rules, escalates `lightweight` and `--adversarial --quick` rounds on hot directories (`>= 3` active pitfalls) to the full reviewer roster with up to 3 local pitfalls, and cools down after 5 consecutive clean rounds. (#810)
+- Autonomous runs can log non-blocking environment and harness defects via `map_step_runner.py report_environment_issue` into `.map/<branch>/environment-issues.json`, rejecting secrets, `KEY=VALUE` assignments, and multiline dumps before writing and deduplicating repeat reports. `write_run_health_report` includes a redacted summary in `run_health_report.json`, `record_auto_phase` links `environment-issues.json` in `auto-route.json` and `artifact_manifest.json`, and `mapify skill-eval trajectory` classifies `failure_origin` (`environment_or_harness`, `task_logic`, `mixed`, `none`). (#802)
+- Autonomous step responses in `map_orchestrator.py`, `map_step_runner.py`, and Codex `review_context` (`Delivery.respond`) include monotonic `elapsed_seconds` and configured `timeout_seconds`. Run health reports, `auto-route.json`, resume briefings, and `mapify skill-eval trajectory` distinguish `timed_out` and `capped` outcomes from `failed` and `completed`. (#808)
+- `mapify skill-eval prompt-audit`, `mapify skill-eval prompt-gate`, and `python -m mapify_cli.skill_ir --prompt-audit` scan `.md.jinja` skill and agent templates for prompt anti-patterns with `git blame` provenance, protect `keep list` safety clauses, and gate single-hunk prompt edits on `check-render`, `trajectory`, and `review_quality` regressions. (#804)
+- `skills_eval/review_quality.py` groups repeated runs by `(model, prompt_sha256)` to compute `majority_recall` (`> k / 2` repeats) and `important_majority_recall`, measures `noise_per_clean_case` and `important_noise_share` on clean cases, and reports `disappeared_findings` with `truth_class` across configurations. (#801)
+- `skills_eval/review_quality.py` and `mapify skill-eval trajectory` check model and corpus or fixture-set hash comparability (`incomparable`), classify deltas against baseline repeat variance (`more_than_chance`, `within_noise`, `uncalibrated_single_run`), support pair-consistent `tuning`/`holdout` splits, and add `--blind-holdout` to hide per-case holdout details in JSON and HTML reports. (#811)
+
+### Changed
+
+- Standard `map-review` runs now dispatch Monitor, Predictor, `user_experience`, and `maintainer` (plus `security` under strict gates) without scheduling `evaluator`. Existing `review-verdict-ledger.json` files with `evaluator_scores`, `--evaluator-file`/`--evaluator-json`, compatible pending legacy rounds, and `/map-debug` remain supported. (#805)
+- Trusted policy discovery in `map-review` skips nested policy files under fixture and vendor directories (such as `testdata`, `fixtures`, `vendor`, `third_party`, `node_modules`) and globs configured in `review.ignore_policy_paths`, enforces a 150,000-byte UTF-8 default budget for subdirectory policies (`review.max_subdir_policy_bytes`, exempting the root policy), and records skipped paths in `trusted_policy["skipped"]`. (#803)
+
+### Fixed
+
+- `map-auto` `route_task` accounts for task size via `--low-risk-scope FILES LINES` (default limits: 3 files and 50 lines for `/map-fast`, with risky or unclear tasks routed to `/map-plan`) and returns `refused` with a recovery `next_command` when an in-progress `map-fast` chain has no checkpoint (keeping any partial edits). (#787)
+
 ## [4.4.0] - 2026-12-09
 
 ### Added
