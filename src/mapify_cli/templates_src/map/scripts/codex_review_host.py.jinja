@@ -33,6 +33,7 @@ HOOK_EVENTS = (
 ALLOWED_NESTED_TOOLS = frozenset({
     "apply_patch", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
     "review_context", "clock__curr_time",
+    "message_user__request_user_input",  # handle() rejects item/tool/requestUserInput via deny_request.
 })
 ALLOWED_OUTER_TOOLS = frozenset({
     "functions.exec", "functions.wait", "functions.request_user_input",
@@ -157,7 +158,8 @@ def verify_probe(events: list[dict[str, Any]], script: str, nonce: str, canary: 
         if item.get("type") != "custom_tool_call_output" or item.get("call_id") not in calls:
             continue
         text = _text_output(item)
-        denied |= "No usable execution environment is available" in text
+        denied |= ("No usable execution environment is available" in text
+                   or "No execution environment is selected for this turn." in text.splitlines())
         for index, character in enumerate(text):
             if character != "{":
                 continue
