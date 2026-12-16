@@ -35559,31 +35559,39 @@ if __name__ == "__main__":
         print(json.dumps(result, indent=2))
 
     elif func_name == "record_subtask_result":
+        if len(sys.argv) > 2 or sys.stdin.isatty():
+            print(
+                "Wrong runner: for CLI arguments, use python3 .map/scripts/map_orchestrator.py "
+                "record_subtask_result <subtask_id> <status> [options].\n"
+                "For JSON input, use python3 .map/scripts/map_step_runner.py "
+                "record_subtask_result < result.json",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         # Read JSON from stdin to avoid shell injection: {"files": [...], "status": "...", "summary": "...", "commit_sha": "..."}
-        import sys as _sys
         try:
-            data = json.loads(_sys.stdin.read())
+            data = json.loads(sys.stdin.read())
         except json.JSONDecodeError as e:
             print(json.dumps({"status": "error", "message": f"Invalid JSON on stdin: {e}"}))
-            _sys.exit(1)
+            sys.exit(1)
         branch_name = get_branch_name()
         state_path = Path(f".map/{branch_name}/step_state.json")
         with branch_transaction(state_path.parent):
             if not state_path.exists():
                 print(json.dumps({"status": "error", "message": "step_state.json not found"}))
-                _sys.exit(1)
+                sys.exit(1)
             from map_orchestrator import StepState  # type: ignore[import-not-found]
             st = StepState.load(state_path)
             subtask_id = data.get("subtask_id") or st.current_subtask_id or ""
             if not subtask_id:
                 print(json.dumps({"status": "skipped", "message": "No subtask_id"}))
-                _sys.exit(0)
+                sys.exit(0)
             from map_orchestrator import _feature_blocker
             if data.get("status", "valid") not in {"invalid", "failed"}:
                 blocker = _feature_blocker(branch_name, st, [subtask_id])
                 if blocker:
                     print(json.dumps(blocker))
-                    _sys.exit(1)
+                    sys.exit(1)
             st.record_subtask_result(
                 subtask_id=subtask_id,
                 files_changed=data.get("files", []),
@@ -37376,7 +37384,7 @@ if __name__ == "__main__":
 
     else:
         # Helpful redirect: when the user passes a command that belongs to
-        # the orchestrator (record_subtask_result, mark_subtask_complete,
+        # the orchestrator (mark_subtask_complete,
         # validate_step, ...) the previous "Invalid JSON on stdin" /
         # "Unknown function" error gave no hint about WHICH script to use.
         # Cross-reference the orchestrator's command list so misroutes
@@ -37391,7 +37399,7 @@ if __name__ == "__main__":
             "advance_wave", "resume_single_subtask", "get_plan_progress",
             "monitor_failed", "wave_monitor_failed", "reopen_for_fixes",
             "mark_workflow_complete", "mark_subtask_complete",
-            "record_subtask_result", "backfill_subtask_ids",
+            "backfill_subtask_ids",
             "finalize_plan",
         }
         if func_name in ORCHESTRATOR_ONLY_COMMANDS:

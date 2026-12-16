@@ -36,6 +36,8 @@ When a MAP run enters a merge/rebase conflict, the PreToolUse workflow-context h
 
 On a branch without a workflow, `get_next_step` and `peek_current_step` return `{"status":"no_workflow"}`. The workflow gate allows edits to project files. Run `/map-efficient` with a task to start execution, or run it without arguments to resume a saved plan or workflow.
 
+To record a subtask result with CLI arguments, use `python3 .map/scripts/map_orchestrator.py record_subtask_result <subtask_id> <status> [options]`. For JSON input, use `python3 .map/scripts/map_step_runner.py record_subtask_result < result.json`. The step runner rejects subtask arguments and interactive input before it reads stdin.
+
 ## Recovering workflow progress
 
 If `peek_current_step` reports invalid JSON in `.map/<branch>/step_state.json`,
