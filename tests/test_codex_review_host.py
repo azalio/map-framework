@@ -78,6 +78,47 @@ def test_probe_requires_exact_program_and_host_outputs(tmp_path, failure):
         assert proof["boundary"] == "codex_no_environments"
 
 
+@pytest.mark.parametrize("method", ["item/tool/requestUserInput", "item/tool/call"])
+def test_reader_rejects_user_input_even_while_serving_context(method):
+    client = Mock(spec=host.CodexReviewHost)
+    client.thread_id = "reader"
+    client.record_events = False
+    client.on_event = None
+    client.on_tool = Mock()
+    params = {"threadId": "reader", "turnId": "turn", "itemId": "input",
+              "questions": [], "isBlocking": True}
+    if method == "item/tool/call":
+        params = {"threadId": "reader", "tool": "message_user__request_user_input", "arguments": {}}
+    host.CodexReviewHost.handle(client, {"id": 7, "method": method, "params": params})
+    client.on_tool.assert_not_called()
+    client.send.assert_called_once_with({"id": 7, "error": {
+        "code": -32601, "message": "MAP review host denies this request"}})
+
+
+@pytest.mark.parametrize("tool", [None, "message_user__request_user_input", "message_user__unknown"])
+@pytest.mark.parametrize("denial", [
+    "No usable execution environment is available",
+    "No execution environment is selected for this turn.",
+    "A different error occurred.",
+])
+def test_probe_accepts_only_known_tools_and_denials(tmp_path, tool, denial):
+    canary = tmp_path / "canary"
+    canary.write_text("nonce\n")
+    tools = ["apply_patch", "review_context"] + ([tool] if tool else [])
+    events = probe_events("fixed probe", "nonce", tools)
+    events[-1]["params"]["item"]["output"] = (
+        "Script failed\nOutput:\n" + json.dumps({"nonce": "nonce", "tools": tools})
+        + "\nnonce\nScript error:\n" + denial + "\n"
+    )
+    if tool == "message_user__unknown" or denial == "A different error occurred.":
+        with pytest.raises(host.UnverifiedReader):
+            host.verify_probe(events, "fixed probe", "nonce", canary)
+    else:
+        proof = host.verify_probe(events, "fixed probe", "nonce", canary)
+        assert proof["tools"] == sorted(tools)
+        assert proof["canary_write"] == "host_denied_no_environment"
+
+
 @pytest.mark.parametrize("thread", [{}, {"environments": ["workspace"]}])
 def test_probe_rejects_post_turn_environment_before_source(tmp_path, thread):
     client = Mock(spec=host.CodexReviewHost)
