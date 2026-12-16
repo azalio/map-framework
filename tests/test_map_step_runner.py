@@ -1141,6 +1141,47 @@ def test_map_step_runner_cli_help_looking_literals_preserve_normal_arguments(tmp
         assert report["terminal_status"] == "pending"
 
 
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a pseudo-terminal")
+@pytest.mark.parametrize("args", [[], ["ST-004", "valid", "--summary", "test"]])
+def test_record_subtask_result_rejects_open_terminal(tmp_path, args):
+    master, slave = os.openpty()
+    try:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS_PATH / "map_step_runner.py"), "record_subtask_result", *args],
+            check=False, cwd=tmp_path, stdin=slave, capture_output=True, text=True, timeout=5,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert result.returncode != 0
+    assert "map_orchestrator.py record_subtask_result" in result.stderr
+    assert "map_step_runner.py record_subtask_result < result.json" in result.stderr
+    assert not (tmp_path / ".map").exists()
+
+
+def test_record_subtask_result_accepts_piped_json_only_without_arguments(tmp_path):
+    state = tmp_path / ".map" / "default" / "step_state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{}")
+    command = [sys.executable, str(SCRIPTS_PATH / "map_step_runner.py"), "record_subtask_result"]
+    payload = json.dumps({"subtask_id": "ST-004", "files": ["app.py"], "summary": "done"})
+    wrong = subprocess.run(
+        [*command, "ST-005", "valid"], check=False, input=payload, cwd=tmp_path,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert wrong.returncode != 0
+    assert "map_orchestrator.py record_subtask_result" in wrong.stderr
+    assert state.read_text() == "{}"
+    result = subprocess.run(
+        command, check=False, input=payload, cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"status": "success", "subtask_id": "ST-004"}
+    saved = json.loads(state.read_text())["subtask_results"]["ST-004"]
+    assert saved["files_changed"] == ["app.py"]
+    assert saved["summary"] == "done"
+
+
 @pytest.mark.parametrize("command", ["not_a_command", "mark_subtask_complete"])
 def test_map_step_runner_cli_unknown_help_stays_an_error(tmp_path, command):
     result = subprocess.run(
