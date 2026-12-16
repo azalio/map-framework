@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-16
+
 ### Added
 
 - `map-review` caches review targets for repositories with initialized submodules recursively, binds cached targets and multi-part captures to live submodule state, caches a self-verifying `observation_plan` for warm hits, recovers corrupt cache entries, and adds cache diagnostics and submodule delivery benchmarks. (#788)
