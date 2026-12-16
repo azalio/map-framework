@@ -1,6 +1,7 @@
 """Every scheduled reviewer of every shard fits the per-reviewer budget the planner promised (#642)."""
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -135,3 +136,122 @@ def test_vc15_every_role_of_every_shard_fits_the_budget(repo, monkeypatch, provi
     check_round(provider, arguments, monkeypatch, (provider, arguments))
 
 
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_late_reports_fit_admitted_codex_context_and_preserve_frozen_evidence(repo, monkeypatch, sharded):
+    del repo
+    directory = Path(".map/feature")
+    seed_near_full_shards(files=12 if sharded else 1, lines=680)
+    admitted = runner.begin_review_run(branch="feature", provider="codex", round_id="late", base_ref="main")
+    assert admitted["status"] == "success", admitted
+    assert bool(admitted.get("shard_ids")) == sharded
+    paths = admitted["required_files"]
+    tests = ["test_" + "проверка" * 100] * 24
+    survivor = {"id": "M1", "path": paths[0], "line": 1, "replacement": ">= -> >",
+                "reach_evidence": "FIRST_SURVIVOR", "tests": tests}
+    detection = {"id": "M2", "path": paths[-1], "line": 2, "replacement": "< -> <=",
+                 "detected_by": [{"test": "LAST_DETECTION", "line": 3}]}
+    mutation = {"status": "survived", "survivors": [survivor], "detections": [detection],
+                "mutations": [{"path": paths[0], "outcome": "survived", "tests": tests},
+                              {"path": paths[-1], "outcome": "detected", "tests": tests}],
+                "groups": [{"tests": tests}]}
+    signals = [{"path": paths[-1], "line": 2, "reach_evidence": "LAST_SIGNAL"},
+               {"path": paths[-1], "line": 3, "reach_evidence": "大" * 70000}]
+    sensor = {"status": "signals_detected", "signals": signals, "signal_count": len(signals)}
+    monkeypatch.setattr(runner._load_review_mutation_precheck(), "run_mutation_precheck", lambda *a, **kw: mutation)
+    monkeypatch.setattr(runner._load_review_diff_hygiene_sensor(), "analyze_diff_hygiene", lambda *a: sensor)
+    precheck = runner.run_review_mutation_precheck(branch="feature")
+    assert precheck["status"] == "survived"
+    assert runner.run_review_mutation_precheck(branch="feature")["reused"]
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
+    shards = row.get("shards") or [{"id": "", "files": paths}]
+    assert [s["id"] for s in shards] == admitted.get("shard_ids", [""])
+    sizes = runner._review_required_bytes(row["target"], paths)
+    measure = runner._review_overhead_model(row["target"], "codex", admitted["scheduled_reviewers"],
+                                             "feature", paths, [])
+    bundle = runner._review_compact_bundle("feature")
+    for shard in shards:
+        built = runner.build_review_prompts(branch="feature", review_bundle_text=bundle, shard=shard["id"],
+                                            pack_sources=True, role_rubrics=codex_rubrics())
+        assert_fits(built, 393216, shard["id"])
+        overhead = measure([], set(shard["files"]) if sharded else None)
+        estimate = overhead["total"] + sum(sizes[name] for name in shard["files"])
+        assert estimate <= 393216
+        assert all(required_bytes(entry) <= estimate for entry in built["prompts"].values())
+        monitor = built["prompts"]["monitor"]
+        resources = shard_manifest(monitor)["resources"]
+        prompt = runner._review_context_read(directory, resources["prompt"]).decode()
+        for name, receipt, original in [("mutation_report", "mutation_precheck", mutation),
+                                        ("sensor:diff-hygiene", "diff_hygiene_sensor", sensor)]:
+            assert resources[name]["required"]
+            assert resources[name]["bytes"] <= overhead["breakdown"][name]
+            view = json.loads(runner._review_context_read(directory, resources[name]))
+            assert "groups" not in view and "mutations" not in view
+            full = view["full_resource_id"]
+            assert resources[full]["required"] is False
+            assert resources[full]["sha256"] == row[receipt]["sha256"]
+            request = {"type": "context_request", "context_id": monitor["context_transport"]["context_id"],
+                       "resource_id": full, "offset": 0}
+            response = runner.serve_review_context("monitor", json.dumps(request), "late", branch="feature")
+            assert response["status"] == "context_response" and response["content"]
+            assert response["content"] == (directory / row[receipt]["artifact"]).read_text()[:len(response["content"])]
+            assert json.loads(runner._review_context_read(directory, resources[full])) == original
+            if name == "mutation_report":
+                assert [v["path"] for v in view["survivors"]] == ([paths[0]] if paths[0] in shard["files"] else [])
+                assert [v["path"] for v in view["detections"]] == ([paths[-1]] if paths[-1] in shard["files"] else [])
+                if view["survivors"]:
+                    assert view["survivors"][0]["reach_evidence"] == "FIRST_SURVIVOR"
+                if paths[0] not in shard["files"]:
+                    assert "FIRST_SURVIVOR" not in prompt
+            elif paths[-1] in shard["files"]:
+                assert view["signals"] == signals[:1] and view["omitted"]["signals"] == 1
+            else:
+                assert view["signals"] == []
+                assert "LAST_SIGNAL" not in prompt and "LAST_DETECTION" not in prompt
+        assert not shard_manifest(built["prompts"]["predictor"])["resources"]["sensor:diff-hygiene"]["required"]
+
+
+def test_inconclusive_mutation_view_counts_only_shard_trials():
+    report = {"status": "inconclusive", "groups": [{"tests": ["slow"]}], "survivors": [], "detections": [],
+              "mutations": [{"path": path, "outcome": "not_run", "tests": ["slow"]} for path in ("x", "y")]}
+    view = runner._review_report_view("mutation_report", report, {"x"}, 1024)
+    assert view["counts"] == {"not_run": 1, "total": 1}
+    assert "slow" not in json.dumps(view)
+
+
+def test_report_view_keeps_whole_entries_at_the_utf8_limit():
+    signal = {"path": "a.py", "reach_evidence": "界" * 400}
+    report = {"status": "signals_detected", "signals": [signal]}
+    name = "sensor:diff-hygiene"
+    expected = runner._review_report_view(name, report, None, 4096)
+    exact = runner._review_json_size(expected)
+    assert runner._review_report_view(name, report, None, exact)["signals"] == [signal]
+    smaller = runner._review_report_view(name, report, None, exact - 1)
+    assert smaller["signals"] == [] and smaller["omitted"] == {"signals": 1}
+    assert runner._review_json_size(smaller) <= exact - 1
+
+
+def test_full_reports_are_unavailable_to_blind_reviewers(repo, monkeypatch):
+    del repo
+    Path("first.py").write_text("value = 2  # noqa: F401\n")
+    admitted = runner.begin_review_run(branch="feature", provider="codex", arguments="--adversarial",
+                                      round_id="access", base_ref="main")
+    assert admitted["status"] == "success"
+    monkeypatch.setattr(runner._load_review_mutation_precheck(), "run_mutation_precheck",
+                        lambda *a, **kw: {"status": "inconclusive"})
+    sensor = {"status": "signals_detected", "signal_count": 1,
+              "signals": [{"path": "first.py", "reach_evidence": "X" * 10000}]}
+    monkeypatch.setattr(runner._load_review_diff_hygiene_sensor(), "analyze_diff_hygiene", lambda *a: sensor)
+    assert runner.run_review_mutation_precheck(branch="feature")["status"] == "inconclusive"
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    prompts = runner.build_adversarial_review_prompts(branch="feature")["prompts"]
+    blind = prompts["blind"]
+    for name in ("mutation_report:full", "sensor:diff-hygiene:full"):
+        assert name in shard_manifest(prompts["maintainer"])["resources"]
+        assert name not in shard_manifest(blind)["resources"]
+        request = {"type": "context_request", "context_id": blind["context_transport"]["context_id"],
+                   "resource_id": name, "offset": 0}
+        result = runner.serve_review_context("blind", json.dumps(request), "access", branch="feature")
+        assert result["status"] == "error" and result["reason"] == "not_permitted"
