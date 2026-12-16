@@ -142,7 +142,6 @@ for line in sys.stdin:
     if method == "initialized":
         continue
     if method == "turn/interrupt":
-        (root / "interrupted").write_text(json.dumps(event["params"]))
         emit(id=event["id"], result={})
     elif method == "turn/start":
         emit(id=event["id"], result={"turn": {"id": "turn"}})
@@ -168,9 +167,15 @@ while not (root / "release").exists():
 """
 
 _INJECT = """
-import os, sys
+import json, os, socket, sys
 from pathlib import Path
 root = Path(__file__).parent
+send = socket.socket.send
+def observe_send(sock, data, *args):
+    if b'turn/interrupt' in data:
+        (root / "interrupted").write_text(json.dumps(json.loads(data)["params"]))
+    return send(sock, data, *args)
+socket.socket.send = observe_send
 original = os.killpg
 def checked(group, sig):
     if (root / "deny").exists():
@@ -343,3 +348,107 @@ def test_preflight_timeout_is_retryable_on_both_paths(tmp_path, monkeypatch, iso
           pytest.raises(host.TransportInterrupted)):
         host.CodexReviewHost(executable=sys.executable, timeout=5, isolated=isolated)
     launch.assert_not_called()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_control_publication_is_bounded(tmp_path, legacy):
+    supervisor = host.supervisor
+    budget = timing.Budget(timing.Limits(host=3 if legacy else .08))
+    with supervisor.supervising(budget, tmp_path, -1) as control:
+        control.reader = Mock()
+        control.reader.update.side_effect = lambda frame: time.sleep(2)
+        started = time.monotonic()
+        with (pytest.raises(timing.BudgetExpired) as caught,
+              supervisor.work(budget, "checkpoint", started + .08 if legacy else None)):
+            pytest.fail("blocked publication must time out")
+        assert caught.value.reasons == (("legacy",) if legacy else ("host",))
+        assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("sent,expected", [(9, []), (11, ["delivery"]), (None, ["delivery"])])
+def test_owner_applies_timely_buffered_refresh(tmp_path, monkeypatch, sent, expected):
+    supervisor = host.supervisor
+    clock = Mock(return_value=1)
+    monkeypatch.setattr(supervisor.time, "monotonic", clock)
+    monkeypatch.setattr(supervisor.os, "close", Mock())
+    monkeypatch.setattr(supervisor.subprocess, "Popen", Mock())
+    cleanup = Mock()
+    monkeypatch.setattr(supervisor, "_cleanup", cleanup)
+    transport = Mock()
+    initial = {"deadline": 10, "reasons": ["delivery"], "sent": 1}
+
+    def refresh(size):
+        clock.return_value = 12
+        if sent is None:
+            return b'{"sent":9'
+        return (json.dumps({"deadline": 40, "reasons": ["review"], "sent": sent}) + '\n{"stop":true}\n').encode()
+
+    def receive(size):
+        if transport.recv.call_count == 1:
+            return (json.dumps(initial) + "\n").encode()
+        if transport.recv.call_count == 2:
+            return refresh(size)
+        raise BlockingIOError()
+
+    transport.recv.side_effect = receive
+    supervisor._own(tmp_path / "status", transport, Mock(), ["codex"])
+    assert cleanup.call_args.args[-1] == expected
+
+
+def test_normal_stop_confirms_quiescence(tmp_path, monkeypatch):
+    supervisor = host.supervisor
+    path = tmp_path / "status"
+    monkeypatch.setattr(supervisor.os, "killpg", Mock())
+    monkeypatch.setattr(supervisor, "_live_group", Mock(return_value=False))
+    snapshot = {"round_id": "test", "generation": "new"}
+    supervisor._cleanup(path, Mock(pid=321), Mock(), {"snapshot": snapshot}, [])
+    assert json.loads(path.read_text()).items() >= {**snapshot, "cleanup": "complete"}.items()
+
+
+def test_host_closes_local_handles_after_blocked_owner(tmp_path, monkeypatch):
+    client = object.__new__(host.CodexReviewHost)
+    client.process = Mock(spec=host.supervisor.Reader)
+    client.process.close.side_effect = timing.BudgetExpired(("cleanup",))
+    client.process.driver = Mock(reader=client.process)
+    client.process.owner = Mock()
+    client.process.owner.wait.return_value = 0
+    client.stdin, client.stdout, client.stderr, client.selector = Mock(), Mock(), Mock(), Mock()
+    client.root = tmp_path / "host"
+    client.root.mkdir()
+    thread = Mock()
+    monkeypatch.setattr(host.threading, "Thread", thread)
+    client.stdin.close.side_effect = BrokenPipeError()
+    with pytest.raises(timing.BudgetExpired, match="cleanup"):
+        client.close()
+    for handle in (client.stdin, client.stdout, client.stderr, client.selector):
+        handle.close.assert_called_once()
+    assert client.root.is_dir()
+    thread.return_value.start.assert_called_once()
+    thread.call_args.kwargs["target"]()
+    client.process.owner.wait.assert_called_once()
+    assert not client.root.exists()
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("temporary", [True, False])
+def test_native_launch_classification_across_owner(tmp_path, monkeypatch, isolated, temporary):
+    supervisor = host.supervisor
+    binary = tmp_path / "fake-codex"
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o755)
+    (tmp_path / "sitecustomize.py").write_text(f"""
+import errno, subprocess
+original = subprocess.Popen
+def launch(args, *a, **kw):
+    if args[0] == {str(binary)!r}:
+        raise OSError(errno.{"EAGAIN" if temporary else "EACCES"}, "synthetic launch failure")
+    return original(args, *a, **kw)
+subprocess.Popen = launch
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    budget = timing.Budget(timing.Limits())
+    with (tmp_path / "lease").open("w") as lease, supervisor.supervising(budget, tmp_path, lease.fileno()) as control:
+        with pytest.raises((host.HostError, ValueError)) as caught:
+            host.CodexReviewHost(executable=str(binary), isolated=isolated)
+        assert isinstance(caught.value, host.TransportInterrupted) is temporary
+        assert control.reader is None and control.cleanup == "complete"

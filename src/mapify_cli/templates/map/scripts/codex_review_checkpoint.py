@@ -160,6 +160,7 @@ class Account:
         self.binding = ""
         self.account = ""
         self.checksum = ""
+        self.running_digest = ""
         self.control.generation = uuid.uuid4().hex
 
     def _restore(self, record: dict[str, Any], requested: dict[str, float], reason: str | None) -> None:
@@ -181,7 +182,9 @@ class Account:
             spent = max(spent, old["overall"])
             required = ["overall"]
             if active and record["mode"] == "progress":
-                required += [active.phase, "inactivity"]
+                # Validation may have rebound the active job to a replacement
+                # reader. Charge the phase that was running at the interruption.
+                required += [record["jobs"][record["active"]]["phase"], "inactivity"]
                 for key in required[1:]:
                     setattr(active, key, max(getattr(active, key), old[key]))
             if not reason or any(new[key] <= old[key] for key in required):
@@ -201,6 +204,8 @@ class Account:
         budget.limits = _limits(new)
         budget.overall += spent
         budget.check()
+        if budget.refresh_deadline:
+            budget.refresh_deadline()
 
     def _archive_previous(self, previous: list[dict[str, Any]]) -> None:
         """Only the ledger can identify the former owner of the branch checkpoint."""
@@ -296,6 +301,8 @@ class Account:
         digest = _digest(record)
         staged = self.seal.with_name("pending-budget.json")
         runner._write_json_file(staged, {**record, "checksum": digest})
+        if not paused:
+            self.running_digest = digest
         runner._write_json_file(self.seal, {"generation": self.control.generation, "checksum": digest})
         if admission is not None:
             runner._write_json_file(self.directory / "review-verdict-ledger.json", admission)
@@ -306,30 +313,50 @@ class Account:
         with supervisor.work(self.budget, "checkpoint"):
             self.save()
 
+    def _running_committed(self) -> bool:
+        """Finish a sealed rename interrupted by our own timer, under the lease."""
+        if not self.running_digest:
+            return False
+        if self.checksum == self.running_digest:
+            return True
+        seal = runner._review_json(self.seal.read_text())
+        if seal != {"generation": self.control.generation, "checksum": self.running_digest}:
+            return False
+        staged = self.seal.with_name("pending-budget.json")
+        if staged.exists():
+            _require(not staged.is_symlink() and _digest(_read(staged)) == self.running_digest)
+            staged.replace(self.path)
+        self.checksum = self.running_digest
+        return True
+
     @contextmanager
     def active(self, branch: str, requested: dict[str, float], reason: str | None) -> Iterator[None]:
-        with supervisor.work(self.budget, "restore"):
-            result = self.begin(requested, reason, branch=branch)
-            if result["status"] != "success":
-                raise HostError(result["message"])
-        self.budget.on_transition = self.transition
-        token = runner._review_publish_guard.set(self.fence)
-        reasons: tuple[str, ...] = ()
+        restored = False
         timeout = None
         try:
-            yield
+            with supervisor.work(self.budget, "restore"):
+                result = self.begin(requested, reason, branch=branch)
+                if result["status"] != "success":
+                    raise HostError(result["message"])
+            restored = True
+            self.budget.on_transition = self.transition
+            token = runner._review_publish_guard.set(self.fence)
+            try:
+                yield
+            finally:
+                runner._review_publish_guard.reset(token)
+                self.budget.on_transition = None
         except BudgetExpired as exc:
             timeout = exc
-            reasons = exc.reasons
             raise
         finally:
-            runner._review_publish_guard.reset(token)
-            self.budget.on_transition = None
-            if self.control.cleanup == "complete":
+            if self.control.cleanup == "complete" and (restored or timeout is not None):
                 try:
                     with self.control.final_accounting():
-                        reported = self.control.report.reasons if self.control.report else ()
-                        self.save(paused=True, reasons=tuple(dict.fromkeys((*reported, *reasons))))
+                        if restored or self._running_committed():
+                            reported = self.control.report.reasons if self.control.report else ()
+                            reasons = timeout.reasons if timeout else ()
+                            self.save(paused=True, reasons=tuple(dict.fromkeys((*reported, *reasons))))
                 except (BudgetExpired, OSError, ValueError):
                     self.control.cleanup = "blocked"
                     if timeout is None:
@@ -387,7 +414,18 @@ def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any
     if chunk is not None:
         _require(isinstance(chunk, dict) and isinstance(chunk.get("content"), str))
         _require(type(data.get("host_completed")) is bool and type(data.get("delivered", False)) is bool)
-        if cursor is None:
+        if cursor is not None:
+            length = len(chunk["content"].encode("utf-8"))
+            _require(chunk.get("resource_id") == cursor["arguments"]["resource_id"]
+                     and type(chunk.get("eof")) is bool and type(chunk.get("next_offset")) is int
+                     and chunk["next_offset"] == cursor["offset"] + length
+                     and length <= cursor["limit"] and (length or chunk["eof"]))
+            if data.get("schema") and data.get("delivered"):
+                _require(data["host_completed"] and "delivered_utc" in data)
+                echo = runner._review_json(data["text"])
+                _require(echo.get("delivery_id") == data["call_id"] and all(
+                    echo.get(name) == chunk[name] for name in ("status", "resource_id", "content", "eof")))
+        else:
             _require(chunk["session_id"] == sid and chunk["context_id"] == session["context_id"])
             resource = chunk["resource_id"]
             content = chunk["content"].encode("utf-8")
@@ -410,5 +448,5 @@ def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any
                 prefix.decode("utf-8")
                 expected.update(next_offset=end, chunk_sha256=hashlib.sha256(prefix).hexdigest(), eof=False)
             _require((offset == chunk["offset"] and pending == expected)
-                     or (offset >= chunk["next_offset"] and pending is None))
+                     or offset >= chunk["next_offset"])
     return data

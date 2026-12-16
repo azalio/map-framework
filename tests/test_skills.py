@@ -4219,6 +4219,8 @@ class TestMapReviewSharedSourceCodexRender:
         driver = ".map/scripts/codex_review_runner.py"
         help_text = subprocess.check_output([sys.executable, driver, "--help"], cwd=root, text=True)
         reference = (skill / "review-reference.md").read_text()
+        guidance = (skill / "SKILL.md").read_text()
+        assert "capability verification fails" in guidance and "isolated reader" in guidance
         for page in ("SKILL.md", "adversarial-reference.md"):
             text = (skill / page).read_text()
             assert driver in text

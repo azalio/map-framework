@@ -311,3 +311,40 @@ def test_advisory_inactivity_does_not_request_required_resume(repo, monkeypatch)
     assert report["collection_status"] == "complete"
     assert report["status"] == "collected" and not report["resumable"]
     assert report["reasons"] == [] and "verdict" in report["recovery"]
+
+
+def test_cleanup_consumes_last_overall_balance(repo, monkeypatch):
+    admit()
+
+    class Slow(transport.SimulatedHost):
+        def turn(self, message):
+            with self.budget.host_work("validation"):
+                advance(self.budget, 65)
+
+        def close(self):
+            clock = self.budget.clock
+            self.budget.clock = lambda: clock() + 10
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Slow)
+    stopped = incomplete("host", host_timeout=60, overall_timeout=70)
+    assert stopped["remaining"]["overall"] == 0
+    assert "--host-timeout" in stopped["recovery"] and "--overall-timeout" in stopped["recovery"]
+
+
+def test_progress_pipe_drops_whole_records_under_backpressure(monkeypatch):
+    import os
+
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as source, os.fdopen(write, "wb") as target:
+        monkeypatch.setattr(sys, "stdout", target)
+        limit = os.fpathconf(write, "PC_PIPE_BUF")
+        oversized = {"status": "incomplete", "reviewers": ["monitor"] * (limit * 2)}
+        driver.progress.emit(oversized)
+        assert os.get_blocking(write)
+        for _ in range(512):
+            driver.progress.emit({"status": "progress", "completed": 2})
+        driver.progress.emit(oversized)
+        target.close()
+        lines = source.read().splitlines(keepends=True)
+        assert lines and json.loads(lines[0])["status"] == "incomplete"
+        assert all(len(line) <= limit and line.endswith(b"\n") and json.loads(line)["status"] for line in lines)

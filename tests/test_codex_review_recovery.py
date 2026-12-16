@@ -296,7 +296,8 @@ def test_missing_thread_replays_delivery_then_uses_remaining_review(admitted, mo
     assert runner._review_capability_verified(row(), ROOT)
 
 
-def test_restart_inside_optional_unicode_page_and_ignore_overlapping_replay(repo, monkeypatch):
+@pytest.mark.parametrize("cut", ["after", "intact", "unconfirmed"])
+def test_restart_inside_optional_unicode_page_and_ignore_overlapping_replay(repo, monkeypatch, cut):
     source = "é" * 54000 + "\nsecond\nthird\n"
     (repo / "dependency.py").write_text(source)
     transport.scope_tests.git("commit", "-qam", "unchanged Unicode dependency")
@@ -312,12 +313,27 @@ def test_restart_inside_optional_unicode_page_and_ignore_overlapping_replay(repo
             if not pages:
                 super().turn(message)
                 assert page(self, "finalize")["status"] == "context_ready"
+                spend(self, 15)
+                if cut != "after":
+                    response = self.on_tool({"arguments": {"resource_id": "repo:dependency.py",
+                                                            "start_line": 1, "end_line": 3}, "callId": "one"})
+                    pages.append(json.loads(response["contentItems"][0]["text"])["content"])
+                    if cut == "intact":
+                        delivery = self.on_event.__self__
+                        delivery._record_lookup = Mock(side_effect=host.HostError("pause during lookup"))
+                        transport.complete_result(delivery, response, "one")
+                    raise host.HostError("pause during lookup")
                 part = page(self, "one", resource_id="repo:dependency.py", start_line=1, end_line=3)
                 assert not part["eof"]
                 pages.append(part["content"])
                 spend(self, 15)
                 raise host.HostError("pause during lookup")
             assert self.budget.job.phase == "review" and self.budget.job.review >= 15
+            if cut == "unconfirmed":
+                assert self.budget.job.inactivity >= 15
+                assert page(self, "retry")["content"] == pages[0]
+            elif cut == "intact":
+                assert self.budget.job.inactivity < 15
             rest = page(self, "two")
             assert rest["eof"] and pages[0] + rest["content"] == source
             spend(self, 3)
@@ -408,7 +424,9 @@ def test_rejected_capture_does_not_change_previous_report(admitted):
     prior = row()["receipts"][JOB]
     path = ROOT / prior["artifact"]
     before = path.read_bytes()
-    replacement = json.dumps({**json.loads(before), "summary": "New review"})
+    candidate = json.loads(before)
+    candidate["receipt"]["check_evidence"] = ["unpublished-check"]
+    replacement = json.dumps({**candidate, "summary": "New review"})
     guard = runner._review_publish_guard.set(Mock(side_effect=driver.BudgetExpired(("review",))))
     try:
         with pytest.raises(driver.BudgetExpired):
@@ -417,6 +435,26 @@ def test_rejected_capture_does_not_change_previous_report(admitted):
         runner._review_publish_guard.reset(guard)
     assert row()["receipts"][JOB] == prior and path.read_bytes() == before
     assert driver.run("feature")["reviewers"][0]["reused"]
+    verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert verdict["code_approval"]["approved"], verdict.get("verdict_basis")
+    (ROOT / "review-agent-monitor.recheck.json").unlink()
+    assert runner.write_review_verdict_ledger(current_run=True, branch="feature")["status"] == "success"
+
+
+def test_recheck_archived_on_next_admission(admitted):
+    assert driver.run("feature")["status"] == "success"
+    original = ROOT / row()["receipts"][JOB]["artifact"]
+    runner.capture_review_output("monitor", original.read_text(), "resume", branch="feature")
+    path = ROOT / row()["receipts"][JOB]["artifact"]
+    assert path.name.endswith(".recheck.json")
+    evidence = path.read_bytes()
+    assert runner.abandon_review_round("resume", "new work", branch="feature")["status"] == "success"
+    result = runner.begin_review_run(branch="feature", provider="codex", mode="lightweight", round_id="next")
+    assert result["status"] == "success", result
+    assert path.name in result["archived_inputs"]
+    path.write_text("new capture")
+    prior = runner._read_review_ledger(ROOT)["convergence"]["rounds"][0]
+    assert (ROOT / prior["receipts"][JOB]["artifact"]).read_bytes() == evidence
 
 
 def test_ambiguous_ledger_rejected_by_all_readers(admitted):
@@ -488,6 +526,8 @@ def test_acknowledged_revision_lookup_is_replay(admitted, monkeypatch):
             report = super().turn(message)
             page(self, "finish")
             spend(self, 15)
+            assert page(self, "diff", resource_id="diff", start_line=1, end_line=1)["content"]
+            assert self.budget.job.inactivity >= 15
             assert "value = 2" in page(self, "same", resource_id="current:first.py")["content"]
             assert self.budget.job.inactivity >= 15
             page(self, "line", resource_id="current:first.py", start_line=1, end_line=1)
@@ -500,7 +540,11 @@ def test_acknowledged_revision_lookup_is_replay(admitted, monkeypatch):
 
 def test_acknowledged_windows_leave_unseen_lines_eligible(repo, monkeypatch):
     from tests.test_review_windowed_sources import BIG, seed_big, sparse_edit
-    seed_big(sparse_edit)
+    def with_separator(lines):
+        lines[0] = "prefix\u2028" + lines[0]
+        return sparse_edit(lines)
+
+    seed_big(with_separator)
     assert runner.begin_review_run(branch="feature", provider="codex", mode="lightweight",
                                    round_id="resume", base_ref="main")["status"] == "success"
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
@@ -512,8 +556,17 @@ def test_acknowledged_windows_leave_unseen_lines_eligible(repo, monkeypatch):
             spend(self, 15)
             seen = page(self, "seen", resource_id="current:" + BIG, start_line=101, end_line=101)
             assert "CHANGED" in seen["content"] and self.budget.job.inactivity >= 15
-            unseen = page(self, "unseen", resource_id="current:" + BIG, start_line=800, end_line=800)
-            assert "step_00799" in unseen["content"] and self.budget.job.inactivity < 15
+            current = row()
+            session = current["context_sessions"][current["context_active"][JOB]]
+            metadata = next(meta for meta in session["available"].values() if meta.get("path") == BIG)
+            window = json.loads(runner._review_context_read(ROOT, metadata))
+            hunk = next(item for item in window["hunks"] if "CHANGED" in item["current"])
+            first = hunk["current_start"] - 1  # U+2028 precedes the hunk but is not LF.
+            last = first + len(hunk["current"].splitlines()) - 1
+            page(self, "edge", resource_id="current:" + BIG, start_line=first, end_line=first)
+            assert self.budget.job.inactivity >= 15
+            page(self, "unseen", resource_id="current:" + BIG, start_line=last + 1, end_line=last + 1)
+            assert self.budget.job.inactivity < 15
             return report
 
     monkeypatch.setattr(Windows, "interrupt_once", False)
@@ -537,3 +590,107 @@ def test_recovery_after_seal_before_publish(paused, monkeypatch):
         driver.run("feature")
     assert driver.run("feature", overall_timeout=7300, extend_reason="reconcile")["status"] == "success"
     assert saved()["overall"] >= 7200
+
+
+def test_resume_committed_ack_with_next_chunk_pending(admitted, monkeypatch):
+    ack = runner.ack_review_context
+
+    def stop_after_ack(*args, **kwargs):
+        ack(*args, **kwargs)
+        raise host.HostError("after ACK")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "ack_review_context", stop_after_ack)
+        with pytest.raises(host.HostError, match="after ACK"):
+            driver.run("feature")
+
+    def stop_before_journal(delivery):
+        assert delivery.budget.job.inactivity < 15
+        spend(delivery, 15)
+        raise host.HostError("before journal")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(driver.Delivery, "_journal", stop_before_journal)
+        with pytest.raises(host.HostError, match="before journal"):
+            driver.run("feature")
+    current = row()
+    pending = current["context_sessions"][current["context_active"][JOB]]["pending"]
+    assert pending
+
+    class Resume(admitted):
+        def turn(self, message):
+            assert self.budget.job.inactivity >= 15
+            assert self.on_event.__self__.state["pending_chunk"] == pending
+            return super().turn(message)
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Resume)
+    assert driver.run("feature")["status"] == "success"
+
+
+@pytest.mark.parametrize("cut", ["seal", "exit"])
+def test_timeout_after_restore_commit_pauses_generation(paused, monkeypatch, cut):
+    write = runner._write_json_file
+    begin = driver.checkpoint.Account.begin
+    prior = saved()
+
+    def after_write(path, data):
+        write(path, data)
+        if path.name == "generation.json" and cut == "seal":
+            fault.setattr(runner, "_write_json_file", write)
+            raise driver.BudgetExpired(("host",))
+
+    def after_begin(account, *args, **kwargs):
+        begin(account, *args, **kwargs)
+        raise driver.BudgetExpired(("host",))
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_json_file", after_write)
+        fault.setattr(driver.checkpoint.Account, "begin", after_begin)
+        with pytest.raises(driver.BudgetExpired):
+            driver.run("feature")
+    assert saved()["generation"] != prior["generation"]
+    assert saved()["status"] == "paused" and saved()["reasons"] == ["host"]
+    assert driver.run("feature", host_timeout=120, extend_reason="restore")["status"] == "success"
+
+
+def test_uncertain_replacement_floors_sealed_phase(paused, monkeypatch):
+    class Replacement(paused):
+        def start(self, thread_id=""):
+            if thread_id:
+                raise host.MissingThread("thread missing")
+            return "next"
+
+        def probe(self, context_id):
+            return {**super().probe(context_id), "thread_id": "next"}
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Replacement)
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_record_codex_host_capability", Mock(side_effect=host.HostError("cut")))
+        with pytest.raises(host.HostError, match="cut"):
+            driver.run("feature")
+    data = saved()
+    data.pop("checksum")
+    data.update(status="running", owner=1234, active=JOB)
+    data["jobs"][JOB]["phase"] = "review"
+    data["checksum"] = driver.checkpoint._digest(data)
+    seal = ROOT / "review-context-delivery" / data["account"] / "generation.json"
+    seal.write_text(json.dumps({key: data[key] for key in ("generation", "checksum")}))
+    BUDGET.write_text(json.dumps(data))
+    options = {"overall_timeout": 7800, "inactivity_timeout": 180, "extend_reason": "reconcile"}
+    with pytest.raises(host.HostError, match="overall, review, inactivity"):
+        driver.run("feature", **options, delivery_timeout=1200)
+    assert driver.run("feature", **options, review_timeout=1200)["status"] == "success"
+    assert saved()["jobs"][JOB]["review"] >= 900
+
+
+def test_restore_rearms_host_timer_for_saved_spend(paused):
+    import signal
+
+    budget = driver.Budget(driver.Limits())
+    previous = saved()
+    previous["overall"] = previous["limits"]["overall"] - 10
+    with driver.supervisor.supervising(budget, ROOT, -1) as control:
+        account = driver.checkpoint.Account(control, "feature")
+        with driver.supervisor.work(budget, "restore"):
+            account._restore(previous, {}, None)
+            assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 10

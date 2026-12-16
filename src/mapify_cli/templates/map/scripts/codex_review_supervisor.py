@@ -6,6 +6,7 @@ EOF means the worker disappeared. Never recover a group from a persisted PID.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import queue
@@ -16,7 +17,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,14 @@ from codex_review_budget import Budget, BudgetExpired
 from review_check_supervisor import _live_group, _write
 
 CLEANUP_SECONDS = 5.0
+START_FAILED = 2
+START_RETRY = 3
+
+
+def temporary_process_error(exc: Exception) -> bool:
+    return isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
+
+
 _ACTIVE: ContextVar[Driver | None] = ContextVar("codex_review_driver", default=None)
 
 
@@ -70,11 +79,17 @@ class Driver:
                 "phase": job.phase if job else None, "overall": budget.overall,
                 "phase_elapsed": getattr(job, job.phase) if job else None}
 
-    def watch(self, legacy: float | None = None) -> float:
+    def watch(self, legacy: float | None = None, rearm: Callable[[float], None] | None = None) -> float:
         deadline, reasons = self.budget.deadline(legacy)
+        if rearm:
+            rearm(deadline)
         if self.reader is not None:
-            self.reader.update({"deadline": deadline, "reasons": reasons, "turn": self.turn,
-                                "snapshot": self.snapshot()})
+            # Publication itself can block on a full control socket. Use the
+            # new deadline even when this is the first write of an operation.
+            with nullcontext() if rearm else _timer(deadline, legacy):
+                self.reader.update({"deadline": deadline, "reasons": reasons, "turn": self.turn,
+                                    "snapshot": self.snapshot()})
+                self.budget.check(legacy)
         return deadline
 
 
@@ -135,7 +150,10 @@ def work(budget: Budget | None, name: str, legacy: float | None = None) -> Itera
         with _timer(finish, legacy) as rearm:
             # Finalization can switch phase while the ACK callback still owns
             # this operation. Keep its original host and legacy deadlines.
-            budget.refresh_deadline = lambda: rearm(driver.watch(legacy))
+            def refresh() -> None:
+                driver.watch(legacy, rearm)
+
+            budget.refresh_deadline = refresh
             try:
                 yield
                 budget.check(legacy)
@@ -225,7 +243,7 @@ class Reader:
     def update(self, message: dict[str, Any]) -> None:
         if not self.stopped:
             try:
-                self.control.sendall((json.dumps(message) + "\n").encode())
+                self.control.sendall((json.dumps({**message, "sent": time.monotonic()}) + "\n").encode())
             except OSError as exc:
                 self.driver.budget.check()
                 raise ValueError("Lost the Codex review process owner") from exc
@@ -247,17 +265,20 @@ class Reader:
         limit = driver.cleanup_deadline() if reasons else time.monotonic() + CLEANUP_SECONDS
         if not self.stopped:
             with suppress(OSError):
-                self.control.sendall((json.dumps({"stop": True, "reasons": reasons}) + "\n").encode())
+                stop = {"stop": True, "reasons": reasons, "sent": time.monotonic()}
+                self.control.sendall((json.dumps(stop) + "\n").encode())
         self.stopped = True
         self.control.close()
         try:
             status = self.wait(driver.cleanup_wait() if reasons else max(0, limit - time.monotonic()))
         except subprocess.TimeoutExpired:
             status = -1
-        if status in (0, 2):
+        if status in (0, START_FAILED, START_RETRY):
             driver.reader = None
             driver.cleanup = "complete"
-            if status == 2 and not reasons:
+            if status == START_RETRY and not reasons:
+                raise BlockingIOError(errno.EAGAIN, "Codex reader launch temporarily unavailable")
+            if status == START_FAILED and not reasons:
                 raise ValueError("Codex reader startup failed. Check process inspection and the native executable")
         else:
             driver.cleanup = "blocked"
@@ -288,24 +309,42 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
     reasons = ["interrupted"]
     try:
         buffer = b""
+        deadline = time.monotonic() + CLEANUP_SECONDS
+        drained = False
         while True:
-            left = state.get("deadline", time.monotonic() + CLEANUP_SECONDS) - time.monotonic()
-            if left <= 0:
-                reasons = state["reasons"]
-                break
+            # Process complete frames before consulting the old timer. At
+            # expiry permit one nonblocking read of already queued bytes.
             if b"\n" not in buffer:
-                control.settimeout(min(left, 1e8))
-                data = control.recv(65536)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    if drained:
+                        reasons = state.get("reasons", reasons)
+                        break
+                    drained = True
+                control.settimeout(max(0, min(left, 1e8)))
+                try:
+                    data = control.recv(65536)
+                except TimeoutError:
+                    continue
+                except BlockingIOError:
+                    reasons = state.get("reasons", reasons)
+                    break
                 if not data:
                     break
                 buffer += data
                 continue
             line, buffer = buffer.split(b"\n", 1)
             update = json.loads(line)
+            if state and update.get("sent", time.monotonic()) > deadline:
+                reasons = state["reasons"]
+                break
             if update.get("stop"):
                 reasons = update.get("reasons", [])
                 break
             state = update
+            deadline = state["deadline"]
+            if deadline > time.monotonic():
+                drained = False
             if child is None:
                 if time.monotonic() >= state["deadline"]:
                     reasons = state["reasons"]
@@ -313,12 +352,10 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
                 child = subprocess.Popen(argv, start_new_session=True)
                 os.close(0)
                 os.close(1)
-    except TimeoutError:
-        reasons = state.get("reasons", reasons)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         if child is None:
             reasons = ["startup"]
-            raise SystemExit(2) from None
+            raise SystemExit(START_RETRY if temporary_process_error(exc) else START_FAILED) from None
     finally:
         if child is not None:
             _cleanup(path, child, writer, state, reasons)
@@ -339,13 +376,12 @@ def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,
     with suppress(RuntimeError):
         thread.start()  # If resources are exhausted, prioritize terminating owned work.
     pending = _pending(state.get("snapshot", {}), reasons or ["cleanup"])
-    if reasons:
-        updates.put(pending)
-        if state.get("turn"):
-            message = {"id": -1, "method": "turn/interrupt", "params": state["turn"]}
-            with suppress(OSError):
-                writer.send((json.dumps(message) + "\n").encode(), socket.MSG_DONTWAIT)
-                time.sleep(.1)
+    updates.put(pending)
+    if reasons and state.get("turn"):
+        message = {"id": -1, "method": "turn/interrupt", "params": state["turn"]}
+        with suppress(OSError):
+            writer.send((json.dumps(message) + "\n").encode(), socket.MSG_DONTWAIT)
+            time.sleep(.1)
     # Keep the group leader unreaped until inspection proves no live members.
     # After the caller's single cleanup allowance expires, continue owning it.
     blocked = False
@@ -365,8 +401,8 @@ def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,
                 updates.put({**pending, "cleanup": "blocked"})
         time.sleep(.05)
     child.wait()
-    if reasons or blocked:
-        updates.put({**pending, "cleanup": "complete"})
+    # Even the first inspection can outlast the caller's cleanup allowance.
+    updates.put({**pending, "cleanup": "complete"})
     updates.put(None)
     if thread.ident is None:
         publish()
@@ -383,15 +419,25 @@ def catalog(driver: Driver, argv: list[str], cwd: Path) -> bytes:
         try:
             contents = reader.stdout.read()
             driver.budget.check()
-            return contents
+            outcome, _, payload = contents.partition(b"\n")
+            if outcome == b"retry":
+                raise BlockingIOError(errno.EAGAIN, "Codex catalog launch temporarily unavailable")
+            if outcome != b"ok":
+                raise ValueError("Codex catalog command failed")
+            return payload
         finally:
             reader.close(sys.exc_info()[1])
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "catalog":
-        result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
-        sys.stdout.buffer.write(result.stdout)
+        try:
+            result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        except OSError as exc:
+            if temporary_process_error(exc):
+                sys.stdout.buffer.write(b"retry\n")
+            raise SystemExit(1) from None
+        sys.stdout.buffer.write(b"ok\n" + result.stdout)
         raise SystemExit(0)
     _own(Path(sys.argv[1]), socket.socket(fileno=int(sys.argv[2])),
          socket.socket(fileno=int(sys.argv[3])), sys.argv[5:])

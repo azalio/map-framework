@@ -6,7 +6,6 @@ client. The sole dynamic tool is serviced by the runner from immutable resources
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -16,9 +15,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -187,10 +187,6 @@ def verify_probe(events: list[dict[str, Any]], script: str, nonce: str, canary: 
             "probe_sha256": hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()}
 
 
-def _temporary_process_error(exc: Exception) -> bool:
-    return isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
-
-
 @contextmanager
 def _wait_deadline(host: CodexReviewHost, scope: str) -> Iterator[Callable[[], float]]:
     """Keep the per-RPC/turn cutoff fixed only for startup and legacy clients."""
@@ -244,10 +240,7 @@ class CodexReviewHost:
                 self._launch(executable, timeout, isolated)
             self._initialize()
         except BaseException:
-            if hasattr(self, "selector"):
-                self.close()
-            elif driver and driver.reader:
-                driver.reader.close(sys.exc_info()[1])
+            self.close()
             raise
 
     def _launch(self, executable: str, timeout: float, isolated: bool) -> None:
@@ -259,8 +252,8 @@ class CodexReviewHost:
         self.timeout = timeout
         self.started_at = time.monotonic()
         self.turn_started_at: float | None = None
-        self.temporary = tempfile.TemporaryDirectory(prefix="map-codex-reader-")
-        self.root = Path(self.temporary.name)
+        # Explicit lifetime: a detached reader can outlive this host object.
+        self.root = Path(tempfile.mkdtemp(prefix="map-codex-reader-"))
         flags = [*(f"features.{name}=false" for name in DISABLED_FEATURES),
                  "agents.enabled=false", 'web_search="disabled"', "plugins._default.enabled=false",
                  "project_doc_max_bytes=0", *(f"hooks.{name}=[]" for name in HOOK_EVENTS)]
@@ -283,8 +276,7 @@ class CodexReviewHost:
                 catalog_path.write_text(json.dumps(models))
                 flags.append("model_catalog_json=" + json.dumps(str(catalog_path)))
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-                self.temporary.cleanup()
-                if isinstance(exc, subprocess.TimeoutExpired) or _temporary_process_error(exc):
+                if isinstance(exc, subprocess.TimeoutExpired) or supervisor.temporary_process_error(exc):
                     raise TransportInterrupted("Codex model catalog is temporarily unavailable") from exc
                 raise UnverifiedReader("Codex could not start an isolated reader catalog") from exc
         self.stderr = (self.root / "stderr.log").open("wb")
@@ -296,9 +288,7 @@ class CodexReviewHost:
                             subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              stderr=self.stderr))
         except (OSError, subprocess.TimeoutExpired) as exc:
-            self.stderr.close()
-            self.temporary.cleanup()
-            if isinstance(exc, subprocess.TimeoutExpired) or _temporary_process_error(exc):
+            if isinstance(exc, subprocess.TimeoutExpired) or supervisor.temporary_process_error(exc):
                 raise TransportInterrupted("Codex app-server is temporarily unavailable") from exc
             raise HostError(f"Codex app-server could not start: {exc}") from exc
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -335,23 +325,43 @@ class CodexReviewHost:
         return round(max(0.0, time.monotonic() - self.started_at), 3)
 
     def close(self) -> None:
-        if isinstance(self.process, supervisor.Reader):
-            self.process.close(sys.exc_info()[1])
-        elif self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+        driver = supervisor.current()
+        process = getattr(self, "process", None) or (driver and driver.reader)
         try:
-            self.stdin.close()
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # The disconnected child already closed its end.
-        self.stdout.close()
-        self.stderr.close()
-        self.selector.close()
-        self.temporary.cleanup()
+            if isinstance(process, supervisor.Reader):
+                try:
+                    if process.driver.cleanup != "blocked":
+                        process.close(sys.exc_info()[1])
+                except BlockingIOError as exc:
+                    raise TransportInterrupted("Codex app-server is temporarily unavailable") from exc
+            elif process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        finally:
+            # Release local descriptors even on a partial launch or blocked
+            # cleanup. The owner has its own descriptors and driver lease.
+            for name in ("stdin", "stdout", "stderr", "selector"):
+                handle = getattr(self, name, None)
+                if handle is None and name in ("stdin", "stdout"):
+                    handle = getattr(process, name, None)
+                if handle is not None:
+                    with suppress(OSError):
+                        handle.close()
+            if hasattr(self, "root"):
+                root = self.root
+                if isinstance(process, supervisor.Reader) and process.driver.reader is process:
+                    def retire() -> None:
+                        if process.owner.wait() == 0:
+                            shutil.rmtree(root, ignore_errors=True)
+
+                    with suppress(RuntimeError):
+                        threading.Thread(target=retire, daemon=True).start()
+                else:
+                    shutil.rmtree(root, ignore_errors=True)
 
     def send(self, message: dict[str, Any]) -> None:
         with supervisor.work(getattr(self, "budget", None), "write", getattr(self, "legacy_deadline", None)):

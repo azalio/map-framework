@@ -9154,10 +9154,10 @@ def _apply_verdict_table(active_findings: list[dict[str, Any]]) -> tuple[str, st
 REVIEW_RUN_SCHEMA = "review_run.v1"
 ADVERSARIAL_AGGREGATE_SCHEMA = "adversarial_aggregate.v1"
 REVIEW_INPUT_NAMES = (
-    *(f"review-agent-{role}.json" for role in (
+    *(f"review-agent-{role}{suffix}.json" for role in (
         "monitor", "predictor", "evaluator", "adversarial", "user_experience", "maintainer",
         "blind", "edge_case", "acceptance", "security",
-    )),
+    ) for suffix in ("", ".recheck")),
     *(f"adversarial-{role}.json" for role in (
         "blind", "edge", "acceptance", "user-experience", "maintainer", "security",
     )),
@@ -13853,11 +13853,14 @@ def _complete_review_round(
         raise ValueError("Current review round is not admitted")
     if "aborted_at" in row:
         raise ValueError("Abandoned review round cannot be finalized")
-    files = sorted([*(path for path in directory.rglob("review-agent-*.json")
-                      if "review-input-archive" not in path.parts)])
-    shard_root = directory / "review-shards" / str(run.get("round_id", "")).encode().hex()
-    # Intent: only this round's shard captures belong to its digest; earlier rounds' files are history.
-    shard_files = sorted(shard_root.rglob("shard-*.json")) if shard_root.is_dir() else []
+    # Only the ledger publishes captures. A failed recheck or interrupted
+    # retirement can leave either filename on disk beside the accepted one.
+    def captures(receipts: Iterable[dict[str, Any]]) -> list[Path]:
+        paths = {directory / entry["artifact"] for entry in receipts if entry.get("artifact")}
+        return sorted(path for path in paths if path.is_file())
+
+    files = captures(row.get("receipts", {}).values())
+    shard_files = captures(entry for group in row.get("shard_receipts", {}).values() for entry in group.values())
     digest = hashlib.sha256(json.dumps(
         [(str(path.relative_to(directory)), path.read_text(encoding="utf-8")) for path in [*files, *shard_files]],
         sort_keys=True,

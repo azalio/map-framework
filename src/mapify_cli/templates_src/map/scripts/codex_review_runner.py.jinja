@@ -103,6 +103,11 @@ class Delivery:
                 saved = checkpoint.read_journal(self.pending_file, session, state["session_id"])
         self.read_cursor: dict[str, Any] | None = saved.get("read")
         self.read_ranges: dict[str, list[list[list[int]]]] = saved.get("read_ranges", {})
+        if (self.read_cursor and saved.get("schema") == "codex_delivery.v1"
+                and saved.get("delivered") and saved.get("chunk")):
+            # The outer echo committed before the cursor write. Reconstruct the
+            # same range and cursor in memory until the next journal replaces it.
+            self._advance_lookup(saved["chunk"], saved["delivered_utc"])
         self.transfers = 0
         self.resize_pending = False
         self.finalization_token = ""
@@ -223,11 +228,16 @@ class Delivery:
     def _seed_lookup(self, resource: str) -> None:
         """Map acknowledged source records to the coordinates used by optional reads."""
         side, _, path = resource.partition(":")
-        if side not in ("base", "current"):
-            return
         root = self.directory.parents[1]
         row = runner._read_review_ledger(root)["convergence"]["rounds"][-1]
         session = runner._review_delivery_session(row, self.state["session_id"], self.state["agent_id"])
+        if side not in ("base", "current"):
+            offset = session["offsets"].get(resource, 0)
+            if offset and resource in session["required"]:
+                raw = runner._review_context_read(root, session["required"][resource])
+                end = self._end_position([1, 0], raw[:offset].decode("utf-8"))
+                self._merge_range(resource, [1, 0], end)
+            return
         for name, metadata in session["available"].items():
             if not name.startswith("source_") or metadata.get("path") != path:
                 continue
@@ -237,11 +247,18 @@ class Delivery:
                 return
             source = json.loads(runner._review_context_read(root, metadata))
             if source.get("windowed"):
+                # Hunk numbers count splitlines() separators. The lookup API
+                # counts only LF, so translate through the frozen full side.
+                full = json.loads(runner._review_context_read(root, row["context_lazy"][resource]))
+                lines = full["content"].splitlines(keepends=True)
+                previous, position = 0, [1, 0]
                 for hunk in source["hunks"]:
-                    lines = hunk[side].splitlines()
-                    if lines:
-                        start = hunk[side + "_start"]
-                        self._merge_range(resource, [start, 0], [start + len(lines), 0])
+                    first = hunk[side + "_start"] - 1
+                    last = first + len(hunk[side].splitlines())
+                    start = self._end_position(position, "".join(lines[previous:first]))
+                    position = self._end_position(start, "".join(lines[first:last]))
+                    previous = last
+                    self._merge_range(resource, start, position)
             else:
                 self._merge_range(resource, [1, 0], self._end_position([1, 0], source[side + "_content"]))
             return
@@ -251,6 +268,19 @@ class Delivery:
         content = text.encode("utf-8")
         lines = content.count(b"\n")
         return [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
+
+    def _advance_lookup(self, chunk: dict[str, Any], delivered: float) -> None:
+        read = self.read_cursor
+        assert read is not None
+        advanced = self._record_lookup(read, chunk)
+        self.read_cursor = None if chunk["eof"] else {**read, "offset": chunk["next_offset"]}
+        if advanced and self.budget is not None and self.budget.job:
+            job = self.budget.job
+            # The digest identifies this exact echo across repeated restarts.
+            if not job.journal_sha256 or job.credited_ack != job.journal_sha256:
+                self.budget.progress()
+                job.last_progress_utc = delivered
+                job.credited_ack = job.journal_sha256
 
     def _record_lookup(self, read: dict[str, Any], chunk: dict[str, Any]) -> bool:
         """Merge intact pages in source coordinates, independent of the requested window."""
@@ -327,8 +357,7 @@ class Delivery:
             return
         chunk = self.pending["chunk"]
         if self.read_cursor is not None:
-            advanced = self._record_lookup(self.read_cursor, chunk)
-            self.read_cursor = None if chunk["eof"] else {**self.read_cursor, "offset": chunk["next_offset"]}
+            self._advance_lookup(chunk, self.pending["delivered_utc"])
         else:
             before = self.state
             self.state = require_success(runner.ack_review_context(self.state["session_id"], self.state["agent_id"],
@@ -340,10 +369,10 @@ class Delivery:
             control = supervisor.current()
             if advanced and control and control.report and control.budget.key:
                 control.report.acknowledge(control.budget.key, chunk["next_offset"] - chunk["offset"])
-        if advanced and self.budget is not None:
-            self.budget.progress()
-            if "read" not in self.pending and self.budget.job:
-                self.budget.job.credited_ack = checkpoint._digest(runner._review_chunk_key(chunk))
+            if advanced and self.budget is not None:
+                self.budget.progress()
+                if self.budget.job:
+                    self.budget.job.credited_ack = checkpoint._digest(runner._review_chunk_key(chunk))
         self.pending = None
         if self.read_cursor is None and not self.read_ranges:
             self.pending_file.unlink(missing_ok=True)

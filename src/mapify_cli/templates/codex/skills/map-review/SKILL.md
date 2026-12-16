@@ -348,7 +348,10 @@ python3 .map/scripts/codex_review_runner.py --review-preferences "[paste Review 
 ```
 
 Poll the running process. The driver reconnects after a transport interruption.
-Only confirmed thread loss calls for a freshly probed reader to reread its portion.
+Reuse the saved reader when resume and verification succeed. If Codex confirms
+thread loss, the driver probes a replacement. If capability verification fails,
+it can try a fresh isolated reader. Each replacement must pass its own probe
+and reread its portion.
 On timeout keep the same admitted round pending. Check the latest driver output
 and `.map/<branch>/codex-review-progress.json` for the matching round and generation.
 Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)

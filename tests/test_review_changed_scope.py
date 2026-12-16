@@ -1794,5 +1794,12 @@ def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_m
     assert result["status"] == "success" and result["merged"]
     assert all(not path.exists() for path in paths)
     assert all((directory / witness["artifact"]).is_file() for witness in witnesses())
+    # Simulate interruption between committing the ledger and retiring old files.
+    for path, data in zip(paths, content, strict=True):
+        path.write_bytes(data)
     verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
     assert verdict["completeness"]["status"] == "COMPLETE", verdict
+    for path in paths:
+        path.unlink()
+    replay = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert replay["completeness"]["status"] == "COMPLETE", replay

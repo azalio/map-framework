@@ -33,12 +33,27 @@ def emit(record: dict[str, Any]) -> None:
             sys.stdout.write(data)  # Embedded callers may supply a memory stream.
             return
         mode = os.fstat(fd).st_mode
+        payload = data.encode()
+        if stat.S_ISFIFO(mode):
+            limit = os.fpathconf(fd, "PC_PIPE_BUF")
+            if len(payload) > limit:
+                # A nonblocking pipe accepts a write of at most PIPE_BUF in
+                # full or refuses it. Keep the detailed summary on disk.
+                compact = {key: record[key] for key in (
+                    "status", "reason", "phase", "completed", "scheduled", "cleanup", "resumable",
+                    "round_id", "generation") if key in record}
+                if "reviewers" in record:
+                    compact["reviewer_count"] = len(record["reviewers"])
+                compact["summarized"] = True
+                payload = (json.dumps(compact) + "\n").encode()
+                if len(payload) > limit:
+                    return
         pipe = stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
         restore = pipe and os.get_blocking(fd)
         try:
             if restore:
                 os.set_blocking(fd, False)
-            os.write(fd, data.encode())
+            os.write(fd, payload)
         finally:
             if restore:
                 os.set_blocking(fd, True)
@@ -173,7 +188,10 @@ class Reporter:
         complete = bool(self.required) and self.required <= self.captures and error is None
         cleanup = self.driver.cleanup
         if self.reasons:
-            resumable, action = recovery(self.reasons, result["mode"], cleanup)
+            exhausted = self.reasons
+            if not current["remaining"]["overall"] and "overall" not in exhausted:
+                exhausted += ("overall",)
+            resumable, action = recovery(exhausted, result["mode"], cleanup)
             status, reason = "timeout", self.reasons[0]
             if self.required_refused or (error is not None and not isinstance(error, BudgetExpired)):
                 resumable = False
@@ -183,7 +201,7 @@ class Reporter:
                 # The driver may time out acquiring admission or the ledger lock,
                 # before a budget exists that can accept an extension.
                 resumable = False
-                flags = ", ".join(f"--{name}-timeout" for name in self.reasons)
+                flags = ", ".join(f"--{name}-timeout" for name in exhausted)
                 action = ("Verify admission and restore ledger access. If no budget was established, "
                           "start with the same inputs and a larger " + flags + ".")
         elif complete:
