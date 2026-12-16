@@ -4235,7 +4235,7 @@ class TestMapReviewSharedSourceCodexRender:
                        for line in reference.splitlines()), flag
         assert "non-resumable legacy" in (skill / "SKILL.md").read_text()
         for token in ("legacy", "codex-review-progress.json", "resumable", "cleanup", "abandon_review_round",
-                      "codex-review-supervisor.json", "round_id", "generation"):
+                      "codex-review-supervisor.json", "round_id", "generation", "owner_id"):
             assert token in reference.lower()
 
     def test_codex_frontmatter_drops_claude_only_keys(self) -> None:

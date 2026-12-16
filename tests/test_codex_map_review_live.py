@@ -67,9 +67,9 @@ def test_review_round_cli_restart_cap_and_rejected_admission_preserve_inputs(tmp
     _git(project_dir, "init", "-b", "main")
     script = project_dir / ".map/scripts/map_step_runner.py"
 
-    def call(*args):
+    def call(*args, payload=None):
         result = subprocess.run(
-            ["python3", str(script), *args, "--branch", "test"], cwd=project_dir,
+            ["python3", str(script), *args, "--branch", "test"], cwd=project_dir, input=payload,
             text=True, capture_output=True, check=False,
         )
         return result.returncode, json.loads(result.stdout)
@@ -81,8 +81,9 @@ def test_review_round_cli_restart_cap_and_rejected_admission_preserve_inputs(tmp
         assert code == 0, admitted
         payload = {"issues": [{"severity": "CRITICAL", "category": "correctness", "description": "loss",
                                "reach_evidence": "reproducer", "was_present_before_pr": False}]}
-        capture = workspace / "review-agent-monitor.json"
-        capture.write_text(json.dumps(payload))
+        code, published = call("capture_review_output", "--reviewer", "monitor", "--round-id", str(number),
+                               payload=json.dumps(with_paraphrase(payload)))
+        assert code == 0, published
         code, retry = call("begin_review_run", "--mode", "lightweight", "--round-id", str(number))
         assert code == 0 and retry["resumed"]
         code, completed = call("write_review_verdict_ledger", "--current-run", "--round-id", str(number))
@@ -367,6 +368,13 @@ def _adversarial_report(root: Path, findings: list[dict]) -> dict:
     return json.loads(output)
 
 
+def _publish_aggregate(root, report, ordering=""):
+    mode = json.loads((root / ".map" / BRANCH_DIR_NAME / "review-mode.json").read_text())
+    command = shlex.join(["python3", ".map/scripts/map_step_runner.py", "capture_review_output",
+                          "--reviewer", "adversarial", "--round-id", mode["round_id"], "--ordering", ordering])
+    _run_block(root, f"{command} <<'REPORT'\n{json.dumps(report)}\nREPORT")
+
+
 def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> None:
     branch_dir = root / ".map" / BRANCH_DIR_NAME
     branch_dir.mkdir(parents=True, exist_ok=True)
@@ -454,11 +462,9 @@ def test_current_review_closeout_does_not_consume_previous_run(
     if previous == "adversarial":
         _abandon_incomplete_review(project)
         _start_review(project, "--adversarial")
-        (branch_dir / "review-agent-adversarial.json").write_text(
-            json.dumps(_adversarial_report(project, [{
-                "severity": "critical", "category": "correctness", "claim": "Old bug",
-            }])), encoding="utf-8",
-        )
+        _publish_aggregate(project, _adversarial_report(project, [{
+            "severity": "critical", "category": "correctness", "claim": "Old bug",
+        }]))
         _run_block(project, ledger_block)
         _run_block(project, gate_block)
     prior = json.loads((branch_dir / "review-verdict-ledger.json").read_text())["computed_verdict"]
@@ -467,12 +473,8 @@ def test_current_review_closeout_does_not_consume_previous_run(
     _start_review(project, arguments, lightweight=current == "monitor")
     if current == "minor":
         report = _adversarial_report(project, minor)
-        directories = [branch_dir] if mode != "compare_orderings" else [
-            branch_dir / "review-collections" / label for label in ("default", "reverse")
-        ]
-        for directory in directories:
-            directory.mkdir(parents=True, exist_ok=True)
-            (directory / "review-agent-adversarial.json").write_text(json.dumps(report), encoding="utf-8")
+        for ordering in (("default", "reverse") if mode == "compare_orderings" else ("",)):
+            _publish_aggregate(project, report, ordering)
     else:
         envelopes = {"monitor": MONITOR_CLEAN} if current == "monitor" else {
             "predictor": PREDICTOR_LOW_RISK,

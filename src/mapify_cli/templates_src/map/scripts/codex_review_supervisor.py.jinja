@@ -10,12 +10,15 @@ import errno
 import json
 import os
 import queue
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -23,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from codex_review_budget import Job
     from codex_review_progress import Reporter
 
 from codex_review_budget import Budget, BudgetExpired
@@ -31,6 +35,9 @@ from review_check_supervisor import _live_group, _write
 CLEANUP_SECONDS = 5.0
 START_FAILED = 2
 START_RETRY = 3
+CONTROL_BUFFER = 65536
+# Bound the sender queue. Allow for kernel buffer scaling and framing overhead.
+EXPIRY_DRAIN_BYTES = 16 * CONTROL_BUFFER
 
 
 def temporary_process_error(exc: Exception) -> bool:
@@ -44,6 +51,8 @@ class Driver:
     def __init__(self, budget: Budget, directory: Path, lease: int):
         self.budget = budget
         self.checkpoint = directory.resolve() / "codex-review-supervisor.json"
+        self.owner_marker = self.checkpoint.with_name("codex-review-owner.json")
+        self.owner_id = ""
         self.lease = lease
         self.reader: Reader | None = None
         self.round_id = ""
@@ -53,6 +62,25 @@ class Driver:
         self.cleanup_until: float | None = None
         self.timeout: dict[str, Any] | None = None
         self.report: Reporter | None = None
+        self.pending_journal: tuple[Path, Job, str] | None = None
+
+    def verify_cleanup(self) -> None:
+        """Under the driver lease, fence restart on the last outstanding owner."""
+        import map_step_runner as runner
+
+        try:
+            expected = runner._review_json(self.owner_marker.read_text())
+        except FileNotFoundError:
+            return
+        try:
+            actual = runner._review_json(self.checkpoint.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError("Missing or invalid Codex reader cleanup confirmation") from exc
+        if (actual.get("cleanup") != "complete"
+                or any(not expected.get(key) or actual.get(key) != expected[key]
+                       for key in ("round_id", "generation", "owner_id"))):
+            raise ValueError("Previous Codex reader cleanup is not confirmed")
+        self.owner_marker.unlink()
 
     def cleanup_deadline(self) -> float:
         if self.cleanup_until is None:
@@ -74,7 +102,7 @@ class Driver:
         budget = self.budget
         job = budget.job
         return {**(self.report.frame() if self.report else {}),
-                "round_id": self.round_id, "generation": self.generation,
+                "round_id": self.round_id, "generation": self.generation, "owner_id": self.owner_id,
                 "job": budget.key, "operation": budget.operation,
                 "phase": job.phase if job else None, "overall": budget.overall,
                 "phase_elapsed": getattr(job, job.phase) if job else None}
@@ -106,7 +134,7 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
     try:
         yield driver
     except BudgetExpired as exc:
-        if driver.reader is not None:
+        if driver.reader is not None or driver.owner_marker.exists():
             driver.cleanup = "blocked"
         elif driver.timeout is None:
             # A local timeout before startup has no native work to reap.
@@ -218,12 +246,15 @@ def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Ite
 class Reader:
     """The driver owns these pipe ends. The detached owner alone signals the group."""
 
-    def __init__(self, driver: Driver, argv: list[str], cwd: Path, stderr: Any):
+    def __init__(self, driver: Driver, argv: list[str], cwd: Path, stderr: Any, *, temporary: bool = False):
         _live_group(-1)  # Check inspection under the startup timer before launching any reader.
         self.driver = driver
         self.stopped = False
         self.control, endpoint = socket.socketpair()
+        self.control.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CONTROL_BUFFER)
         self.control.settimeout(1)
+        driver.owner_id = uuid.uuid4().hex
+        identity = {"round_id": driver.round_id, "generation": driver.generation, "owner_id": driver.owner_id}
         incoming, outgoing = socket.socketpair()
         # Retain a read end in the owner so an interrupt reply can still be
         # written after driver death, before group quiescence is verified.
@@ -234,10 +265,14 @@ class Reader:
             fds = (endpoint.fileno(), outgoing.fileno(), driver.lease)
             self.owner = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), str(driver.checkpoint),
-                 *map(str, fds), *argv], cwd=cwd, pass_fds=(*fds, read_fd), start_new_session=True,
+                 *map(str, fds), json.dumps(identity), cwd.name if temporary else "", *argv],
+                cwd=cwd, pass_fds=(*fds, read_fd), start_new_session=True,
                 stdin=incoming.fileno(), stdout=output, stderr=stderr)
         driver.reader = self
         driver.turn = {}
+        # The owner cannot launch native work before the first control frame.
+        # Publish its identity independently of the asynchronous status writer.
+        _write(driver.owner_marker, identity)
         driver.watch()
 
     def update(self, message: dict[str, Any]) -> None:
@@ -276,6 +311,7 @@ class Reader:
         if status in (0, START_FAILED, START_RETRY):
             driver.reader = None
             driver.cleanup = "complete"
+            driver.owner_marker.unlink(missing_ok=True)
             if status == START_RETRY and not reasons:
                 raise BlockingIOError(errno.EAGAIN, "Codex reader launch temporarily unavailable")
             if status == START_FAILED and not reasons:
@@ -302,7 +338,8 @@ def _persist(path: Path, record: dict[str, Any]) -> None:
             time.sleep(.1)
 
 
-def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[str]) -> None:
+def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[str],
+         identity: dict[str, str] | None = None) -> None:
     # The inherited lease stays open for this entire process. No reader inherits it.
     child = None
     state: dict[str, Any] = {}
@@ -310,20 +347,20 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
     try:
         buffer = b""
         deadline = time.monotonic() + CLEANUP_SECONDS
-        drained = False
+        remaining = EXPIRY_DRAIN_BYTES
         while True:
             # Process complete frames before consulting the old timer. At
-            # expiry permit one nonblocking read of already queued bytes.
+            # expiry drain the bounded sender backlog without waiting.
             if b"\n" not in buffer:
                 left = deadline - time.monotonic()
-                if left <= 0:
-                    if drained:
-                        reasons = state.get("reasons", reasons)
-                        break
-                    drained = True
+                if left <= 0 and not remaining:
+                    reasons = state.get("reasons", reasons)
+                    break
                 control.settimeout(max(0, min(left, 1e8)))
                 try:
-                    data = control.recv(65536)
+                    data = control.recv(min(CONTROL_BUFFER, remaining))
+                    if left <= 0:
+                        remaining -= len(data)
                 except TimeoutError:
                     continue
                 except BlockingIOError:
@@ -344,7 +381,7 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
             state = update
             deadline = state["deadline"]
             if deadline > time.monotonic():
-                drained = False
+                remaining = EXPIRY_DRAIN_BYTES
             if child is None:
                 if time.monotonic() >= state["deadline"]:
                     reasons = state["reasons"]
@@ -360,7 +397,7 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
         if child is not None:
             _cleanup(path, child, writer, state, reasons)
         elif reasons:
-            _persist(path, {**_pending(state.get("snapshot", {}), reasons), "cleanup": "complete"})
+            _persist(path, {**_pending(state.get("snapshot", identity or {}), reasons), "cleanup": "complete"})
 
 
 def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,
@@ -410,11 +447,11 @@ def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,
         thread.join()
 
 
-def catalog(driver: Driver, argv: list[str], cwd: Path) -> bytes:
+def catalog(driver: Driver, argv: list[str], cwd: Path, *, temporary: bool = False) -> bytes:
     # Capture inside the owned group so exit failure cannot pass as a valid
     # catalog, even if a descendant holds the command's stdout open.
     command = [sys.executable, str(Path(__file__).resolve()), "catalog", *argv]
-    reader = Reader(driver, command, cwd, subprocess.DEVNULL)
+    reader = Reader(driver, command, cwd, subprocess.DEVNULL, temporary=temporary)
     with reader.stdin, reader.stdout:
         try:
             contents = reader.stdout.read()
@@ -439,5 +476,12 @@ if __name__ == "__main__":
             raise SystemExit(1) from None
         sys.stdout.buffer.write(b"ok\n" + result.stdout)
         raise SystemExit(0)
+    root = Path.cwd()
+    managed = (root.name == sys.argv[6] and root.name.startswith("map-codex-reader-")
+               and root.parent == Path(tempfile.gettempdir()).resolve())
     _own(Path(sys.argv[1]), socket.socket(fileno=int(sys.argv[2])),
-         socket.socket(fileno=int(sys.argv[3])), sys.argv[5:])
+         socket.socket(fileno=int(sys.argv[3])), sys.argv[7:], json.loads(sys.argv[5]))
+    # Only normal return proves quiescence. The parent may have exited long
+    # ago, so retire the private working directory while still holding the lease.
+    if managed and root.samefile("."):
+        shutil.rmtree(root, ignore_errors=True)

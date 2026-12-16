@@ -482,8 +482,9 @@ def test_long_selector_wait_rechecks_deadline(monkeypatch):
 
     def poll(left):
         assert 0 < left <= 86400
-        now.return_value += left
-        return [] if client.selector.select.call_count == 1 else [True]
+        ready = client.selector.select.call_count > 1
+        now.return_value += left / 2 if ready else left
+        return [True] if ready else []
 
     client.selector.select.side_effect = poll
     monkeypatch.setattr(review.host.os, "read", Mock(return_value=b'{"id": 7}\n'))

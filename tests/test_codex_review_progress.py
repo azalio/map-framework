@@ -242,6 +242,10 @@ def test_schedule_does_not_count_uncaptured_success_or_unavailable_advisory(repo
     assert row()["advisory_results"]["default:complexity_lens"]["status"] == "unavailable"
     report = summary()
     assert report["completed"] == 0 and report["scheduled"] == len(visited)
+    assert [(entry["reviewer"], entry["status"]) for entry in report["reviewers"]] == [
+        (entry["reviewer"], entry["status"]) for entry in result["reviewers"]]
+    assert all(set(entry) <= {"reviewer", "status", "ordering", "shard", "reused", "chunks"}
+               for entry in report["reviewers"])
     assert report["collection_status"] == "pending" and not row().get("receipts")
     records(capsys)
     verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
@@ -313,7 +317,8 @@ def test_advisory_inactivity_does_not_request_required_resume(repo, monkeypatch)
     assert report["reasons"] == [] and "verdict" in report["recovery"]
 
 
-def test_cleanup_consumes_last_overall_balance(repo, monkeypatch):
+@pytest.mark.parametrize("delivery, overall, extra", [(900, 70, "overall"), (70, 900, "delivery"), (900, 900, None)])
+def test_cleanup_exhausts_secondary_limits(repo, monkeypatch, delivery, overall, extra):
     admit()
 
     class Slow(transport.SimulatedHost):
@@ -326,12 +331,13 @@ def test_cleanup_consumes_last_overall_balance(repo, monkeypatch):
             self.budget.clock = lambda: clock() + 10
 
     monkeypatch.setattr(driver, "CodexReviewHost", Slow)
-    stopped = incomplete("host", host_timeout=60, overall_timeout=70)
-    assert stopped["remaining"]["overall"] == 0
-    assert "--host-timeout" in stopped["recovery"] and "--overall-timeout" in stopped["recovery"]
+    stopped = incomplete("host", host_timeout=60, delivery_timeout=delivery, overall_timeout=overall)
+    assert "--host-timeout" in stopped["recovery"]
+    for name in ("delivery", "overall"):
+        assert (f"--{name}-timeout" in stopped["recovery"]) == (name == extra)
 
 
-def test_progress_pipe_drops_whole_records_under_backpressure(monkeypatch):
+def test_progress_pipe_compacts_large_records(monkeypatch):
     import os
 
     read, write = os.pipe()
@@ -341,10 +347,50 @@ def test_progress_pipe_drops_whole_records_under_backpressure(monkeypatch):
         oversized = {"status": "incomplete", "reviewers": ["monitor"] * (limit * 2)}
         driver.progress.emit(oversized)
         assert os.get_blocking(write)
-        for _ in range(512):
-            driver.progress.emit({"status": "progress", "completed": 2})
-        driver.progress.emit(oversized)
+        driver.progress.emit({"status": "progress", "completed": 2})
         target.close()
         lines = source.read().splitlines(keepends=True)
         assert lines and json.loads(lines[0])["status"] == "incomplete"
         assert all(len(line) <= limit and line.endswith(b"\n") and json.loads(line)["status"] for line in lines)
+
+
+def test_full_pipe_drops_whole_records_without_waiting(monkeypatch):
+    import os
+    import threading
+
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as source, os.fdopen(write, "wb") as target:
+        monkeypatch.setattr(sys, "stdout", target)
+        os.set_blocking(write, False)
+        filled = 0
+        with pytest.raises(BlockingIOError):
+            while True:
+                filled += os.write(write, b"x" * os.fpathconf(write, "PC_PIPE_BUF"))
+        with pytest.raises(BlockingIOError):
+            while True:
+                filled += os.write(write, b"x")
+        os.set_blocking(write, True)
+        worker = threading.Thread(target=driver.progress.emit, args=({"status": "progress"},))
+        worker.start()
+        worker.join(timeout=2)
+        blocked = worker.is_alive()
+        assert source.read(filled) == b"x" * filled
+        worker.join(timeout=2)
+        assert not blocked and os.get_blocking(write)
+        driver.progress.emit({"status": "complete"})
+        target.close()
+        assert json.loads(source.read()) == {"status": "complete"}
+
+
+def test_stream_socket_uses_saved_summary(monkeypatch):
+    import socket
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver, sender.makefile("w") as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        driver.progress.emit({"status": "progress", "reviewers": ["monitor"] * 4000})
+        driver.progress.emit({"status": "complete"})
+        receiver.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            receiver.recv(1)

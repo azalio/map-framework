@@ -1857,16 +1857,24 @@ def test_legacy_adversarial_payload_compatibility(branch_workspace, container):
     assert result["input_errors"] == []
 
 
+def _publish_report(workspace, role, payload, ordering=""):
+    """Use the production publisher so the verdict sees a witnessed artifact."""
+    mode = json.loads((workspace / "review-mode.json").read_text())
+    if role != "adversarial":
+        receipt = {"covered_files": [], "skipped_files": [], "denied_access": [], "check_evidence": []}
+        payload = with_paraphrase({"receipt": receipt, **payload})
+    result = map_step_runner.capture_review_output(role, json.dumps(payload), mode["round_id"], ordering=ordering)
+    assert result["status"] == "success", result
+
+
 @pytest.mark.parametrize("compare", [False, True])
 def test_quick_adversarial_clean_round_completes_with_unscheduled_edge(branch_workspace, compare):
     runner = cast(Any, map_step_runner)
     runner.begin_review_run(arguments="--adversarial --quick" + (" --compare-orderings" if compare else ""))
     report = _all_clear_adversarial_report()
     report["reviewer_status"]["edge_case"] = {"status": "not_run"}
-    directories = [branch_workspace] if not compare else [branch_workspace / "review-collections" / name for name in ("default", "reverse")]
-    for directory in directories:
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "review-agent-adversarial.json").write_text(json.dumps(report))
+    for ordering in (("default", "reverse") if compare else ("",)):
+        _publish_report(branch_workspace, "adversarial", report, ordering)
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result["status"] == "success", result
     assert result.get("findings_verdict", result["computed_verdict"]) == "PROCEED"
@@ -1878,7 +1886,7 @@ def test_monitor_location_only_distinct_files_do_not_merge(branch_workspace):
     first = {"severity": "CRITICAL", "category": "correctness", "description": "Missing authorization check",
              "reach_evidence": "reachable", "location": "a.py:10"}
     envelope = {"issues": [first, {**first, "severity": "LOW", "location": "b.py:20"}]}
-    (branch_workspace / "review-agent-monitor.json").write_text(json.dumps(envelope))
+    _publish_report(branch_workspace, "monitor", envelope)
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result["computed_verdict"] == "BLOCK"
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
@@ -1913,7 +1921,7 @@ def test_adversarial_distinct_defects_survive_round_merge(branch_workspace):
         {"severity": "critical", "category": "correctness", "file_path": "a.py", "failure_mode": "data loss", "evidence": []},
         {"severity": "minor", "category": "correctness", "file_path": "a.py", "failure_mode": "small defect", "evidence": []},
     ]
-    (branch_workspace / "review-agent-adversarial.json").write_text(json.dumps(report))
+    _publish_report(branch_workspace, "adversarial", report)
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result["computed_verdict"] == "REVISE"
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
@@ -1929,7 +1937,7 @@ def test_moved_finding_retains_identity_and_resolves_without_phantom(review_git_
         runner.begin_review_run(scheduled_reviewers=["monitor"], round_id=str(number))
         envelope = _monitor_with_critical()
         envelope["issues"][0].update({"file": "rollback.py", "line": line})
-        (branch_workspace / "review-agent-monitor.json").write_text(json.dumps(envelope))
+        _publish_report(branch_workspace, "monitor", envelope)
         runner.write_review_verdict_ledger(current_run=True)
         assert runner.abandon_review_round(str(number), reason="Continue findings review in a new attempt")["status"] == "success"
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
@@ -1956,7 +1964,7 @@ def test_role_resolution_cannot_close_another_role_finding(branch_workspace, own
                "failure_mode": "restart loses state", "anchor": "workflow.py:12"}
     envelopes[owner] = {"all_clear": False, "findings": [finding]}
     for role, envelope in envelopes.items():
-        (branch_workspace / f"review-agent-{role}.json").write_text(json.dumps(envelope))
+        _publish_report(branch_workspace, role, envelope)
     runner.write_review_verdict_ledger(current_run=True)
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
     target = next(row for row in ledger["findings_registry"] if "Broken workflow" in row["claim"])
@@ -1965,7 +1973,7 @@ def test_role_resolution_cannot_close_another_role_finding(branch_workspace, own
     envelopes[owner] = {"all_clear": True, "findings": []}
     envelopes[other]["resolved_findings"] = [{"finding_id": target["id"], "evidence": "fixed"}]
     for role, envelope in envelopes.items():
-        (branch_workspace / f"review-agent-{role}.json").write_text(json.dumps(envelope))
+        _publish_report(branch_workspace, role, envelope)
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result["status"] == "success", result
     assert result["computed_verdict"] != "PROCEED"
@@ -2118,8 +2126,7 @@ def test_publication_suppresses_only_acknowledged_unchanged_revision(branch_work
     """Republish only new or changed finding revisions at each destination."""
     runner = cast(Any, map_step_runner)
     runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="1")
-    capture = branch_workspace / "review-agent-monitor.json"
-    capture.write_text(json.dumps(_monitor_with_critical()))
+    _publish_report(branch_workspace, "monitor", _monitor_with_critical())
     runner.write_review_verdict_ledger(current_run=True)
     first = runner.review_publication(destination="github:pr/1")
     assert len(first["publishable"]) == 1
@@ -2132,7 +2139,7 @@ def test_publication_suppresses_only_acknowledged_unchanged_revision(branch_work
     changed = _monitor_with_critical()
     changed["issues"][0]["reach_evidence"] = "New reproducer: rollback loses both writers"
     changed["issues"].append({**changed["issues"][0], "description": "Different rollback leak"})
-    capture.write_text(json.dumps(changed))
+    _publish_report(branch_workspace, "monitor", changed)
     runner.write_review_verdict_ledger(current_run=True)
     assert len(runner.review_publication(destination="github:pr/1")["publishable"]) == 2
 
@@ -2143,7 +2150,7 @@ def test_explicit_rereview_resolution_allows_third_round_pass(review_git_workspa
     runner = cast(Any, map_step_runner)
     for number in (1, 2):
         runner.begin_review_run(scheduled_reviewers=["monitor"], round_id=str(number))
-        (branch_workspace / "review-agent-monitor.json").write_text(json.dumps(_monitor_with_critical()))
+        _publish_report(branch_workspace, "monitor", _monitor_with_critical())
         runner.write_review_verdict_ledger(current_run=True)
         assert runner.abandon_review_round(str(number), reason="Continue findings review in a new attempt")["status"] == "success"
     admission = _admit_receipt_review(runner, round_id="3")
@@ -2159,12 +2166,11 @@ def test_round_keeps_omitted_unresolved_findings(branch_workspace):
     """Keep omitted findings and route their resolution requests to the owner."""
     runner = cast(Any, map_step_runner)
     runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="first")
-    capture = branch_workspace / "review-agent-monitor.json"
-    capture.write_text(json.dumps(_monitor_with_critical()))
+    _publish_report(branch_workspace, "monitor", _monitor_with_critical())
     runner.write_review_verdict_ledger(current_run=True)
     assert runner.abandon_review_round("first", reason="Continue findings review in a new attempt")["status"] == "success"
     runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="second")
-    capture.write_text(json.dumps(_monitor_no_issues()))
+    _publish_report(branch_workspace, "monitor", _monitor_no_issues())
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result["computed_verdict"] == "BLOCK"
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
@@ -2183,8 +2189,7 @@ def test_non_transport_originating_section_is_self_sufficient(branch_workspace):
     """Without an attribution artifact there is no context server, so the inline section must carry everything."""
     runner = cast(Any, map_step_runner)
     runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="first")
-    capture = branch_workspace / "review-agent-monitor.json"
-    capture.write_text(json.dumps(_monitor_with_critical()))
+    _publish_report(branch_workspace, "monitor", _monitor_with_critical())
     runner.write_review_verdict_ledger(current_run=True)
     assert runner.abandon_review_round("first", reason="Continue findings review in a new attempt")["status"] == "success"
     runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="second")
@@ -2371,9 +2376,14 @@ def test_review_start_preserves_sibling_hint(branch_workspace):
 
 def test_current_run_requires_tagged_adversarial_evidence(branch_workspace):
     map_step_runner.begin_review_run(arguments="--adversarial")
-    (branch_workspace / "review-agent-adversarial.json").write_text(json.dumps([
-        {"severity": "minor", "category": "tests", "claim": "Finding without roster evidence"},
-    ]), encoding="utf-8")
+    # Model an older publisher which witnessed an untagged findings array.
+    path = branch_workspace / "review-agent-adversarial.json"
+    path.write_text(json.dumps([{"severity": "minor", "category": "tests", "claim": "Finding without roster evidence"}]))
+    ledger = branch_workspace / "review-verdict-ledger.json"
+    data = json.loads(ledger.read_text())
+    data["convergence"]["rounds"][-1]["receipts"]["default:adversarial"] = {
+        "artifact": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    ledger.write_text(json.dumps(data))
     result = map_step_runner.write_review_verdict_ledger(current_run=True)
     assert result["computed_verdict"] == "REVISE"
     assert any("tagged aggregate" in error for error in result["input_errors"])
@@ -2411,7 +2421,7 @@ def test_compare_orderings_preserves_both_collections(branch_workspace, missing_
                 report["ledger_findings"] = [{
                     "severity": "important", "category": "performance", "claim": "First collection hot-path regression",
                 }]
-            (directory / "review-agent-adversarial.json").write_text(json.dumps(report), encoding="utf-8")
+            _publish_report(workspace, "adversarial", report, label)
         else:
             envelopes = {
                 "monitor": _monitor_no_issues(), "predictor": _predictor_low_risk(),
@@ -2427,7 +2437,7 @@ def test_compare_orderings_preserves_both_collections(branch_workspace, missing_
                     "reach_evidence": "benchmark reproduces", "was_present_before_pr": False,
                 }]}
             for reviewer, envelope in envelopes.items():
-                (directory / f"review-agent-{reviewer}.json").write_text(json.dumps(envelope), encoding="utf-8")
+                _publish_report(workspace, reviewer, envelope, label)
     result = map_step_runner.write_review_verdict_ledger(current_run=True)
     assert result["computed_verdict"] == "REVISE"
     ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())

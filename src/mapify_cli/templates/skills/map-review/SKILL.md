@@ -511,8 +511,8 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 3. Validate:       Each must return valid JSON per adversarial finding schema; retry ONCE on failure
 4. Aggregate:      python3 .map/scripts/map_step_runner.py aggregate_adversarial_findings --blind <path> [--edge-case <path> when admitted] --acceptance <path> --user-experience <path> --maintainer <path> [--security <path> when admitted]
 5. Present:        Unified report: CRITICAL/IMPORTANT/MINOR, convergence section, all-clear statements (--show-raw-findings for debug)
-6. Feed ledger:    persist the complete tagged aggregate to "$BRANCH_DIR/review-agent-adversarial.json"
-                   including ledger_findings, reviewer_status and parse_errors
+6. Feed ledger:    publish the complete tagged aggregate through capture_review_output --reviewer adversarial
+                   with the admitted round, ordering and shard. Only a published receipt admits the report.
 7. Skip to:        Final Verdict → Handoff Artifacts; do NOT run normal 4-section walkthrough
                    The verdict is computed by the ledger from those findings — this phase
                    does not assign one.

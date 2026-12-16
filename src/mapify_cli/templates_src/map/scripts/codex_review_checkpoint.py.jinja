@@ -79,6 +79,114 @@ def _account_directory(directory: Path, account: str) -> Path:
     return target
 
 
+class LookupRanges:
+    """Apply the same range accounting during delivery and journal recovery."""
+
+    def __init__(self, root: Path, row: dict[str, Any], session: dict[str, Any],
+                 ranges: dict[str, list[list[list[int]]]]):
+        self.root, self.row, self.session = root, row, session
+        self.read_ranges = ranges
+
+    def _seed_lookup(self, resource: str) -> None:
+        """Map acknowledged source records to the coordinates used by optional reads."""
+        side, _, path = resource.partition(":")
+        root, row, session = self.root, self.row, self.session
+        if side not in ("base", "current"):
+            offset = session["offsets"].get(resource, 0)
+            if offset and resource in session["required"]:
+                raw = runner._review_context_read(root, session["required"][resource])
+                end = self._end_position([1, 0], raw[:offset].decode("utf-8"))
+                self._merge_range(resource, [1, 0], end)
+            return
+        for name, metadata in session["available"].items():
+            if not name.startswith("source_") or metadata.get("path") != path:
+                continue
+            required = "source_pack" if "source_pack" in session["required"] else name
+            if (required not in session["required"]
+                    or session["offsets"].get(required) != session["required"][required]["bytes"]):
+                return
+            source = json.loads(runner._review_context_read(root, metadata))
+            if source.get("windowed"):
+                # Hunk numbers count splitlines() separators. The lookup API
+                # counts only LF, so translate through the frozen full side.
+                full = json.loads(runner._review_context_read(root, row["context_lazy"][resource]))
+                lines = full["content"].splitlines(keepends=True)
+                previous, position = 0, [1, 0]
+                for hunk in source["hunks"]:
+                    first = hunk[side + "_start"] - 1
+                    last = first + len(hunk[side].splitlines())
+                    start = self._end_position(position, "".join(lines[previous:first]))
+                    position = self._end_position(start, "".join(lines[first:last]))
+                    previous = last
+                    self._merge_range(resource, start, position)
+            else:
+                self._merge_range(resource, [1, 0], self._end_position([1, 0], source[side + "_content"]))
+            return
+
+    @staticmethod
+    def _end_position(start: list[int], text: str) -> list[int]:
+        content = text.encode("utf-8")
+        lines = content.count(b"\n")
+        return [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
+
+    def record(self, read: dict[str, Any], chunk: dict[str, Any]) -> bool:
+        """Merge intact pages in source coordinates, independent of the requested window."""
+        arguments = read["arguments"]
+        resource = chunk["resource_id"]
+        # An unbounded repo lookup returns its JSON record, not a source slice.
+        if resource.startswith("repo:") and "start_line" not in arguments:
+            resource = "record:" + resource
+        # Positions are [LF line, UTF-8 byte column]. A pre-upgrade cursor
+        # midway through a page sequence cannot establish its source line.
+        if read["offset"] and "position" not in read:
+            return False
+        start = read.get("position", [arguments.get("start_line", 1), 0])
+        end = self._end_position(start, chunk["content"])
+        read["position"] = end
+        if not read["offset"]:
+            self._seed_lookup(resource)
+        return self._merge_range(resource, start, end)
+
+    def _merge_range(self, resource: str, start: list[int], end: list[int]) -> bool:
+        ranges = self.read_ranges.setdefault(resource, [])
+        if start == end or any(left <= start and end <= right for left, right in ranges):
+            return False
+        # Coalesce touching ranges so replaying a union of earlier windows
+        # cannot earn another reset, even after a reconnect.
+        merged = []
+        for left, right in sorted([*ranges, [start, end]]):
+            if merged and left <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], right)
+            else:
+                merged.append([left, right])
+        self.read_ranges[resource] = merged
+        return True
+
+def _reconcile(job: Job, saved: dict[str, Any], directory: Path, row: dict[str, Any],
+               session: dict[str, Any], updated: float) -> None:
+    """Credit each verified echo once, before selection and reader startup."""
+    if not (saved.get("schema") == "codex_delivery.v1" and saved.get("delivered") and saved.get("host_completed")):
+        return
+    chunk = saved.get("chunk")
+    marker = job.journal_sha256
+    if saved.get("finalization_token"):
+        if job.phase == "review":
+            return
+        job.phase = "review"
+    elif chunk and saved.get("read"):
+        ranges = LookupRanges(directory, row, session, saved.get("read_ranges", {}))
+        if not ranges.record(saved["read"], chunk):
+            return
+    elif chunk and session["offsets"].get(chunk["resource_id"]) == chunk["next_offset"]:
+        marker = _digest(runner._review_chunk_key(chunk))
+    else:
+        return
+    if marker != job.credited_ack:
+        job.inactivity = 0.0
+        job.last_progress_utc = saved.get("delivered_utc", updated)
+        job.credited_ack = marker
+
+
 def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> dict[str, Job]:
     jobs = {}
     _require(record.get("schema") == SCHEMA and record.get("round_id") == row["round_id"])
@@ -133,20 +241,17 @@ def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> d
         journal = directory / "review-context-delivery" / sid / "codex-pending.json"
         if journal.exists():
             saved = read_journal(journal, session, sid)
-            if record["status"] == "paused" and job.journal_sha256:
-                _require(_digest(saved) == job.journal_sha256)
-            chunk = saved.get("chunk")
-            if (record["status"] == "paused" and job.journal_sha256 and saved.get("schema") == "codex_delivery.v1"
-                    and saved.get("delivered") and saved.get("host_completed") and not saved.get("read")
-                    and chunk and session["offsets"].get(chunk["resource_id"]) == chunk["next_offset"]
-                    and job.credited_ack != _digest(runner._review_chunk_key(chunk))):
-                # ACK committed before the caller could account for it. Save the
-                # marker in the next generation even if the reader fails to start.
-                job.inactivity = 0.0
-                job.last_progress_utc = saved.get("delivered_utc", record["updated_utc"])
-                job.credited_ack = _digest(runner._review_chunk_key(chunk))
+            digest = _digest(saved)
+            if record["status"] == "paused" and (job.journal_sha256 or saved.get("schema")):
+                _require(digest == job.journal_sha256)
+            job.journal_sha256 = digest
+            _reconcile(job, saved, directory, row, session, record["updated_utc"])
         elif record["status"] == "paused":
             _require(not job.journal_sha256)
+        else:
+            # An older running generation could retire its journal before
+            # persisting the cleared digest. Offsets still come from the ledger.
+            job.journal_sha256 = ""
     return jobs
 
 
@@ -324,10 +429,21 @@ class Account:
             return False
         staged = self.seal.with_name("pending-budget.json")
         if staged.exists():
+            _require(_digest(_read(self.path)) == self.checksum)
             _require(not staged.is_symlink() and _digest(_read(staged)) == self.running_digest)
             staged.replace(self.path)
         self.checksum = self.running_digest
         return True
+
+    def _finish_journal(self) -> None:
+        """A timer can interrupt the atomic rename before the in-memory digest changes."""
+        if self.control.pending_journal is None:
+            return
+        path, job, proposed = self.control.pending_journal
+        current = _digest(_read(path)) if path.exists() else ""
+        _require(current in (job.journal_sha256, proposed))
+        job.journal_sha256 = current
+        self.control.pending_journal = None
 
     @contextmanager
     def active(self, branch: str, requested: dict[str, float], reason: str | None) -> Iterator[None]:
@@ -353,7 +469,8 @@ class Account:
             if self.control.cleanup == "complete" and (restored or timeout is not None):
                 try:
                     with self.control.final_accounting():
-                        if restored or self._running_committed():
+                        if self._running_committed() or restored:
+                            self._finish_journal()
                             reported = self.control.report.reasons if self.control.report else ()
                             reasons = timeout.reasons if timeout else ()
                             self.save(paused=True, reasons=tuple(dict.fromkeys((*reported, *reasons))))
@@ -364,11 +481,18 @@ class Account:
                     timeout.cleanup = "blocked"
 
 
-def save_journal(path: Path, state: dict[str, Any], fields: dict[str, Any]) -> str:
+def save_journal(path: Path, state: dict[str, Any], fields: dict[str, Any], job: Job | None = None) -> str:
     record = {**fields, "schema": "codex_delivery.v1",
               **{name: state[name] for name in ("session_id", "context_id", "agent_id")}}
     digest = _digest(record)
+    control = supervisor.current()
+    if control and job:
+        control.pending_journal = path, job, digest
     runner._write_json_file(path, {**record, "checksum": digest})
+    if job:
+        job.journal_sha256 = digest
+        if control:
+            control.pending_journal = None
     return digest
 
 
@@ -411,6 +535,16 @@ def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any
             _require(start < end and (previous is None or previous < start))
             previous = end
     chunk = data.get("chunk")
+    if "finalization_token" in data and data.get("schema"):
+        state = runner._review_delivery_state(sid, session)
+        _require(cursor is None and chunk is None and state["status"] == "context_ready"
+                 and data["finalization_token"] == state["finalization_token"]
+                 and type(data.get("host_completed")) is bool and type(data.get("delivered", False)) is bool)
+        if data.get("delivered"):
+            _require(data["host_completed"] and "delivered_utc" in data)
+            echo = runner._review_json(data["text"])
+            _require(all(echo.get(key) == state[key] for key in
+                         ("session_id", "agent_id", "context_id", "status", "finalization_token")))
     if chunk is not None:
         _require(isinstance(chunk, dict) and isinstance(chunk.get("content"), str))
         _require(type(data.get("host_completed")) is bool and type(data.get("delivered", False)) is bool)

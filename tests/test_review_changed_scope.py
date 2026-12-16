@@ -1778,7 +1778,9 @@ def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_m
     before = witnesses()
     paths = [directory / witness["artifact"] for witness in before]
     content = [path.read_bytes() for path in paths]
-    update = json.dumps({**json.loads(content[0]), "summary": "rechecked"})
+    issue = {"description": "Replacement lost a write", "severity": "HIGH", "category": "correctness"}
+    update = json.dumps({**json.loads(content[0]), "summary": "rechecked", "issues": [issue],
+                         "verdict": "rejected", "valid": False})
 
     def refuse(_):
         raise ValueError("publication refused")
@@ -1792,7 +1794,8 @@ def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_m
     assert witnesses() == before and [path.read_bytes() for path in paths] == content
     result = runner.capture_review_output("monitor", update, "r", branch="feature", shard=sid)
     assert result["status"] == "success" and result["merged"]
-    assert all(not path.exists() for path in paths)
+    assert not paths[0].exists()
+    assert paths[1].read_bytes() == (directory / witnesses()[1]["artifact"]).read_bytes()
     assert all((directory / witness["artifact"]).is_file() for witness in witnesses())
     # Simulate interruption between committing the ledger and retiring old files.
     for path, data in zip(paths, content, strict=True):
@@ -1803,3 +1806,6 @@ def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_m
         path.unlink()
     replay = runner.write_review_verdict_ledger(current_run=True, branch="feature")
     assert replay["completeness"]["status"] == "COMPLETE", replay
+    assert not verdict["input_errors"] and not replay["input_errors"]
+    ledger = runner._read_review_ledger(directory)
+    assert any("Replacement lost a write" in item["claim"] for item in ledger["findings_registry"])

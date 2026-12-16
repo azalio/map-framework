@@ -353,7 +353,7 @@ thread loss, the driver probes a replacement. If capability verification fails,
 it can try a fresh isolated reader. Each replacement must pass its own probe
 and reread its portion.
 On timeout keep the same admitted round pending. Check the latest driver output
-and `.map/<branch>/codex-review-progress.json` for the matching round and generation.
+and `.map/<branch>/codex-review-progress.json` for the matching round, generation and owner ID.
 Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)
 before retrying or extending a limit. Keep resumable timeouts pending.
 If the driver reports an exhausted, non-resumable legacy host or round limit,

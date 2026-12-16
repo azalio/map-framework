@@ -15,7 +15,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -265,13 +264,16 @@ class CodexReviewHost:
             # Only a fresh live probe can authorize delivery to the new reader.
             try:
                 command = [str(self.binary), "debug", "models"]
-                catalog = (supervisor.catalog(driver, command, self.root) if driver else
+                catalog = (supervisor.catalog(driver, command, self.root, temporary=True) if driver else
                            subprocess.run(command, cwd=self.root, capture_output=True, check=True, timeout=timeout).stdout)
                 models = json.loads(catalog)
                 if not models["models"]:
                     raise ValueError("empty model catalog")
                 for model in models["models"]:
                     model["experimental_supported_tools"] = []
+                if driver:
+                    # Each detached group retires its own private directory.
+                    self.root = Path(tempfile.mkdtemp(prefix="map-codex-reader-"))
                 catalog_path = self.root / "review-models.json"
                 catalog_path.write_text(json.dumps(models))
                 flags.append("model_catalog_json=" + json.dumps(str(catalog_path)))
@@ -284,7 +286,7 @@ class CodexReviewHost:
         for flag in flags:
             argv.extend(["-c", flag])
         try:
-            self.process = (supervisor.Reader(driver, argv, self.root, self.stderr) if driver else
+            self.process = (supervisor.Reader(driver, argv, self.root, self.stderr, temporary=True) if driver else
                             subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              stderr=self.stderr))
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -351,17 +353,9 @@ class CodexReviewHost:
                 if handle is not None:
                     with suppress(OSError):
                         handle.close()
-            if hasattr(self, "root"):
-                root = self.root
-                if isinstance(process, supervisor.Reader) and process.driver.reader is process:
-                    def retire() -> None:
-                        if process.owner.wait() == 0:
-                            shutil.rmtree(root, ignore_errors=True)
-
-                    with suppress(RuntimeError):
-                        threading.Thread(target=retire, daemon=True).start()
-                else:
-                    shutil.rmtree(root, ignore_errors=True)
+            outstanding = isinstance(process, supervisor.Reader) and process.driver.reader is process
+            if hasattr(self, "root") and not outstanding:
+                shutil.rmtree(self.root, ignore_errors=True)
 
     def send(self, message: dict[str, Any]) -> None:
         with supervisor.work(getattr(self, "budget", None), "write", getattr(self, "legacy_deadline", None)):

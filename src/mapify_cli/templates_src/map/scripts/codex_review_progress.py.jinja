@@ -33,6 +33,9 @@ def emit(record: dict[str, Any]) -> None:
             sys.stdout.write(data)  # Embedded callers may supply a memory stream.
             return
         mode = os.fstat(fd).st_mode
+        if stat.S_ISSOCK(mode):
+            # Streams have no atomic write size. Use the durable summary.
+            return
         payload = data.encode()
         if stat.S_ISFIFO(mode):
             limit = os.fpathconf(fd, "PC_PIPE_BUF")
@@ -41,15 +44,14 @@ def emit(record: dict[str, Any]) -> None:
                 # full or refuses it. Keep the detailed summary on disk.
                 compact = {key: record[key] for key in (
                     "status", "reason", "phase", "completed", "scheduled", "cleanup", "resumable",
-                    "round_id", "generation") if key in record}
+                    "round_id", "generation", "owner_id") if key in record}
                 if "reviewers" in record:
                     compact["reviewer_count"] = len(record["reviewers"])
                 compact["summarized"] = True
                 payload = (json.dumps(compact) + "\n").encode()
                 if len(payload) > limit:
                     return
-        pipe = stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
-        restore = pipe and os.get_blocking(fd)
+        restore = stat.S_ISFIFO(mode) and os.get_blocking(fd)
         try:
             if restore:
                 os.set_blocking(fd, False)
@@ -61,6 +63,12 @@ def emit(record: dict[str, Any]) -> None:
         pass  # The atomic summary remains available if progress cannot be delivered.
     finally:
         _OUTPUT.release()
+
+
+def reviewer_outcome(item: dict[str, Any]) -> dict[str, Any]:
+    """The CLI and durable report share the same content-free allowlist."""
+    safe = ("status", "reviewer", "ordering", "shard", "reused", "chunks")
+    return {key: item[key] for key in safe if key in item}
 
 
 def recovery(reasons: tuple[str, ...], mode: str, cleanup: str) -> tuple[bool, str]:
@@ -78,6 +86,8 @@ def refusal(error: Exception) -> dict[str, Any]:
     message = str(error)
     if message.startswith("Another Codex review driver"):
         action = "Another driver owns the round. Wait for verified cleanup."
+    elif "cleanup" in message:
+        action = "Wait for cleanup confirmation matching the outstanding round, generation and owner ID."
     elif "terminal" in message or "Uncertain legacy" in message:
         action = "This review cannot continue. Use a new admission."
     elif "Uncertain review interruption" in message:
@@ -102,6 +112,8 @@ class Reporter:
         self.schedule: dict[str, dict[str, str]] = {}
         self.required: set[str] = set()
         self.required_refused = False
+        self.reviewers: list[dict[str, Any]] = []
+        self.expired_jobs: set[str] = set()
         self.previous_account = False
         self.legacy_wait: tuple[str, float, float] | None = None
         self.captures: set[str] = set()
@@ -138,6 +150,7 @@ class Reporter:
             remaining["effective"] = min(remaining.values())
             fields = {**fields, "legacy_scope": scope, "legacy_elapsed": max(0, sample._last - started)}
         return {**fields, "round_id": self.driver.round_id, "generation": self.driver.generation,
+                "owner_id": self.driver.owner_id,
                 "mode": sample.limits.mode, "limits": asdict(sample.limits),
                 "recorded_utc": now, "phase": job.phase if job else "scheduling",
                 "acknowledged_bytes": acknowledged, "required_bytes": required,
@@ -170,6 +183,8 @@ class Reporter:
         if (key in self.schedule and key not in self.required and self.driver.cleanup == "complete"
                 and not set(exc.reasons) & {"host", "overall", "cleanup"}):
             return  # The advisory result is recorded independently by the driver.
+        if key:
+            self.expired_jobs.add(key)
         self.reasons = tuple(dict.fromkeys((*self.reasons, *exc.reasons)))
         if self.first is None:
             self.first = self.frame()
@@ -189,6 +204,14 @@ class Reporter:
         cleanup = self.driver.cleanup
         if self.reasons:
             exhausted = self.reasons
+            if result["mode"] == "progress":
+                # Cleanup is charged before the job is deselected. Recommend
+                # every limit that would reject the next uncaptured job.
+                for key in sorted(self.expired_jobs - self.captures):
+                    job = self.driver.budget.jobs[key]
+                    for name in (job.phase, "inactivity"):
+                        if name not in exhausted and getattr(job, name) >= result["limits"][name]:
+                            exhausted += (name,)
             if not current["remaining"]["overall"] and "overall" not in exhausted:
                 exhausted += ("overall",)
             resumable, action = recovery(exhausted, result["mode"], cleanup)
@@ -210,7 +233,8 @@ class Reporter:
         else:
             resumable, action = False, refusal(error if isinstance(error, Exception) else ValueError())["recovery"]
             status, reason = "incomplete", "unverified"
-        result.update(status=status, reason=reason, reasons=self.reasons, cleanup=cleanup,
+        result.update(status=status, reason=reason, reasons=self.reasons, cleanup=cleanup, reviewers=self.reviewers,
+                      owner_id=self.driver.owner_id,
                       collection_status="complete" if complete else "pending",
                       resumable=resumable, recovery=action)
         try:

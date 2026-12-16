@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -133,6 +134,7 @@ from pathlib import Path
 root = Path(__file__).parent
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 (root / "native.pid").write_text(str(os.getpid()))
+(root / "native.cwd").write_text(os.getcwd())
 def emit(**event):
     print(json.dumps(event), flush=True)
 ids = {"threadId": "thread", "turnId": "turn"}
@@ -247,6 +249,8 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
                 time.sleep(.03)
             assert (injection / "served").exists(), log.read_text()
             pid = int((injection / "native.pid").read_text())
+            temporary = Path((injection / "native.cwd").read_text())
+            assert temporary.is_dir() and temporary.name.startswith("map-codex-reader-")
             with (directory / ".review-ledger.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 ledger = directory / "review-verdict-ledger.json"
@@ -290,7 +294,13 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
             while (_leased(lease) or _alive(pid)) and time.monotonic() < deadline:
                 time.sleep(.05)
             assert not _alive(pid) and not _leased(lease)
-            assert json.loads(checkpoint.read_text())["cleanup"] == "complete"
+            confirmation = json.loads(checkpoint.read_text())
+            assert confirmation["cleanup"] == "complete"
+            assert not temporary.exists()
+            assert confirmation["owner_id"] == evidence["owner_id"]
+            if not kill_parent:
+                report = json.loads((directory / "codex-review-progress.json").read_text())
+                assert confirmation["owner_id"] == report["owner_id"]
             row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
             assert row["context_sessions"][session_id]["pending"] == session["pending"]
         finally:
@@ -371,14 +381,18 @@ def test_owner_applies_timely_buffered_refresh(tmp_path, monkeypatch, sent, expe
     clock = Mock(return_value=1)
     monkeypatch.setattr(supervisor.time, "monotonic", clock)
     monkeypatch.setattr(supervisor.os, "close", Mock())
-    monkeypatch.setattr(supervisor.subprocess, "Popen", Mock())
+    def launch(*args, **kwargs):
+        clock.return_value = 12
+        return Mock()
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", launch)
     cleanup = Mock()
     monkeypatch.setattr(supervisor, "_cleanup", cleanup)
     transport = Mock()
     initial = {"deadline": 10, "reasons": ["delivery"], "sent": 1}
 
     def refresh(size):
-        clock.return_value = 12
+        assert transport.settimeout.call_args.args == (0,)
         if sent is None:
             return b'{"sent":9'
         return (json.dumps({"deadline": 40, "reasons": ["review"], "sent": sent}) + '\n{"stop":true}\n').encode()
@@ -387,6 +401,10 @@ def test_owner_applies_timely_buffered_refresh(tmp_path, monkeypatch, sent, expe
         if transport.recv.call_count == 1:
             return (json.dumps(initial) + "\n").encode()
         if transport.recv.call_count == 2:
+            assert transport.settimeout.call_args.args == (0,)
+            # The timely refresh is behind more than one 64 KiB receive.
+            return (json.dumps(initial) + "\n").encode().ljust(65536, b" ")
+        if transport.recv.call_count == 3:
             return refresh(size)
         raise BlockingIOError()
 
@@ -405,28 +423,20 @@ def test_normal_stop_confirms_quiescence(tmp_path, monkeypatch):
     assert json.loads(path.read_text()).items() >= {**snapshot, "cleanup": "complete"}.items()
 
 
-def test_host_closes_local_handles_after_blocked_owner(tmp_path, monkeypatch):
+def test_host_closes_local_handles_after_blocked_owner(tmp_path):
     client = object.__new__(host.CodexReviewHost)
     client.process = Mock(spec=host.supervisor.Reader)
     client.process.close.side_effect = timing.BudgetExpired(("cleanup",))
     client.process.driver = Mock(reader=client.process)
-    client.process.owner = Mock()
-    client.process.owner.wait.return_value = 0
     client.stdin, client.stdout, client.stderr, client.selector = Mock(), Mock(), Mock(), Mock()
     client.root = tmp_path / "host"
     client.root.mkdir()
-    thread = Mock()
-    monkeypatch.setattr(host.threading, "Thread", thread)
     client.stdin.close.side_effect = BrokenPipeError()
     with pytest.raises(timing.BudgetExpired, match="cleanup"):
         client.close()
     for handle in (client.stdin, client.stdout, client.stderr, client.selector):
         handle.close.assert_called_once()
     assert client.root.is_dir()
-    thread.return_value.start.assert_called_once()
-    thread.call_args.kwargs["target"]()
-    client.process.owner.wait.assert_called_once()
-    assert not client.root.exists()
 
 
 @pytest.mark.parametrize("isolated", [False, True])
@@ -438,10 +448,13 @@ def test_native_launch_classification_across_owner(tmp_path, monkeypatch, isolat
     binary.chmod(0o755)
     (tmp_path / "sitecustomize.py").write_text(f"""
 import errno, subprocess
+from pathlib import Path
 original = subprocess.Popen
 def launch(args, *a, **kw):
     if args[0] == {str(binary)!r}:
-        raise OSError(errno.{"EAGAIN" if temporary else "EACCES"}, "synthetic launch failure")
+        error = errno.{"EAGAIN" if temporary else "EACCES"}
+        Path({str(tmp_path / 'injected')!r}).write_text(str(error))
+        raise OSError(error, "synthetic launch failure")
     return original(args, *a, **kw)
 subprocess.Popen = launch
 """)
@@ -450,5 +463,7 @@ subprocess.Popen = launch
     with (tmp_path / "lease").open("w") as lease, supervisor.supervising(budget, tmp_path, lease.fileno()) as control:
         with pytest.raises((host.HostError, ValueError)) as caught:
             host.CodexReviewHost(executable=str(binary), isolated=isolated)
+        import errno
+        assert int((tmp_path / "injected").read_text()) == (errno.EAGAIN if temporary else errno.EACCES)
         assert isinstance(caught.value, host.TransportInterrupted) is temporary
         assert control.reader is None and control.cleanup == "complete"

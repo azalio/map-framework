@@ -10842,6 +10842,13 @@ def _review_lightweight_attribution(target: dict[str, Any], required_paths: list
     return {"base": base_ref, "files": entries}
 
 
+def _review_carried_findings(ledger: dict[str, Any]) -> list[dict[str, Any]]:
+    # Missing captures are transient operator diagnostics. Feeding them back
+    # to the reader would change the very context it needs to finish.
+    return [row for row in ledger.get("findings_registry", []) if isinstance(row, dict)
+            and row.get("status") in {"active", "downgraded"} and row.get("transition_reason") != "input_integrity"]
+
+
 def review_round_scope(branch: str | None = None) -> dict[str, Any]:
     """Conservative delta scope from a complete covered baseline; never from AC citations."""
     fallback: dict[str, Any] = {"kind": "full", "reason": "No reusable completed full-review baseline"}
@@ -10873,8 +10880,7 @@ def review_round_scope(branch: str | None = None) -> dict[str, Any]:
             return {"kind": "full", "reason": "Affected dependencies lack prior reviewer coverage"}
         return {"kind": "incremental", "reason": "Static dependency closure and prior covered baseline verified",
                 "affected_files": affected, "delta_base": baseline["head"], "head": target["head"],
-                "unresolved_findings": [row for row in ledger.get("findings_registry", [])
-                                        if row.get("status") in {"active", "downgraded"}]}
+                "unresolved_findings": _review_carried_findings(ledger)}
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.TimeoutExpired) as exc:
         return {"kind": "full", "reason": f"Cannot establish reusable impact/baseline: {exc}"}
 
@@ -11108,7 +11114,7 @@ def _scoped_review_diff(
     required: set[str] = set()
     try:
         prior = _read_review_ledger(_review_branch_dir(branch))
-        unresolved = [row for row in prior.get("findings_registry", []) if row.get("status") in {"active", "downgraded"}]
+        unresolved = _review_carried_findings(prior)
         rounds = prior.get("convergence", {}).get("rounds", [])
         if rounds and not _review_round_terminal(rounds[-1]):
             required = set(rounds[-1].get("required_files", []))
@@ -11621,8 +11627,7 @@ def begin_review_run(
         )
         planned_error, planned = _review_plan_admission(
             target, sizes, budget, review_config, measure,
-            [row for row in prior.get("findings_registry", [])
-             if isinstance(row, dict) and row.get("status") in {"active", "downgraded"}],
+            _review_carried_findings(prior),
             scheduled_reviewers, review_mode)
         if planned_error:
             return planned_error
@@ -13354,7 +13359,7 @@ def capture_review_output(
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
-    retired: list[Path] = []
+    retired: list[tuple[Path, Path]] = []
 
     def store_capture(path: Path, previous: dict[str, Any], value: dict[str, Any]) -> Path:
         # A recheck must not overwrite the bytes still witnessed by the ledger.
@@ -13362,17 +13367,27 @@ def capture_review_output(
         alternate = path.with_suffix(".recheck.json")
         prior = previous.get("artifact")
         if prior == str(path.relative_to(root)):
-            retired.append(path)
+            retired.append((path, alternate))
             path = alternate
         elif prior == str(alternate.relative_to(root)):
-            retired.append(alternate)
+            retired.append((alternate, path))
         _write_json_file(path, value)
         return path
 
     def publish() -> None:
         _write_json_file(root / "review-verdict-ledger.json", ledger)
-        for old in retired:
-            old.unlink(missing_ok=True)
+        for old, accepted in retired:
+            try:
+                if old.name.startswith("review-agent-") and accepted.name.endswith(".recheck.json"):
+                    # Older verdict readers only open the canonical name. Mirror
+                    # the accepted report there *after* the ledger switches.
+                    _write_text_file(old, accepted.read_text(encoding="utf-8"))
+                else:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                # The receipt is already committed. Leave the old file for
+                # later cleanup without asking the reader to submit again.
+                continue
 
     if shard:
         captured = row.setdefault("shard_receipts", {}).setdefault(key, {})
@@ -13722,6 +13737,9 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
                 continue
             reasons.extend(_review_shard_problems(row, directory, ordering, reviewer))
             envelope = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(envelope, dict):
+                reasons.append(f"{ordering}:{reviewer}: invalid capture envelope")
+                continue
             if not normal:
                 for name in binding["scheduled_reviewers"]:
                     status = envelope.get("reviewer_status", {}).get(name, {})
@@ -14245,25 +14263,33 @@ def write_review_verdict_ledger(
         role_json = {}
 
     def _read_source(raw: str, path: str, label: str) -> str:
-        """Return the payload for one reviewer, preferring an on-disk file."""
+        """Verify the published bytes before parsing an admitted reviewer report."""
+        receipt = None
         if path:
             if admitted is not None:
-                key = ("reverse:" if label.startswith("reverse ") else "default:") + label.removeprefix("reverse ")
-                alternate = Path(path).with_suffix(".recheck.json")
-                if admitted.get("receipts", {}).get(key, {}).get("artifact") == str(alternate.relative_to(branch_dir)):
-                    path = str(alternate)
-            if admitted is not None and admitted.get("shards") and label.removeprefix("reverse ") in roster:
                 name = label.removeprefix("reverse ")
                 ordering = "reverse" if label.startswith("reverse ") else "default"
-                if f"{ordering}:{name}" not in admitted.get("receipts", {}):
+                receipt = admitted.get("receipts", {}).get(f"{ordering}:{name}")
+                if receipt is None:
                     input_errors.append(f"{label}: missing complete reviewer capture")
+                    if not admitted.get("shards") or name not in roster:
+                        return ""
                     reports = [(sid, data) for sid, _, data in _review_individual_outputs(branch_dir, admitted, ordering, name)]
                     if not reports:
                         return ""
                     owners = {shard["id"]: set(shard["files"]) for shard in admitted["shards"]}
                     return json.dumps(_review_merge_envelopes(reports, owners))
+                canonical = Path(path).relative_to(branch_dir)
+                if receipt.get("artifact") not in (str(canonical), str(canonical.with_suffix(".recheck.json"))):
+                    input_errors.append(f"{label}: invalid capture receipt path")
+                    return ""
+                path = str(branch_dir / receipt["artifact"])
             try:
-                content = Path(path).read_text(encoding="utf-8")
+                payload = Path(path).read_bytes()
+                if receipt is not None and hashlib.sha256(payload).hexdigest() != receipt.get("sha256"):
+                    input_errors.append(f"{label}: changed capture receipt")
+                    return ""
+                content = payload.decode("utf-8")
                 if not content.strip():
                     input_errors.append(f"{label}: empty reviewer file {path}")
                 return content

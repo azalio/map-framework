@@ -222,7 +222,8 @@ def test_captured_design_finding_reaches_persisted_verdict(tmp_path, monkeypatch
             acceptance_json=envelopes["acceptance"],
             role_json={name: envelopes[name] for name in runner.BASE_ROLE_REVIEWERS})
         assert not aggregate["parse_errors"]
-        Path(".map/change/review-agent-adversarial.json").write_text(json.dumps(aggregate))
+        result = runner.capture_review_output("adversarial", json.dumps(aggregate), "ownership")
+        assert result["status"] == "success", result
     result = runner.write_review_verdict_ledger(current_run=True, review_mode=mode)
     assert result["status"] == "success", result
     ledger = json.loads(Path(".map/change/review-verdict-ledger.json").read_text())

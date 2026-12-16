@@ -168,10 +168,8 @@ class Delivery:
         return fields
 
     def _journal(self) -> None:
-        digest = checkpoint.save_journal(self.pending_file, self.state,
-                                         {**(self.pending or {}), "read": self.read_cursor, "read_ranges": self.read_ranges})
-        if self.budget is not None and self.budget.job is not None:
-            self.budget.job.journal_sha256 = digest
+        fields = {**(self.pending or {}), "read": self.read_cursor, "read_ranges": self.read_ranges}
+        checkpoint.save_journal(self.pending_file, self.state, fields, self.budget.job if self.budget else None)
 
     def refresh(self) -> dict[str, Any]:
         self.state = require_success(runner.review_context_status(self.state["session_id"], self.round_id, branch=self.branch))
@@ -248,50 +246,6 @@ class Delivery:
         text = json.dumps(payload)
         return {"success": False, "contentItems": [{"type": "inputText", "text": text}]}
 
-    def _seed_lookup(self, resource: str) -> None:
-        """Map acknowledged source records to the coordinates used by optional reads."""
-        side, _, path = resource.partition(":")
-        root = self.directory.parents[1]
-        row = runner._read_review_ledger(root)["convergence"]["rounds"][-1]
-        session = runner._review_delivery_session(row, self.state["session_id"], self.state["agent_id"])
-        if side not in ("base", "current"):
-            offset = session["offsets"].get(resource, 0)
-            if offset and resource in session["required"]:
-                raw = runner._review_context_read(root, session["required"][resource])
-                end = self._end_position([1, 0], raw[:offset].decode("utf-8"))
-                self._merge_range(resource, [1, 0], end)
-            return
-        for name, metadata in session["available"].items():
-            if not name.startswith("source_") or metadata.get("path") != path:
-                continue
-            required = "source_pack" if "source_pack" in session["required"] else name
-            if (required not in session["required"]
-                    or session["offsets"].get(required) != session["required"][required]["bytes"]):
-                return
-            source = json.loads(runner._review_context_read(root, metadata))
-            if source.get("windowed"):
-                # Hunk numbers count splitlines() separators. The lookup API
-                # counts only LF, so translate through the frozen full side.
-                full = json.loads(runner._review_context_read(root, row["context_lazy"][resource]))
-                lines = full["content"].splitlines(keepends=True)
-                previous, position = 0, [1, 0]
-                for hunk in source["hunks"]:
-                    first = hunk[side + "_start"] - 1
-                    last = first + len(hunk[side].splitlines())
-                    start = self._end_position(position, "".join(lines[previous:first]))
-                    position = self._end_position(start, "".join(lines[first:last]))
-                    previous = last
-                    self._merge_range(resource, start, position)
-            else:
-                self._merge_range(resource, [1, 0], self._end_position([1, 0], source[side + "_content"]))
-            return
-
-    @staticmethod
-    def _end_position(start: list[int], text: str) -> list[int]:
-        content = text.encode("utf-8")
-        lines = content.count(b"\n")
-        return [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
-
     def _advance_lookup(self, chunk: dict[str, Any], delivered: float) -> None:
         read = self.read_cursor
         assert read is not None
@@ -306,37 +260,10 @@ class Delivery:
                 job.credited_ack = job.journal_sha256
 
     def _record_lookup(self, read: dict[str, Any], chunk: dict[str, Any]) -> bool:
-        """Merge intact pages in source coordinates, independent of the requested window."""
-        arguments = read["arguments"]
-        resource = chunk["resource_id"]
-        # An unbounded repo lookup returns its JSON record, not a source slice.
-        if resource.startswith("repo:") and "start_line" not in arguments:
-            resource = "record:" + resource
-        # Positions are [LF line, UTF-8 byte column]. A pre-upgrade cursor
-        # midway through a page sequence cannot establish its source line.
-        if read["offset"] and "position" not in read:
-            return False
-        start = read.get("position", [arguments.get("start_line", 1), 0])
-        end = self._end_position(start, chunk["content"])
-        read["position"] = end
-        if not read["offset"]:
-            self._seed_lookup(resource)
-        return self._merge_range(resource, start, end)
-
-    def _merge_range(self, resource: str, start: list[int], end: list[int]) -> bool:
-        ranges = self.read_ranges.setdefault(resource, [])
-        if start == end or any(left <= start and end <= right for left, right in ranges):
-            return False
-        # Coalesce touching ranges so replaying a union of earlier windows
-        # cannot earn another reset, even after a reconnect.
-        merged = []
-        for left, right in sorted([*ranges, [start, end]]):
-            if merged and left <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], right)
-            else:
-                merged.append([left, right])
-        self.read_ranges[resource] = merged
-        return True
+        root = self.directory.parents[1]
+        row = runner._read_review_ledger(root)["convergence"]["rounds"][-1]
+        session = runner._review_delivery_session(row, self.state["session_id"], self.state["agent_id"])
+        return checkpoint.LookupRanges(root, row, session, self.read_ranges).record(read, chunk)
 
     def observe(self, event: dict[str, Any]) -> None:
         params = event.get("params", {})
@@ -397,12 +324,9 @@ class Delivery:
                 if self.budget.job:
                     self.budget.job.credited_ack = checkpoint._digest(runner._review_chunk_key(chunk))
         self.pending = None
-        if self.read_cursor is None and not self.read_ranges:
-            self.pending_file.unlink(missing_ok=True)
-            if self.budget is not None and self.budget.job is not None:
-                self.budget.job.journal_sha256 = ""
-        else:
-            self._journal()
+        # Replace the retired chunk atomically, even for an empty cursor.
+        # Never leave a stale ACK for a new session or unlink a referenced file.
+        self._journal()
         self.transfers += 1
 
 
@@ -662,6 +586,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
         report = progress.Reporter(control, directory)
         lifetime.enter_context(report.recording())
         with supervisor.work(budget, "admission"):
+            control.verify_cleanup()
             ledger = runner._read_review_ledger(directory)
             rounds = ledger.get("convergence", {}).get("rounds", [])
             if not rounds:
@@ -766,6 +691,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                     # A blocked owner, exhausted round or shared host stall
                     # cannot safely yield to another job in this invocation.
                     if control.cleanup != "complete" or set(exc.reasons) & {"host", "overall", "cleanup"}:
+                        report.reviewers.append({**job, "status": "timeout"})
                         raise
                     result = {"status": "timeout", **job, "reason": exc.reasons[0]}
                 except (RejectedTurn, UnverifiedReader) as exc:
@@ -786,8 +712,8 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                         require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
                         if result["status"] == "success" and result.get("artifact"):
                             report.captures.add(key)
-                results.append({key: value for key, value in result.items() if key != "output"}
-                               | ({"shard": shard} if shard else {}))
+                results.append({**job, **{key: value for key, value in result.items() if key != "output"}})
+                report.reviewers.append(progress.reviewer_outcome(results[-1]))
                 if not normal:
                     group = groups.setdefault((ordering, shard), {})
                     group[role] = result
@@ -845,8 +771,7 @@ if __name__ == "__main__":
         raise SystemExit(1) from exc
     # Keep detailed Python results for the ledger, never relay arbitrary
     # provider errors, report text or native identifiers to the operator.
-    safe = ("status", "reviewer", "ordering", "shard", "reused", "chunks")
     progress.emit({"status": result["status"], "reviewers": [
-        {k: item[k] for k in safe if k in item} for item in result["reviewers"]]})
+        progress.reviewer_outcome(item) for item in result["reviewers"]]})
     if result["status"] == "incomplete":
         raise SystemExit(1)
