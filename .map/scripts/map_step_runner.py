@@ -71,6 +71,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -433,6 +434,7 @@ REVIEW_ATTRIBUTION_INLINE_MAX_BYTES = 32 * 1024
 # covers the manifest, protocol text and the compact original prompt.
 REVIEW_CONTEXT_BUDGET_BYTES = 384 * 1024
 REVIEW_CONTEXT_RESERVE_BYTES = 64 * 1024
+REVIEW_REPORT_MANIFEST_BYTES = 512
 # The Codex runner inlines the bundled role rubrics (monitor ~105 KiB) into every normal-review prompt.
 REVIEW_ROLE_RUBRIC_RESERVE_BYTES = 128 * 1024
 REVIEW_CONTEXT_BUDGET_ENV = "MAP_REVIEW_CONTEXT_BUDGET_BYTES"
@@ -17313,13 +17315,21 @@ def _review_compact_bundle(branch: str) -> str:
         "output_sha256": ledger["execution_checks"][name]["output_sha256"]} for name in checks}, branch=branch)
     if frozen.get("status") != "success":
         raise ValueError(frozen.get("message", "Cannot bind execution check summaries"))
+
+    def inline_report(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not summary:
+            return None
+        if not row.get("shards") and len(json.dumps(summary, ensure_ascii=True)) <= _review_report_limit(target) // 2:
+            return summary
+        return {"resource_id": summary["resource_id"], "sha256": summary["sha256"]}
+
     return _review_compact_with_consumers(
         _review_compact_text(
             _render_bundle_markdown(bundle),
             target,
             checks,
-            _review_mutation_precheck_summary(directory, row),
-            _review_diff_hygiene_summary(directory, row),
+            inline_report(_review_mutation_precheck_summary(directory, row)),
+            inline_report(_review_diff_hygiene_summary(directory, row)),
         ),
         bundle.get("contract_consumers"),
     )
@@ -18242,6 +18252,77 @@ def _review_lazy_repo_resource(
     return metadata, True
 
 
+def _review_report_limit(target: dict[str, Any]) -> int:
+    budget = _review_context_budget(_review_trusted_config(target))
+    available = budget - REVIEW_CONTEXT_RESERVE_BYTES
+    return max(512, min(8 * 1024, available // 64))
+
+
+def _review_report_view(
+    name: str, report: dict[str, Any], paths: set[str] | None, limit: int,
+) -> dict[str, Any]:
+    def relevant(key: str) -> list[dict[str, Any]]:
+        return [item for item in report.get(key, []) if paths is None or item["path"] in paths]
+
+    view: dict[str, Any] = {
+        "full_resource_id": name + ":full", "round_status": report["status"],
+        "scope": "shard" if paths is not None else "round", "omitted": {},
+    }
+    if name == "mutation_report":
+        trials = relevant("mutations")
+        counts = Counter(item["outcome"] for item in trials)
+        view["round_truncated"] = any(report.get("truncated", {}).values())
+        view["counts"] = {"total": len(trials), **counts}
+        entries = {"survivors": relevant("survivors"), "detections": relevant("detections")}
+    else:
+        entries = {"signals": relevant("signals")}
+        view["signal_count"] = len(entries["signals"])
+        view["advisory"] = True
+        view["round_truncated"] = bool(report.get("truncated"))
+    for key, items in entries.items():
+        view[key] = []
+        view["omitted"][key] = len(items)
+    for key, items in entries.items():
+        for item in items:
+            if key == "survivors" and (paths is not None or _review_json_size(item) > limit):
+                item = {k: v for k, v in item.items() if k != "tests"}
+            view[key].append(item)
+            if _review_json_size(view) > limit:
+                view[key].pop()
+            else:
+                view["omitted"][key] -= 1
+    return view
+
+
+def _review_report_resources(
+    directory: Path, row: dict[str, Any], paths: set[str] | None,
+) -> dict[str, dict[str, Any]]:
+    limit = _review_report_limit(row["target"])
+    resources: dict[str, dict[str, Any]] = {}
+    for key, name, loader, kind in (
+        ("mutation_precheck", "mutation_report", _review_mutation_precheck_load, "mutation_precheck"),
+        ("diff_hygiene_sensor", DIFF_HYGIENE_RESOURCE_ID, _review_diff_hygiene_load, "sensor"),
+    ):
+        if key not in row:
+            continue
+        report = loader(directory, row)
+        if report is None:
+            label = "mutation precheck" if kind == "mutation_precheck" else "diff-hygiene sensor"
+            raise ValueError(f"Frozen {label} artifact is missing or changed")
+        if kind == "sensor" and not report.get("signal_count"):
+            continue
+        receipt = row[key]
+        original = {"sha256": receipt["sha256"], "bytes": receipt["bytes"], "kind": kind}
+        if (paths is None and receipt["bytes"] <= limit
+                and (kind == "sensor" or report["status"] in {"survived", "detected"})):
+            resources[name] = original
+        else:
+            view = _review_report_view(name, report, paths, limit)
+            resources[name] = {**_review_context_store(directory, _review_json_text(view, sort_keys=True)), "kind": kind}
+            resources[view["full_resource_id"]] = original
+    return resources
+
+
 @_review_transaction
 def _prepare_review_context(
     prompts: dict[str, dict[str, object]], *, branch: str, pack_sources: bool = False,
@@ -18338,6 +18419,7 @@ def _prepare_review_context(
     sensor = _load_review_config_fence_sensor() if isinstance(sensor_signals, dict) else None
     strict_gates = _review_gates_strict(snapshot["target"])
     shard_paths = set(shard_row["files"]) if shard_row is not None else None
+    reports = _review_report_resources(directory, row, shard_paths)
     prepared = {}
     for reviewer, entry in prompts.items():
         original = str(entry["prompt"])
@@ -18351,16 +18433,11 @@ def _prepare_review_context(
         if access == "diff_plus_spec_plus_artifacts" and bundle.get("context_artifacts"):
             resources["artifacts"] = _review_context_store(directory, _review_json_text(
                 _review_artifacts_view(bundle["context_artifacts"]), sort_keys=True))
-        if access != "diff_only" and "mutation_precheck" in row:
-            if not _review_mutation_precheck_valid(directory, row):
-                raise ValueError("Frozen mutation precheck artifact is missing or changed")
-            mut_receipt = row["mutation_precheck"]
-            resources["mutation_report"] = {
-                "sha256": mut_receipt["sha256"],
-                "bytes": mut_receipt["bytes"],
-                "required": True,
-                "kind": "mutation_precheck",
-            }
+        if access != "diff_only":
+            for name, metadata in reports.items():
+                required = name == "mutation_report" or (
+                    name == DIFF_HYGIENE_RESOURCE_ID and reviewer in DIFF_HYGIENE_REQUIRED_REVIEWERS)
+                resources[name] = {**metadata, "required": required}
         if sensor is not None and access != "diff_only" and isinstance(sensor_signals, dict):
             role_signals = sensor.filter_signals_for_reviewer(
                 sensor_signals,
@@ -18372,17 +18449,6 @@ def _prepare_review_context(
                 resources["config_fence_signals"] = _review_context_store(
                     directory, _review_json_text(role_signals, sort_keys=True)
                 )
-        if access != "diff_only" and "diff_hygiene_sensor" in row:
-            if not _review_diff_hygiene_valid(directory, row):
-                raise ValueError("Frozen diff-hygiene sensor artifact is missing or changed")
-            hygiene_receipt = row["diff_hygiene_sensor"]
-            if int(hygiene_receipt.get("signal_count", 0) or 0) > 0:
-                resources[DIFF_HYGIENE_RESOURCE_ID] = {
-                    "sha256": hygiene_receipt["sha256"],
-                    "bytes": hygiene_receipt["bytes"],
-                    "required": reviewer in DIFF_HYGIENE_REQUIRED_REVIEWERS,
-                    "kind": "sensor",
-                }
         manifest = {
             "schema_version": "review_context.v1", "reviewer": reviewer,
             "round_id": row["round_id"], "context_access": access,
@@ -23075,7 +23141,7 @@ def _review_mutation_precheck_load(directory: Path, row: dict[str, Any]) -> dict
         return None
     receipt = row["mutation_precheck"]
     try:
-        payload = json.loads((directory / receipt["artifact"]).read_text(encoding="utf-8"))
+        payload = json.loads(_review_context_read(directory, receipt))
         return payload if isinstance(payload, dict) else None
     except (OSError, ValueError):
         return None
@@ -23135,7 +23201,7 @@ def _review_diff_hygiene_load(directory: Path, row: dict[str, Any]) -> dict[str,
         return None
     receipt = row["diff_hygiene_sensor"]
     try:
-        payload = json.loads((directory / receipt["artifact"]).read_text(encoding="utf-8"))
+        payload = json.loads(_review_context_read(directory, receipt))
         return payload if isinstance(payload, dict) else None
     except (OSError, ValueError):
         return None
@@ -30622,8 +30688,10 @@ def _review_overhead_model(
         )
     except Exception:  # noqa: BLE001 -- admission estimate must degrade cleanly if consumer scan fails
         contract_consumers = _empty_contract_consumers(base_available=bool(target.get("base")))
+    report_limit = _review_report_limit(target)
+    summary_reserve = {"reserved": "x" * (report_limit // 2)}
     bundle_text = _review_compact_with_consumers(
-        _review_compact_text(bundle_text, target, checks),
+        _review_compact_text(bundle_text, target, checks, summary_reserve, summary_reserve),
         contract_consumers,
     )
     try:
@@ -30685,6 +30753,10 @@ def _review_overhead_model(
             base_parts["role_rubric"] = _review_rubric_bytes(role)
         if access != "diff_only":
             base_parts["inventory"] = inventory
+            base_parts["mutation_report"] = report_limit
+            base_parts["report_manifest"] = 2 * REVIEW_REPORT_MANIFEST_BYTES
+            if role in DIFF_HYGIENE_REQUIRED_REVIEWERS:
+                base_parts[DIFF_HYGIENE_RESOURCE_ID] = report_limit
         if access == "diff_plus_spec_plus_artifacts":
             base_parts["task_artifacts"] = len(frozen.encode("utf-8"))
         if sensor_resource_bytes and (role in {"monitor", "maintainer"} or (role == "security" and strict_gates)):
