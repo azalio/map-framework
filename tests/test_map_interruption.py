@@ -274,13 +274,19 @@ def test_fresh_plan_after_archived_repair(workspace: Any):
     assert w.engine.finish_repair(op, w.branch)["stage"] == "done"
     assert w.engine.get_interruption_status("another") == {"status": "idle"}
     archive = w.directory.parent / "archive" / "previous"
-    archive.parent.mkdir()
-    w.directory.rename(archive)
-    w.directory.mkdir()
+    active = w.directory / "step_state.json"
+    dump(active, {**json.loads(active.read_bytes()), "workflow_status": "WORKFLOW_COMPLETE",
+                  "current_step_id": "COMPLETE", "current_step_phase": "COMPLETE"})
+    command = [sys.executable, str(ROOT / "src/mapify_cli/templates/map/scripts/map_orchestrator.py"),
+               "archive", "--branch", w.branch]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    archived = json.loads(result.stdout)
+    assert archived["status"] == "archived"
+    state = Path(archived["archive_file"])
+    assert state.name.startswith("step_state.completed-")
     plan = w.directory / "task_plan_feature.md"
     plan.write_text("# Task Plan: next\n### ST-001: next\n")
     journal = w.gitdir / "map-repairs" / op / "journal.json"
-    state = archive / "step_state.json"
     original, saved = journal.read_bytes(), state.read_bytes()
     assert w.engine.get_interruption_status(w.branch) == {"status": "idle"}
     for bad in ({"stage": "active"}, {"root": "/other"}, {"receipt": {}}, {"operation_id": "wrong"}):

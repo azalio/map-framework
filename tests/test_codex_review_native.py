@@ -3,12 +3,14 @@
 MAP_LIVE_CODEX_REVIEW=1 uv run pytest -m slow tests/test_codex_review_native.py -v
 Uses the installed/authenticated Codex CLI and its configured model.
 """
+import inspect
 import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 from typer.testing import CliRunner
@@ -29,6 +31,54 @@ def test_native_review_completes_with_host_proofs(tmp_path, monkeypatch, recover
 def run_progress_case(tmp_path, monkeypatch, *, collect: bool):
     """Use the same installed admission for the offline shape check and opted-in live run."""
     return _run_case(tmp_path, monkeypatch, False, 82, progress=True, collect=collect)
+
+
+def _probe_interrupt(client, thread):
+    """Hold a synthetic tool request open so the turn cannot finish before cancellation."""
+    deadline = time.monotonic() + 60
+    for request in (-2, -3, -4):
+        client.send({"id": request, "method": "turn/start", "params": {"threadId": thread, "environments": [],
+            "input": [{"type": "text", "text": "Synthetic cancellation test. Call review_context({}) once "
+                       "and wait for its result. Do not call any other tool."}]}})
+        identity = None
+        pending, finished = set(), {}
+        while identity is None or (identity not in pending and identity not in finished):
+            event = client.receive(deadline)
+            assert time.monotonic() < deadline
+            params = event.get("params", {})
+            if event.get("id") == request and "method" not in event:
+                assert "result" in event and "error" not in event
+                identity = event["result"]["turn"]["id"]
+                assert identity
+            elif (event.get("method") == "item/tool/call" and "id" in event
+                  and params.get("threadId") == thread and params.get("tool") == "review_context"):
+                # Withhold the synthetic result until the server interrupts this exact turn.
+                pending.add(params["turnId"])
+            elif event.get("method") == "turn/completed" and params.get("threadId") == thread:
+                finished[params["turn"]["id"]] = params["turn"]["status"]
+            else:
+                client.handle(event)
+        if identity in finished:
+            assert finished[identity] == "completed"
+            continue
+        started = time.monotonic()
+        client.send({"id": -1, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": identity}})
+        accepted = interrupted = False
+        while not (accepted and interrupted):
+            event = client.receive(deadline)
+            assert time.monotonic() < deadline
+            if event.get("id") == -1 and "method" not in event:
+                assert "result" in event and "error" not in event
+                accepted = True
+            else:
+                client.handle(event)
+                params = event.get("params", {})
+                if (event.get("method") == "turn/completed" and params.get("threadId") == thread
+                        and params["turn"]["id"] == identity):
+                    assert params["turn"]["status"] == "interrupted"
+                    interrupted = True
+        return time.monotonic() - started
+    raise AssertionError("No disposable turn requested the synthetic tool within three attempts")
 
 
 def _run_case(tmp_path, monkeypatch, recovery, files, *, progress, collect):
@@ -52,7 +102,7 @@ def _run_case(tmp_path, monkeypatch, recovery, files, *, progress, collect):
     (task / "spec_feature.md").write_text("# Task\nSet VALUE to 2 in every module_NN.py.\n")
     (task / "task_plan_feature.md").write_text("Update the constants and verify their exact values.\n")
     # Import only the fresh installed runtime, independent of pytest's shared modules.
-    harness = r'''
+    harness = inspect.getsource(_probe_interrupt) + r'''
 import json, os, subprocess, sys, time, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path('.map/scripts').resolve()))
@@ -108,51 +158,10 @@ if not collect:
     print(json.dumps({"files": len(paths), "shards": len(row["shards"]), "roles": sorted(expected)}))
     raise SystemExit(0)
 if progress:
-    # RPC replies and turn notifications can arrive in either order. The start
-    # reply supplies the identity, but the server may not yet have an active turn.
     stage = "native interrupt"
     client = driver.CodexReviewHost(timeout=60, isolated=True)
     try:
-        thread = client.start()
-        deadline = time.monotonic() + 60
-        client.send({"id": -2, "method": "turn/start", "params": {"threadId": thread, "environments": [],
-            "input": [{"type": "text", "text": "Synthetic cancellation check. Do not use any tools."}]}})
-        identity = None
-        active, finished = set(), set()
-        while identity is None or identity not in active:
-            event = client.receive(deadline)
-            assert time.monotonic() < deadline
-            if event.get("id") == -2 and "method" not in event:
-                assert "result" in event and "error" not in event
-                identity = event["result"]["turn"]["id"]
-                assert identity
-            else:
-                client.handle(event)
-                params = event.get("params", {})
-                if params.get("threadId") == thread:
-                    if event.get("method") == "turn/started":
-                        active.add(params["turn"]["id"])
-                    elif event.get("method") == "turn/completed":
-                        finished.add(params["turn"]["id"])
-            assert identity not in finished
-        started = time.monotonic()
-        assert started < deadline
-        client.send({"id": -1, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": identity}})
-        accepted = interrupted = False
-        while not (accepted and interrupted):
-            event = client.receive(deadline)
-            assert time.monotonic() < deadline
-            if event.get("id") == -1 and "method" not in event:
-                assert "result" in event and "error" not in event
-                accepted = True
-            else:
-                client.handle(event)
-                params = event.get("params", {})
-                if (event.get("method") == "turn/completed" and params.get("threadId") == thread
-                        and params["turn"]["id"] == identity):
-                    assert params["turn"]["status"] == "interrupted"
-                    interrupted = True
-        interrupt_seconds = time.monotonic() - started
+        interrupt_seconds = _probe_interrupt(client, client.start())
     finally:
         client.close()
 if recovery:

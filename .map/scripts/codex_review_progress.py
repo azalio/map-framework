@@ -151,6 +151,10 @@ class Reporter:
                 emit({"status": "progress", **self.frame()})
 
     def expired(self, exc: BudgetExpired) -> None:
+        key = self.driver.budget.key
+        if (key in self.schedule and key not in self.required and self.driver.cleanup == "complete"
+                and not set(exc.reasons) & {"host", "overall", "cleanup"}):
+            return  # The advisory result is recorded independently by the driver.
         self.reasons = tuple(dict.fromkeys((*self.reasons, *exc.reasons)))
         if self.first is None:
             self.first = self.frame()

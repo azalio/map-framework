@@ -8342,7 +8342,7 @@ def _clip_probe_output(text: str) -> str:
 def _assert_shared_execution_ownership(directory: Path) -> None:
     ledger_path = directory / "review-verdict-ledger.json"
     if ledger_path.exists():
-        ledger = json.loads(ledger_path.read_text())
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
         if not isinstance(ledger, dict):
             raise ValueError("Corrupt execution ownership ledger")
         for check in ledger.get("execution_checks", {}).values():
@@ -12487,8 +12487,8 @@ def record_review_objection(
         }
 
     try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {"status": "error", "message": f"review-verdict-ledger.json is unreadable: {exc}"}
 
     finding = next(
@@ -13354,6 +13354,26 @@ def capture_review_output(
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
+    retired: list[Path] = []
+
+    def store_capture(path: Path, previous: dict[str, Any], value: dict[str, Any]) -> Path:
+        # A recheck must not overwrite the bytes still witnessed by the ledger.
+        # Alternate between two local names and switch only at ledger publication.
+        alternate = path.with_suffix(".recheck.json")
+        prior = previous.get("artifact")
+        if prior == str(path.relative_to(root)):
+            retired.append(path)
+            path = alternate
+        elif prior == str(alternate.relative_to(root)):
+            retired.append(alternate)
+        _write_json_file(path, value)
+        return path
+
+    def publish() -> None:
+        _write_json_file(root / "review-verdict-ledger.json", ledger)
+        for old in retired:
+            old.unlink(missing_ok=True)
+
     if shard:
         captured = row.setdefault("shard_receipts", {}).setdefault(key, {})
         missing = [sid for sid in shard_ids if sid != shard and sid not in captured]
@@ -13367,8 +13387,7 @@ def capture_review_output(
                 raise ValueError("Review snapshot or policy changed during shard merge")
         shard_dir = root / "review-shards" / round_id.encode().hex() / (ordering or "default") / shard
         shard_dir.mkdir(parents=True, exist_ok=True)
-        shard_artifact = shard_dir / f"shard-{reviewer}.json"
-        _write_json_file(shard_artifact, incoming)
+        shard_artifact = store_capture(shard_dir / f"shard-{reviewer}.json", captured.get(shard, {}), incoming)
         captured[shard] = {
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
@@ -13376,20 +13395,19 @@ def capture_review_output(
         if missing:
             # Intent: a partial set of shards never produces the canonical capture, so completeness stays INCOMPLETE.
             row.get("receipts", {}).pop(key, None)
-            _write_json_file(root / "review-verdict-ledger.json", ledger)
+            publish()
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)
-    artifact = directory / f"review-agent-{reviewer}.json"
-    _write_json_file(artifact, data)
+    artifact = store_capture(directory / f"review-agent-{reviewer}.json", row.get("receipts", {}).get(key, {}), data)
     row.setdefault("receipts", {})[f"{ordering or 'default'}:{reviewer}"] = {
         "artifact": str(artifact.relative_to(root)), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "snapshot_evidence": "tool_witnessed", "coverage_evidence": "self_reported",
         "target": row["target"], "policy_hash": row["policy_hash"],
         "capability_enforcement": row["capability"]["status"], "capability_reason": row["capability"]["reason"],
     }
-    _write_json_file(root / "review-verdict-ledger.json", ledger)
+    publish()
     return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
 
 
@@ -14226,6 +14244,11 @@ def write_review_verdict_ledger(
     def _read_source(raw: str, path: str, label: str) -> str:
         """Return the payload for one reviewer, preferring an on-disk file."""
         if path:
+            if admitted is not None:
+                key = ("reverse:" if label.startswith("reverse ") else "default:") + label.removeprefix("reverse ")
+                alternate = Path(path).with_suffix(".recheck.json")
+                if admitted.get("receipts", {}).get(key, {}).get("artifact") == str(alternate.relative_to(branch_dir)):
+                    path = str(alternate)
             if admitted is not None and admitted.get("shards") and label.removeprefix("reverse ") in roster:
                 name = label.removeprefix("reverse ")
                 ordering = "reverse" if label.startswith("reverse ") else "default"
@@ -14883,8 +14906,8 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
         }
 
     try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {
             "status": "error",
             "message": (
@@ -19089,6 +19112,10 @@ def _require_review_delivery_current(row: dict[str, Any], branch: str) -> None:
         raise ValueError("Review snapshot, policy or bundle changed during context delivery")
 
 
+def _review_session_id(round_id: str, context_id: str, reviewer: str, ordering: str, agent_id: str) -> str:
+    return hashlib.sha256(json.dumps([round_id, context_id, reviewer, ordering, agent_id]).encode()).hexdigest()
+
+
 @_review_transaction
 def bind_review_context(
     reviewer: str, context_id: str, agent_id: str, round_id: str, *,
@@ -19108,7 +19135,7 @@ def bind_review_context(
     available = {"manifest": {"sha256": context_id, "bytes": len(raw)}, **manifest["resources"]}
     required = {name: metadata for name, metadata in available.items() if metadata.get("required", True)}
     ordering = ordering or "default"
-    session_id = hashlib.sha256(json.dumps([round_id, context_id, reviewer, ordering, agent_id]).encode()).hexdigest()
+    session_id = _review_session_id(round_id, context_id, reviewer, ordering, agent_id)
     shard = registered.get("shard", "")
     session = row.setdefault("context_sessions", {}).setdefault(session_id, {
         **({"shard": shard} if shard else {}),

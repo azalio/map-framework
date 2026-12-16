@@ -123,3 +123,28 @@ def test_stalls_without_optimizations(repo, monkeypatch, reason):
         assert delivery.refresh()["pending_chunk"]["offset"] == 0
     print(json.dumps({"reason": reason, "uncached_computations": before_inspection,
                       "replays": max(0, len(replies) - 1), "elapsed": budget.overall}))
+
+
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_interrupt_waits_for_outstanding_call_after_fast_turn(reply_first):
+    client = Mock()
+
+    def done(turn, status):
+        return {"method": "turn/completed", "params": {"threadId": "thread",
+                "turn": {"id": turn, "status": status}}}
+
+    response = {"id": -3, "result": {"turn": {"id": "held"}}}
+    request = {"method": "item/tool/call", "id": 8, "params": {"threadId": "thread",
+               "turnId": "held", "tool": "review_context"}}
+    success = {"id": -1, "result": {}}
+    cancelled = done("held", "interrupted")
+    client.receive.side_effect = [
+        done("fast", "completed"), {"id": -2, "result": {"turn": {"id": "fast"}}},
+        *([response, request] if reply_first else [request, response]),
+        *([success, cancelled] if reply_first else [cancelled, success]),
+    ]
+    assert native._probe_interrupt(client, "thread") >= 0
+    assert [call.args[0]["method"] for call in client.send.call_args_list] == [
+        "turn/start", "turn/start", "turn/interrupt"]
+    assert client.send.call_args.args[0]["params"]["turnId"] == "held"
+    assert all(call.args[0] != request for call in client.handle.call_args_list)

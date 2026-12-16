@@ -231,7 +231,7 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
     command = [sys.executable, str(SCRIPTS / "codex_review_runner.py"), "--branch", "feature",
                "--host-timeout", "8", "--inactivity-timeout", "60"]
     log = injection / "driver.log"
-    with ReviewProcessLifecycle(directory) as lifecycle, log.open("w") as output:
+    with ReviewProcessLifecycle(directory, supervisor="codex_review_supervisor.py") as lifecycle, log.open("w") as output:
         lifecycle.recover(lambda: (injection / "release").touch())
         lifecycle.recover(lambda: (injection / "echo").touch())
         lifecycle.recover(lambda: (injection / "deny").unlink(missing_ok=True))
@@ -292,3 +292,54 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=LOAD_DEADLINE)
+
+
+def test_finalization_refreshes_owner_and_alarm_before_checkpoint(tmp_path):
+    supervisor = host.supervisor
+    budget = timing.Budget(timing.Limits.parse(delivery_timeout=10, review_timeout=50, host_timeout=20))
+    budget.select("default:monitor")
+    with supervisor.supervising(budget, tmp_path, -1) as control:
+        import signal
+        reader = control.reader = Mock()
+        observations = []
+
+        def observe():
+            update = reader.update.call_args.args[0]
+            observations.append((update["snapshot"]["phase"], update["deadline"] - time.monotonic(),
+                                 signal.getitimer(signal.ITIMER_REAL)[0]))
+
+        budget.on_transition = observe
+        with supervisor.work(budget, "ack"):
+            observe()
+            budget.progress(finalized=True)
+        old, new = observations
+        assert old[0] == "delivery" and 0 < old[1] <= 10
+        assert new[0] == "review" and 10 < new[1] <= 20 and 10 < new[2] <= 20
+
+
+def test_catalog_cleanup_interruption_never_releases_reader(tmp_path):
+    supervisor = host.supervisor
+    control = supervisor.Driver(timing.Budget(timing.Limits()), tmp_path, -1)
+    reader = object.__new__(supervisor.Reader)
+    reader.driver = control
+    reader.stopped = False
+    reader.control = Mock()
+    control.reader = reader
+    reader.wait = Mock(side_effect=[timing.BudgetExpired(("host",)), 0])
+    with pytest.raises(timing.BudgetExpired):
+        reader.close(None)
+    assert control.reader is reader and control.cleanup != "complete"
+    reader.close(timing.BudgetExpired(("host",)))
+    assert control.reader is None and control.cleanup == "complete"
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_preflight_timeout_is_retryable_on_both_paths(tmp_path, monkeypatch, isolated):
+    supervisor = host.supervisor
+    monkeypatch.setattr(supervisor, "_live_group", Mock(side_effect=subprocess.TimeoutExpired("ps", 1)))
+    launch = Mock(side_effect=AssertionError("launch without inspection"))
+    monkeypatch.setattr(supervisor.subprocess, "Popen", launch)
+    with (supervisor.supervising(timing.Budget(timing.Limits()), tmp_path, -1),
+          pytest.raises(host.TransportInterrupted)):
+        host.CodexReviewHost(executable=sys.executable, timeout=5, isolated=isolated)
+    launch.assert_not_called()

@@ -416,10 +416,17 @@ def _require_completed_repairs(root: Path, gitdir: Path) -> None:
         branches.add(root / ".map" / journal["branch"])
     if not pending:
         raise RepairError("Empty repair storage without workflow state")
-    # Other branches may still have the original state in place.
+    # The orchestrator archives in place. Older workflows may instead have
+    # moved their entire branch directory under .map/archive.
+    paths = []
     for entry in [*branches, *(archive.iterdir() if archive.is_dir() else ())]:
-        state_path = entry / "step_state.json"
-        if entry.is_symlink() or not state_path.is_file():
+        if entry.is_symlink():
+            continue
+        paths.append(entry / "step_state.json")
+        paths.extend(path for path in entry.glob("step_state.completed-*.json")
+                     if re.fullmatch(r"step_state\.completed-\d{8}T\d{6}(?:\d{6})?Z\.json", path.name))
+    for state_path in paths:
+        if state_path.is_symlink() or not state_path.is_file():
             continue
         state = _read(state_path)
         completed = state.get("completed_repair_operations", {})

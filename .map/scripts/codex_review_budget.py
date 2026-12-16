@@ -64,6 +64,7 @@ class Job:
     context_id: str = ""
     agent_id: str = ""
     journal_sha256: str = ""
+    credited_ack: str = ""
 
 
 class Budget:
@@ -79,6 +80,7 @@ class Budget:
         self._operation_start = 0.0
         self._startup: float | None = None
         self._last = self.clock()
+        self.refresh_deadline: Callable[[], None] | None = None
         self.on_transition: Callable[[], None] | None = None
 
     @property
@@ -120,8 +122,14 @@ class Budget:
         job.context_id = session["context_id"]
         job.agent_id = session["agent_id"]
         job.journal_sha256 = ""
+        job.credited_ack = ""
         job.phase = "delivery"
         self.check()
+        self._transition()
+
+    def _transition(self) -> None:
+        if self.refresh_deadline:
+            self.refresh_deadline()
         if self.on_transition:
             self.on_transition()
 
@@ -188,8 +196,8 @@ class Budget:
             job.phase = "review"
         job.inactivity = 0.0
         job.last_progress_utc = time.time()
-        if finalized and self.on_transition:
-            self.on_transition()
+        if finalized:
+            self._transition()
 
     @contextmanager
     def startup(self) -> Iterator[None]:

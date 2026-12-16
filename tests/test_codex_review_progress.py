@@ -171,8 +171,10 @@ def test_periodic_reporting_during_wait_and_host_work(repo, monkeypatch, capsys)
     def observe():
         records(capsys)
         start = time.monotonic()
-        time.sleep(.45)
-        periodic = [item for item in records(capsys) if item.get("phase") == "delivery"]
+        periodic = []
+        while len(periodic) < 2 and time.monotonic() - start < 5:
+            time.sleep(.01)
+            periodic.extend(item for item in records(capsys) if item.get("phase") == "delivery")
         assert 2 <= len(periodic) <= 2 + (time.monotonic() - start) / .05
         assert all(event["completed"] == 0 and event["scheduled"] == 1 for event in periodic)
         return periodic
@@ -290,3 +292,22 @@ def test_terminal_cli_does_not_recommend_resuming(repo, monkeypatch, capsys):
     assert "rerun this command" not in record["recovery"].lower()
     assert record["resumable"] is False
     assert (ROOT / "review-verdict-ledger.json").read_bytes() == before
+
+
+def test_advisory_inactivity_does_not_request_required_resume(repo, monkeypatch):
+    admit("full")
+
+    def collect(branch, round_id, role, *args):
+        if role == "complexity_lens":
+            raise driver.BudgetExpired(("inactivity",))
+        control = driver.supervisor.current()
+        control.report.captures.add(control.budget.key)
+        return {"status": "success", "reviewer": role}
+
+    monkeypatch.setattr(driver, "_collect_role", collect)
+    assert driver.run("feature")["status"] == "success"
+    assert row()["advisory_results"]["default:complexity_lens"]["status"] == "timeout"
+    report = summary()
+    assert report["collection_status"] == "complete"
+    assert report["status"] == "collected" and not report["resumable"]
+    assert report["reasons"] == [] and "verdict" in report["recovery"]

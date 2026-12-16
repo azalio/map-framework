@@ -15,7 +15,9 @@ from tests.load_tolerance import LOAD_DEADLINE, run_ps
 
 
 class ReviewProcessLifecycle:
-    def __init__(self, root: Path, timeout: float = LOAD_DEADLINE):
+    def __init__(self, root: Path, timeout: float = LOAD_DEADLINE, *,
+                 supervisor: str = "review_check_supervisor.py"):
+        self.supervisor = supervisor
         self.root = root.resolve()
         self.timeout = timeout
         self._recoveries: list[Callable[[], object]] = []
@@ -59,7 +61,7 @@ class ReviewProcessLifecycle:
             raise RuntimeError("Cannot parse process ownership inspection")
         # Observation only. No PID from this snapshot is ever signalled. Include
         # zombie anchors to retain group association until runtime reaps them.
-        owners = [row for row in rows if "review_check_supervisor.py" in row[4]
+        owners = [row for row in rows if self.supervisor in row[4]
                   and str(self.root) + "/" in row[4]]
         groups = {row[2] for row in owners}
         owned = {row[0] for row in owners}

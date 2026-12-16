@@ -8,6 +8,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -219,6 +220,38 @@ class Delivery:
         text = json.dumps(payload)
         return {"success": False, "contentItems": [{"type": "inputText", "text": text}]}
 
+    def _seed_lookup(self, resource: str) -> None:
+        """Map acknowledged source records to the coordinates used by optional reads."""
+        side, _, path = resource.partition(":")
+        if side not in ("base", "current"):
+            return
+        root = self.directory.parents[1]
+        row = runner._read_review_ledger(root)["convergence"]["rounds"][-1]
+        session = runner._review_delivery_session(row, self.state["session_id"], self.state["agent_id"])
+        for name, metadata in session["available"].items():
+            if not name.startswith("source_") or metadata.get("path") != path:
+                continue
+            required = "source_pack" if "source_pack" in session["required"] else name
+            if (required not in session["required"]
+                    or session["offsets"].get(required) != session["required"][required]["bytes"]):
+                return
+            source = json.loads(runner._review_context_read(root, metadata))
+            if source.get("windowed"):
+                for hunk in source["hunks"]:
+                    lines = hunk[side].splitlines()
+                    if lines:
+                        start = hunk[side + "_start"]
+                        self._merge_range(resource, [start, 0], [start + len(lines), 0])
+            else:
+                self._merge_range(resource, [1, 0], self._end_position([1, 0], source[side + "_content"]))
+            return
+
+    @staticmethod
+    def _end_position(start: list[int], text: str) -> list[int]:
+        content = text.encode("utf-8")
+        lines = content.count(b"\n")
+        return [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
+
     def _record_lookup(self, read: dict[str, Any], chunk: dict[str, Any]) -> bool:
         """Merge intact pages in source coordinates, independent of the requested window."""
         arguments = read["arguments"]
@@ -231,10 +264,13 @@ class Delivery:
         if read["offset"] and "position" not in read:
             return False
         start = read.get("position", [arguments.get("start_line", 1), 0])
-        content = chunk["content"].encode("utf-8")
-        lines = content.count(b"\n")
-        end = [start[0] + lines, len(content.rsplit(b"\n", 1)[-1]) if lines else start[1] + len(content)]
+        end = self._end_position(start, chunk["content"])
         read["position"] = end
+        if not read["offset"]:
+            self._seed_lookup(resource)
+        return self._merge_range(resource, start, end)
+
+    def _merge_range(self, resource: str, start: list[int], end: list[int]) -> bool:
         ranges = self.read_ranges.setdefault(resource, [])
         if start == end or any(left <= start and end <= right for left, right in ranges):
             return False
@@ -281,6 +317,7 @@ class Delivery:
         # Record both exact host completion and the intact outer echo before
         # touching the authoritative ledger. An interrupted ACK is replayable.
         self.pending["delivered"] = True
+        self.pending["delivered_utc"] = time.time()
         self._journal()
         if "finalization_token" in self.pending:
             self.finalization_token = self.pending["finalization_token"]
@@ -303,6 +340,10 @@ class Delivery:
             control = supervisor.current()
             if advanced and control and control.report and control.budget.key:
                 control.report.acknowledge(control.budget.key, chunk["next_offset"] - chunk["offset"])
+        if advanced and self.budget is not None:
+            self.budget.progress()
+            if "read" not in self.pending and self.budget.job:
+                self.budget.job.credited_ack = checkpoint._digest(runner._review_chunk_key(chunk))
         self.pending = None
         if self.read_cursor is None and not self.read_ranges:
             self.pending_file.unlink(missing_ok=True)
@@ -311,8 +352,6 @@ class Delivery:
         else:
             self._journal()
         self.transfers += 1
-        if advanced and self.budget is not None:
-            self.budget.progress()
 
 
 def _saved_review(branch: str, row: dict[str, Any], context_id: str, role: str, ordering: str,
@@ -629,6 +668,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
             roles.append("complexity_lens")
         pending = [(ordering, shard, role) for ordering in orderings for shard in shard_ids
                    for role in (list(reversed(roles)) if ordering == "reverse" else roles)]
+        reusable = {}
         for ordering, shard, role in pending:
             key = runner._review_session_key(ordering or "default", role, shard)
             report.schedule[key] = {"reviewer": role, "ordering": ordering or "default", "shard": shard}
@@ -641,6 +681,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                     _, prior = _saved_review(branch, row, built_by_shard[shard]["prompts"][role]["context_transport"]["context_id"],
                                              role, ordering, shard, rechecks[shard])
                 if prior:
+                    reusable[key] = prior
                     report.captures.add(key)
         results = []
         groups: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
@@ -654,11 +695,20 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                     control.cleanup_until = None
                     control.timeout = None
                 try:
-                    budget.select(key)
-                    account.transition()
-                    result = _collect_role(branch, row["round_id"], role, built_by_shard[shard]["prompts"][role],
-                                           ordering, shard, rechecks[shard], budget)
                     budget.check()
+                    if key in reusable:
+                        result = reusable[key]
+                    else:
+                        budget.select(key)
+                        account.transition()
+                        result = _collect_role(branch, row["round_id"], role, built_by_shard[shard]["prompts"][role],
+                                               ordering, shard, rechecks[shard], budget)
+                        # Cleanup after a committed capture still costs round time.
+                        # A completed reader no longer has a per-job deadline.
+                        if key in report.captures:
+                            report.last = report.frame()
+                            budget.select(None)
+                        budget.check()
                 except BudgetExpired as exc:
                     report.expired(exc)
                     # A blocked owner, exhausted round or shared host stall
@@ -676,8 +726,9 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                         continue
                     result = {"status": "unavailable", **job, "reason": str(exc)}
                 finally:
-                    report.last = report.frame()
-                    budget.select(None)
+                    if budget.key is not None:
+                        report.last = report.frame()
+                        budget.select(None)
                 if role == "complexity_lens":
                     with supervisor.work(budget, "record_lens"):
                         require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))

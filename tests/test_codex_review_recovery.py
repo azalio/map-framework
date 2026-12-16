@@ -81,6 +81,7 @@ def test_restart_on_either_side_of_ack(admitted, monkeypatch, committed, jump):
                 spend(self, 40)
             else:
                 assert self.budget.job.delivery >= 40
+                assert (self.budget.job.inactivity < 40) == committed
                 assert 40 <= self.budget.overall < 7200
             return super().turn(message)
 
@@ -335,3 +336,204 @@ def test_restart_inside_optional_unicode_page_and_ignore_overlapping_replay(repo
     assert before["context_active"] == after["context_active"]
     session = before["context_active"][JOB]
     assert before["context_sessions"][session]["offsets"] == after["context_sessions"][session]["offsets"]
+
+
+def test_resealed_negative_counter_is_refused(paused, monkeypatch):
+    data = saved()
+    data.pop("checksum")
+    data["jobs"][JOB]["review"] = -2
+    data["checksum"] = driver.checkpoint._digest(data)
+    seal = ROOT / "review-context-delivery" / data["account"] / "generation.json"
+    seal.write_text(json.dumps({key: data[key] for key in ("generation", "checksum")}))
+    BUDGET.write_text(json.dumps(data))
+    before = [p.read_bytes() for p in (BUDGET, LEDGER, seal)]
+    launch = Mock(side_effect=AssertionError("invalid counters reached a reader"))
+    monkeypatch.setattr(driver, "CodexReviewHost", launch)
+    with pytest.raises(REFUSALS):
+        driver.run("feature")
+    assert before == [p.read_bytes() for p in (BUDGET, LEDGER, seal)]
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("cut", ["seal", "ledger"])
+def test_initial_account_publication_retries(admitted, monkeypatch, cut):
+    write = runner._write_json_file
+
+    def fail(path, value):
+        if (cut == "seal" and path.name == "generation.json") or (cut == "ledger" and path.name == LEDGER.name):
+            raise OSError("publication interrupted")
+        write(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_json_file", fail)
+        with pytest.raises((OSError, host.HostError), match="publication interrupted"):
+            driver.run("feature")
+    assert "codex_budget_id" not in row() and not admitted.resumed
+    assert driver.run("feature")["status"] == "success"
+
+
+def test_failed_seal_keeps_last_matching_checkpoint(paused, monkeypatch):
+    write = runner._write_json_file
+    before = BUDGET.read_bytes()
+
+    def fail(path, value):
+        if path.name == "generation.json":
+            raise OSError("seal interrupted")
+        write(path, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_json_file", fail)
+        with pytest.raises((OSError, host.HostError), match="seal interrupted"):
+            driver.run("feature")
+    assert BUDGET.read_bytes() == before
+    assert driver.run("feature")["status"] == "success"
+
+
+def test_completed_capture_reused_after_job_expiry(admitted, monkeypatch):
+    class LateCleanup(admitted):
+        def close(self):
+            clock = self.budget.clock
+            self.budget.clock = lambda: clock() + 1000
+
+    monkeypatch.setattr(driver, "CodexReviewHost", LateCleanup)
+    first = driver.run("feature")
+    assert row()["receipts"][JOB] and saved()["jobs"][JOB]["inactivity"] >= 120
+    assert first["status"] == "success"
+    assert driver.run("feature")["reviewers"][0]["reused"]
+    assert admitted.resumed == [""]
+
+
+def test_rejected_capture_does_not_change_previous_report(admitted):
+    assert driver.run("feature")["status"] == "success"
+    prior = row()["receipts"][JOB]
+    path = ROOT / prior["artifact"]
+    before = path.read_bytes()
+    replacement = json.dumps({**json.loads(before), "summary": "New review"})
+    guard = runner._review_publish_guard.set(Mock(side_effect=driver.BudgetExpired(("review",))))
+    try:
+        with pytest.raises(driver.BudgetExpired):
+            runner.capture_review_output("monitor", replacement, "resume", branch="feature")
+    finally:
+        runner._review_publish_guard.reset(guard)
+    assert row()["receipts"][JOB] == prior and path.read_bytes() == before
+    assert driver.run("feature")["reviewers"][0]["reused"]
+
+
+def test_ambiguous_ledger_rejected_by_all_readers(admitted):
+    bad = b'{"findings_registry":[],"findings_registry":[{"id":"RVF-001"}]}'
+    LEDGER.write_bytes(bad)
+    for check in (runner._read_review_ledger, runner._assert_shared_execution_ownership):
+        with pytest.raises(ValueError, match="Duplicate"):
+            check(ROOT)
+    result = runner.record_review_objection("RVF-001", "no_new_fact", "same", branch="feature")
+    assert result["status"] == "error" and "Duplicate" in result["message"]
+    assert LEDGER.read_bytes() == bad and not (ROOT / "review-objections.json").exists()
+
+
+def test_replacement_committed_before_bind_keeps_charges(paused, monkeypatch):
+    prior = saved()["jobs"][JOB]
+    probe_calls = []
+
+    class Replacement(paused):
+        def start(self, thread_id=""):
+            if thread_id == "thread":
+                raise host.MissingThread("thread missing")
+            return "next"
+
+        def probe(self, context_id):
+            probe_calls.append(context_id)
+            return {**super().probe(context_id), "thread_id": "next"}
+
+        def turn(self, message):
+            new = row()["context_sessions"][self.budget.job.session_id]
+            assert new["agent_id"] == "next" and set(new["offsets"]) <= {"prompt"}
+            assert self.budget.job.delivery >= prior["delivery"]
+            assert self.budget.job.phase == "delivery"
+            return super().turn(message)
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Replacement)
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_record_codex_host_capability", Mock(side_effect=host.HostError("cut after bind")))
+        with pytest.raises(host.HostError, match="cut after bind"):
+            driver.run("feature")
+    assert row()["context_active"][JOB] != saved()["jobs"][JOB]["session_id"]
+    assert driver.run("feature")["status"] == "success"
+    assert probe_calls == [prior["context_id"]] * 2
+    assert runner._review_capability_verified(row(), ROOT)
+
+
+def test_restart_after_resize_before_journal(repo, monkeypatch):
+    delivery = transport.admitted_delivery()
+    reply = delivery.respond({"arguments": {}, "callId": "call"})
+    transport.complete_result(delivery, reply, text="truncated")
+    original = delivery.refresh()["pending_chunk"]
+    with monkeypatch.context() as fault:
+        fault.setattr(delivery, "_journal", Mock(side_effect=OSError("cut on shrink")))
+        with pytest.raises(OSError, match="cut on shrink"):
+            delivery.respond({"arguments": {}, "callId": "smaller"})
+    state = delivery.refresh()
+    small = state["pending_chunk"]
+    assert small["next_offset"] < original["next_offset"]
+    resumed = driver.Delivery("feature", "host", state)
+    reply = resumed.respond({"arguments": {}, "callId": "retry"})
+    assert resumed.refresh()["pending_chunk"] == small
+    assert len(json.loads(reply["contentItems"][0]["text"])["content"].encode()) == small["next_offset"]
+    transport.complete_result(resumed, reply, "retry")
+    assert resumed.refresh()["remaining"][0]["offset"] == small["next_offset"]
+
+
+def test_acknowledged_revision_lookup_is_replay(admitted, monkeypatch):
+    class Reread(admitted):
+        def turn(self, message):
+            report = super().turn(message)
+            page(self, "finish")
+            spend(self, 15)
+            assert "value = 2" in page(self, "same", resource_id="current:first.py")["content"]
+            assert self.budget.job.inactivity >= 15
+            page(self, "line", resource_id="current:first.py", start_line=1, end_line=1)
+            assert self.budget.job.inactivity >= 15
+            return report
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Reread)
+    assert driver.run("feature")["status"] == "success"
+
+
+def test_acknowledged_windows_leave_unseen_lines_eligible(repo, monkeypatch):
+    from tests.test_review_windowed_sources import BIG, seed_big, sparse_edit
+    seed_big(sparse_edit)
+    assert runner.begin_review_run(branch="feature", provider="codex", mode="lightweight",
+                                   round_id="resume", base_ref="main")["status"] == "success"
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+
+    class Windows(transport.SimulatedHost):
+        def turn(self, message):
+            report = super().turn(message)
+            page(self, "finish")
+            spend(self, 15)
+            seen = page(self, "seen", resource_id="current:" + BIG, start_line=101, end_line=101)
+            assert "CHANGED" in seen["content"] and self.budget.job.inactivity >= 15
+            unseen = page(self, "unseen", resource_id="current:" + BIG, start_line=800, end_line=800)
+            assert "step_00799" in unseen["content"] and self.budget.job.inactivity < 15
+            return report
+
+    monkeypatch.setattr(Windows, "interrupt_once", False)
+    monkeypatch.setattr(driver, "CodexReviewHost", Windows)
+    assert driver.run("feature")["status"] == "success"
+
+
+def test_recovery_after_seal_before_publish(paused, monkeypatch):
+    replace = Path.replace
+
+    def stop(source, target):
+        if source.name == "pending-budget.json":
+            raise OSError("sealed before rename")
+        return replace(source, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", stop)
+        with pytest.raises((OSError, host.HostError), match="sealed before rename"):
+            driver.run("feature")
+    with pytest.raises(REFUSALS, match="Uncertain review interruption"):
+        driver.run("feature")
+    assert driver.run("feature", overall_timeout=7300, extend_reason="reconcile")["status"] == "success"
+    assert saved()["overall"] >= 7200

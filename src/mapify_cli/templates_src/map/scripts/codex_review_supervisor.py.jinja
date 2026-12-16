@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -91,7 +91,9 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
     try:
         yield driver
     except BudgetExpired as exc:
-        if driver.timeout is None:
+        if driver.reader is not None:
+            driver.cleanup = "blocked"
+        elif driver.timeout is None:
             # A local timeout before startup has no native work to reap.
             record = _pending(driver.snapshot(), list(exc.reasons))
             driver.timeout = record
@@ -130,14 +132,20 @@ def work(budget: Budget | None, name: str, legacy: float | None = None) -> Itera
             yield
             return
         finish = driver.watch(legacy)
-        with _timer(finish, legacy):
-            yield
-            budget.check(legacy)
+        with _timer(finish, legacy) as rearm:
+            # Finalization can switch phase while the ACK callback still owns
+            # this operation. Keep its original host and legacy deadlines.
+            budget.refresh_deadline = lambda: rearm(driver.watch(legacy))
+            try:
+                yield
+                budget.check(legacy)
+            finally:
+                budget.refresh_deadline = None
     driver.watch(legacy)
 
 
 @contextmanager
-def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Iterator[None]:
+def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Iterator[Callable[[float], None]]:
     # A raising signal handler interrupts even a blocking flock or pipe write.
     # Preserve a caller's earlier alarm, including an embedding test deadline.
     prior = signal.getsignal(signal.SIGALRM)
@@ -147,6 +155,11 @@ def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Ite
     def arm() -> None:
         delay = min(finish, previous) - time.monotonic()
         signal.setitimer(signal.ITIMER_REAL, max(.000001, min(delay, 1e9)))
+
+    def rearm(deadline: float) -> None:
+        nonlocal finish
+        finish = deadline
+        arm()
 
     def expire(signum: int, frame: Any) -> None:
         nonlocal previous
@@ -176,7 +189,7 @@ def _timer(finish: float, legacy: float | None, *, cleanup: bool = False) -> Ite
     signal.signal(signal.SIGALRM, expire)
     try:
         arm()
-        yield
+        yield rearm
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, prior)
@@ -227,7 +240,7 @@ class Reader:
 
     def close(self, error: BaseException | None) -> None:
         driver = self.driver
-        driver.reader = None
+        driver.cleanup = "pending"
         reasons = list(error.reasons) if isinstance(error, BudgetExpired) else []
         if reasons:
             driver.timeout = _pending(driver.snapshot(), reasons)
@@ -235,15 +248,18 @@ class Reader:
         if not self.stopped:
             with suppress(OSError):
                 self.control.sendall((json.dumps({"stop": True, "reasons": reasons}) + "\n").encode())
+        self.stopped = True
         self.control.close()
         try:
             status = self.wait(driver.cleanup_wait() if reasons else max(0, limit - time.monotonic()))
         except subprocess.TimeoutExpired:
             status = -1
-        if status == 2:
-            if not reasons:
+        if status in (0, 2):
+            driver.reader = None
+            driver.cleanup = "complete"
+            if status == 2 and not reasons:
                 raise ValueError("Codex reader startup failed. Check process inspection and the native executable")
-        elif status != 0:
+        else:
             driver.cleanup = "blocked"
             if not reasons:
                 driver.timeout = _pending(driver.snapshot(), ["cleanup"])

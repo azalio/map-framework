@@ -53,8 +53,10 @@ def _limits(value: Any) -> Limits:
 
 
 def _validate_job(value: Any) -> Job:
-    _require(isinstance(value, dict) and value.keys() == asdict(Job()).keys())
+    # Earlier v1 checkpoints predate the one-shot ACK credit marker.
+    _require(isinstance(value, dict) and (value.keys() | {"credited_ack"}) == asdict(Job()).keys())
     job = Job(**value)
+    _require(isinstance(job.credited_ack, str) and len(job.credited_ack) in (0, 64))
     _require(job.phase in ("delivery", "review"))
     _require(all(_number(getattr(job, key)) for key in ("delivery", "review", "host_time", "inactivity")))
     _require(job.last_progress_utc is None or _number(job.last_progress_utc))
@@ -77,7 +79,8 @@ def _account_directory(directory: Path, account: str) -> Path:
     return target
 
 
-def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> None:
+def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> dict[str, Job]:
+    jobs = {}
     _require(record.get("schema") == SCHEMA and record.get("round_id") == row["round_id"])
     _require(record.get("binding") == _binding(row))
     _require(record["account"] == row["codex_budget_id"])
@@ -100,12 +103,28 @@ def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> N
     _require(not seal.is_symlink() and seal.is_file() and runner._review_json(seal.read_text()) == {
         "generation": record["generation"], "checksum": _digest(record)})
     for key, value in record["jobs"].items():
-        job = _validate_job(value)
+        job = jobs[key] = _validate_job(value)
         if not job.session_id:
             continue
         sid = row.get("context_active", {}).get(key)
         session = runner._review_delivery_session(row, sid)
         if (job.session_id, job.context_id, job.agent_id) != (sid, session["context_id"], session["agent_id"]):
+            # bind_review_context can commit before the driver records its new
+            # identity. Only accept an actual replacement within this same job.
+            old = row["context_sessions"].get(job.session_id)
+            if sid != job.session_id and session["context_id"] == job.context_id and old:
+                _require(old["agent_id"] == job.agent_id and old["context_id"] == job.context_id)
+                for identity, member in ((job.session_id, old), (sid, session)):
+                    _require(runner._review_session_key(member["ordering"], member["reviewer"],
+                                                        member.get("shard", "")) == key)
+                    _require(identity == runner._review_session_id(row["round_id"], member["context_id"],
+                                                                  member["reviewer"], member["ordering"],
+                                                                  member["agent_id"]))
+                _require(session["agent_id"] != job.agent_id and not session.get("pending")
+                         and set(session["offsets"]) <= {"prompt"})
+                job.session_id, job.agent_id = sid, session["agent_id"]
+                job.phase, job.journal_sha256, job.credited_ack = "delivery", "", ""
+                continue
             # A pre-upgrade manifest will go through the existing fresh-reader path.
             manifest = row["context_manifests"][session["context_id"]]
             if manifest.get("runner_schema") == runner.REVIEW_CONTEXT_RUNNER_SCHEMA:
@@ -116,8 +135,19 @@ def _validate(record: dict[str, Any], row: dict[str, Any], directory: Path) -> N
             saved = read_journal(journal, session, sid)
             if record["status"] == "paused" and job.journal_sha256:
                 _require(_digest(saved) == job.journal_sha256)
+            chunk = saved.get("chunk")
+            if (record["status"] == "paused" and job.journal_sha256 and saved.get("schema") == "codex_delivery.v1"
+                    and saved.get("delivered") and saved.get("host_completed") and not saved.get("read")
+                    and chunk and session["offsets"].get(chunk["resource_id"]) == chunk["next_offset"]
+                    and job.credited_ack != _digest(runner._review_chunk_key(chunk))):
+                # ACK committed before the caller could account for it. Save the
+                # marker in the next generation even if the reader fails to start.
+                job.inactivity = 0.0
+                job.last_progress_utc = saved.get("delivered_utc", record["updated_utc"])
+                job.credited_ack = _digest(runner._review_chunk_key(chunk))
         elif record["status"] == "paused":
             _require(not job.journal_sha256)
+    return jobs
 
 
 class Account:
@@ -138,7 +168,6 @@ class Account:
         new = {**old, **requested}
         if _limits(new).mode != record["mode"] or (record["mode"] == "legacy" and requested.keys() - {"timeout"}):
             raise ValueError("Cannot change the timing mode of an admitted round")
-        budget.jobs = {key: _validate_job(data) for key, data in record["jobs"].items()}
         self.extensions = record["extensions"]
         uncertain = record["status"] == "running"
         spent = record["overall"]
@@ -199,12 +228,23 @@ class Account:
         self.binding = _binding(row)
         _require(not self.path.is_symlink())
         if "codex_budget_id" in row:
-            if not self.path.is_file():
-                raise ValueError("Missing review budget. Restore the original checkpoint or abandon and re-admit.")
-            record = _read(self.path)
-            _validate(record, row, self.directory)
-            runner._require_review_delivery_current(row, branch)
             self.account = row["codex_budget_id"]
+            staged = self.seal.with_name("pending-budget.json")
+            _require(not staged.is_symlink() and not self.seal.is_symlink())
+            # The seal commits a complete record. A stop before the final
+            # rename can leave the committed bytes in the account directory.
+            source = self.path
+            if staged.is_file() and self.seal.is_file():
+                seal = runner._review_json(self.seal.read_text())
+                if seal.get("checksum") == _digest(_read(staged)):
+                    source = staged
+            if not source.is_file():
+                raise ValueError("Missing review budget. Restore the original checkpoint or abandon and re-admit.")
+            record = _read(source)
+            self.budget.jobs = _validate(record, row, self.directory)
+            runner._require_review_delivery_current(row, branch)
+            if source == staged:
+                staged.replace(self.path)
             self.checksum = _digest(record)
             self._restore(record, requested, reason)
         else:
@@ -216,7 +256,9 @@ class Account:
                 self._archive_previous(rounds[:-1])
             self.account = uuid.uuid4().hex
             row["codex_budget_id"] = self.account
-            runner._write_json_file(self.directory / "review-verdict-ledger.json", ledger)
+            # No reader may start before both the initial sealed checkpoint
+            # and the ledger reference exist. An unreferenced stage is inert.
+            self.save(paused=True, admission=ledger)
         self.save()
         return {"status": "success"}
 
@@ -239,7 +281,8 @@ class Account:
     def seal(self) -> Path:
         return _account_directory(self.directory, self.account) / "generation.json"
 
-    def save(self, *, paused: bool = False, reasons: tuple[str, ...] = ()) -> None:
+    def save(self, *, paused: bool = False, reasons: tuple[str, ...] = (),
+             admission: dict[str, Any] | None = None) -> None:
         self.check_current()
         budget = self.budget
         budget.remaining()
@@ -251,10 +294,12 @@ class Account:
                   "jobs": {key: asdict(job) for key, job in budget.jobs.items()},
                   "extensions": self.extensions, "reasons": list(reasons)}
         digest = _digest(record)
-        runner._write_json_file(self.path, {**record, "checksum": digest})
-        # Fail closed on a torn publication or rollback of a previously valid
-        # checkpoint. The seal lives under the ledger's immutable account ID.
+        staged = self.seal.with_name("pending-budget.json")
+        runner._write_json_file(staged, {**record, "checksum": digest})
         runner._write_json_file(self.seal, {"generation": self.control.generation, "checksum": digest})
+        if admission is not None:
+            runner._write_json_file(self.directory / "review-verdict-ledger.json", admission)
+        staged.replace(self.path)
         self.checksum = digest
 
     def transition(self) -> None:
@@ -315,6 +360,7 @@ def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any
     else:
         # Legacy cursors are replayable. Unconfirmed bytes confer no credit.
         _require("read" in data or "chunk" in data)
+    _require("delivered_utc" not in data or _number(data["delivered_utc"]))
     cursor = data.get("read")
     if cursor is not None:
         _require(isinstance(cursor, dict) and isinstance(cursor.get("arguments"), dict))
@@ -353,6 +399,16 @@ def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any
                      and chunk["chunk_sha256"] == hashlib.sha256(content).hexdigest())
             pending = session.get("pending")
             offset = session["offsets"].get(resource, 0)
-            _require((offset == chunk["offset"] and pending == runner._review_chunk_key(chunk))
+            expected = runner._review_chunk_key(chunk)
+            if (data.get("schema") == "codex_delivery.v1" and isinstance(pending, dict)
+                    and type(pending.get("next_offset")) is int
+                    and offset == chunk["offset"] < pending["next_offset"] < chunk["next_offset"]):
+                # The ledger may already have published a shorter UTF-8 retry.
+                # Verify the exact prefix. Delivery will replay the ledger range.
+                end = pending["next_offset"]
+                prefix = content[:end - offset]
+                prefix.decode("utf-8")
+                expected.update(next_offset=end, chunk_sha256=hashlib.sha256(prefix).hexdigest(), eof=False)
+            _require((offset == chunk["offset"] and pending == expected)
                      or (offset >= chunk["next_offset"] and pending is None))
     return data

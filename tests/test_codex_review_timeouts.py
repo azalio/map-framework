@@ -446,3 +446,46 @@ def test_uncommitted_and_late_delivery_cannot_advance(repo, collect):
     session, = row["context_sessions"].values()
     assert session["pending"]["offset"] == 0
     assert session["offsets"] == bound_offsets
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_correlated_stream_before_completion(collect, replay):
+    def script(reader, identity):
+        yield reader.accepted(identity)
+        yield from reader.deliver()
+        ready = yield from reader.read()
+        answer = reader.report(ready)
+        yield reader.event("item/started", item={"id": "answer", "type": "agentMessage",
+                                                 "phase": "final_answer", "text": ""})
+        for i in range(3):
+            reader.now += 70
+            delta = answer[:10] if replay else answer[i * 10:(i + 1) * 10]
+            yield reader.event("item/agentMessage/delta", itemId="answer", delta=delta)
+        yield reader.answer(answer)
+        yield reader.done()
+
+    if replay:
+        with pytest.raises(timing.BudgetExpired) as expired:
+            collect(script)
+        assert expired.value.reasons == ("inactivity",) and collect.reader.now == 210
+    else:
+        assert collect(script)["status"] == "success"
+
+
+def test_long_selector_wait_rechecks_deadline(monkeypatch):
+    client = object.__new__(review.host.CodexReviewHost)
+    client.buffer = b""
+    client.selector = Mock()
+    client.stdout = Mock()
+    now = Mock(return_value=100.0)
+    monkeypatch.setattr(review.host.time, "monotonic", now)
+
+    def poll(left):
+        assert 0 < left <= 86400
+        now.return_value += left
+        return [] if client.selector.select.call_count == 1 else [True]
+
+    client.selector.select.side_effect = poll
+    monkeypatch.setattr(review.host.os, "read", Mock(return_value=b'{"id": 7}\n'))
+    assert client.receive(3000000) == {"id": 7}
+    assert client.selector.select.call_count == 2

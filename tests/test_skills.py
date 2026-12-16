@@ -4231,7 +4231,9 @@ class TestMapReviewSharedSourceCodexRender:
             assert re.search(rf"{flag}\b[^-]*default:\s*{seconds}\)", help_text)
             assert any(flag in line and re.search(rf"\b{seconds}s?\b", line)
                        for line in reference.splitlines()), flag
-        for token in ("legacy", "codex-review-progress.json", "resumable", "cleanup", "abandon_review_round"):
+        assert "non-resumable legacy" in (skill / "SKILL.md").read_text()
+        for token in ("legacy", "codex-review-progress.json", "resumable", "cleanup", "abandon_review_round",
+                      "codex-review-supervisor.json", "round_id", "generation"):
             assert token in reference.lower()
 
     def test_codex_frontmatter_drops_claude_only_keys(self) -> None:

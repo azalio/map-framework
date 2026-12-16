@@ -117,8 +117,10 @@ Read the latest output and the matching `.map/<branch>/codex-review-progress.jso
 Compare `completed` captures with `scheduled` jobs and check required and advisory
 counts separately. Only the ledger gate decides the verdict.
 
-1. Check `cleanup` first. If pending or blocked, wait for the supervisor to confirm
-   completion. Never remove the lock or start another driver concurrently.
+1. Check `cleanup` first. If pending or blocked, wait for
+   `.map/<branch>/codex-review-supervisor.json` to report `cleanup: complete`.
+   Match both `round_id` and `generation` to the progress record before reconciling
+   the saved budget. Never remove the lock or start another driver concurrently.
 2. Read `reason`, `resumable` and `recovery`. Resolve any refusal first. Verify the
    same admission, snapshot, policy, reader access and checks. After a clean pause
    with time left, rerun the driver with the same candidate IDs, if any.

@@ -352,7 +352,9 @@ Only confirmed thread loss calls for a freshly probed reader to reread its porti
 On timeout keep the same admitted round pending. Check the latest driver output
 and `.map/<branch>/codex-review-progress.json` for the matching round and generation.
 Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)
-before retrying or extending a limit. Never abandon a round just because time ran out.
+before retrying or extending a limit. Keep resumable timeouts pending.
+If the driver reports an exhausted, non-resumable legacy host or round limit,
+explicitly abandon the round and admit a new one.
 
 After a clean pause with time left and unchanged inputs, rerun the same command and omit
 `--review-preferences`. The exact preferences are saved on first collection, alongside

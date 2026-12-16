@@ -1761,3 +1761,38 @@ def test_embedded_ack_rejects_forged_proofs_without_mutation(repo, fault):
     assert result["status"] == "error", result
     assert "candidates" not in result
     assert ledger.read_bytes() == before
+
+
+def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_monitor):
+    directory = Path(".map/feature")
+    shards = current_row()["shards"]
+    for shard in shards:
+        assert capture_shard(current_row(), shard)["status"] == "success"
+    sid = shards[0]["id"]
+    key = "default:monitor"
+
+    def witnesses():
+        row = current_row()
+        return [row["shard_receipts"][key][sid], row["receipts"][key]]
+
+    before = witnesses()
+    paths = [directory / witness["artifact"] for witness in before]
+    content = [path.read_bytes() for path in paths]
+    update = json.dumps({**json.loads(content[0]), "summary": "rechecked"})
+
+    def refuse(_):
+        raise ValueError("publication refused")
+
+    token = runner._review_publish_guard.set(refuse)
+    try:
+        result = runner.capture_review_output("monitor", update, "r", branch="feature", shard=sid)
+        assert result["status"] == "error" and "publication refused" in result["message"]
+    finally:
+        runner._review_publish_guard.reset(token)
+    assert witnesses() == before and [path.read_bytes() for path in paths] == content
+    result = runner.capture_review_output("monitor", update, "r", branch="feature", shard=sid)
+    assert result["status"] == "success" and result["merged"]
+    assert all(not path.exists() for path in paths)
+    assert all((directory / witness["artifact"]).is_file() for witness in witnesses())
+    verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert verdict["completeness"]["status"] == "COMPLETE", verdict

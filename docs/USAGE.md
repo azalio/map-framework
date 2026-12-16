@@ -729,7 +729,7 @@ Keeping `--timeout 900` (Python `timeout=900`) selects legacy mode with a 900-se
 
 **Choose the next action.** A timeout leaves work pending. Check `cleanup`, `reason`, `resumable` and `recovery` before restarting. Never remove the driver lock or edit the ledger or timing files.
 
-- If cleanup is pending or blocked, wait for the supervisor to confirm the owned processes have stopped. Restore process inspection or checkpoint storage if necessary. Resolve required access and probe failures before retrying.
+- If cleanup is pending or blocked, wait for `.map/<branch>/codex-review-supervisor.json` to show `cleanup: complete` for the same `round_id` and `generation` as the progress record. Restore process inspection or checkpoint storage if necessary. Resolve required access and probe failures before retrying.
 - After a clean pause with time left, rerun `python3 .map/scripts/codex_review_runner.py` on the same admission with unchanged inputs and any original candidate IDs. Omit `--review-preferences` to reuse the saved normal-review text. Changing it is rejected. Adversarial collection does not accept preferences.
 - If no account was established, fix the admission or storage issue and use initial limits. For a resumable timeout on an existing account, increase the exhausted limit to an absolute total and give a reason. The driver records the old and new limits, reason and UTC time. It preserves time spent, and replaying the same request adds nothing. For example, to raise the delivery total from 1200 to 1500 seconds, run
 

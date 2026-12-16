@@ -295,10 +295,10 @@ class CodexReviewHost:
             self.process = (supervisor.Reader(driver, argv, self.root, self.stderr) if driver else
                             subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              stderr=self.stderr))
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             self.stderr.close()
             self.temporary.cleanup()
-            if _temporary_process_error(exc):
+            if isinstance(exc, subprocess.TimeoutExpired) or _temporary_process_error(exc):
                 raise TransportInterrupted("Codex app-server is temporarily unavailable") from exc
             raise HostError(f"Codex app-server could not start: {exc}") from exc
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -366,8 +366,12 @@ class CodexReviewHost:
     def receive(self, deadline: float) -> dict[str, Any]:
         while b"\n" not in self.buffer:
             left = deadline - time.monotonic()
-            if left <= 0 or not self.selector.select(left):
+            if left <= 0:
                 raise TransportInterrupted("Codex response timed out; resume the stored review session")
+            # epoll uses signed integer milliseconds. Poll in bounded slices
+            # and recompute the remaining wait from the original deadline.
+            if not self.selector.select(min(left, 86400)):
+                continue
             data = os.read(self.stdout.fileno(), 65536)
             if not data:
                 raise TransportInterrupted("Codex app-server closed; resume the stored review session")
@@ -525,6 +529,7 @@ class CodexReviewHost:
             final = ""
             answer_id = ""
             prefix = ""
+            streaming = False
             while True:
                 event = _next_event(self, deadline)
                 self.handle(event)
@@ -535,18 +540,38 @@ class CodexReviewHost:
                 if params.get("threadId") != self.thread_id:
                     continue
                 item = params.get("item", {})
+                tracking = (budget if budget is not None and budget.job is not None and budget.job.phase == "review"
+                            and not self.record_events and params.get("turnId") == self.active_turn else None)
+                if (tracking and event.get("method") == "item/started" and not answer_id
+                        and item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
+                        and item.get("delivery") is None and isinstance(item.get("id"), str) and item["id"]):
+                    answer_id = item["id"]
+                    streaming = True
+                if (tracking and streaming and event.get("method") == "item/agentMessage/delta"
+                        and params.get("itemId") == answer_id and params.get("delivery") is None):
+                    # Only a fresh item started on this live turn can stream.
+                    # Offset-free repeats cannot prove an advance, even when
+                    # the model legitimately emits the same fragment twice.
+                    delta = params.get("delta")
+                    if isinstance(delta, str) and delta:
+                        # Bound retained replay evidence at the host event limit.
+                        if len(prefix) + len(delta) > 16 * 1024 * 1024:
+                            streaming = False
+                        else:
+                            if delta not in prefix:
+                                tracking.progress()
+                            prefix += delta
                 if (event.get("method") == "item/completed" and item.get("type") == "agentMessage"
                         and params.get("turnId") == self.active_turn and item.get("delivery") is None
                         and item.get("phase") in (None, "final_answer")):
                     final = item.get("text", "")
-                    # Bare deltas carry no offsets and can replay. Only a strictly
-                    # growing snapshot of the same final answer proves new bytes.
-                    if (budget is not None and budget.job is not None and budget.job.phase == "review"
-                            and not self.record_events and isinstance(item.get("id"), str) and item["id"]
+                    if item.get("id") == answer_id:
+                        streaming = False
+                    if (tracking and isinstance(item.get("id"), str) and item["id"]
                             and (not answer_id or answer_id == item["id"]) and isinstance(final, str)
                             and len(final) > len(prefix) and final.startswith(prefix)):
                         answer_id, prefix = item["id"], final
-                        budget.progress()
+                        tracking.progress()
                 if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
                     if params["turn"].get("status") == "failed":
                         raise failed_turn(params["turn"].get("error") or {})
