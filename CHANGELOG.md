@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.1] - 2026-12-17
+
 ### Fixed
 
 - `map_step_runner.py record_subtask_result` now exits with a usage hint when stdin is a terminal or you pass subtask arguments. Use `map_orchestrator.py` for CLI arguments or pipe JSON to the step runner. (#818)
