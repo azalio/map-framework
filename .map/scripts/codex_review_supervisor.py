@@ -145,9 +145,10 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
             def publish(fd: int) -> None:
                 try:
                     _persist(driver.checkpoint, {**record, "cleanup": "complete"})
-                    published.set()
                 finally:
                     os.close(fd)
+                # A retry may acquire the driver lock as soon as the caller returns.
+                published.set()
 
             # Transfer the lease only once the writer has started. Resource
             # pressure must not replace the original timeout or leak the lock.

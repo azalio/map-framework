@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
@@ -502,6 +503,34 @@ def test_stop_before_first_watch_confirms_cleanup(tmp_path, monkeypatch):
     assert json.loads(control.checkpoint.read_text())["reason"] == "cleanup"
     control.verify_cleanup()
     assert not control.owner_marker.exists()
+
+
+def test_fallback_writer_releases_lock_before_signalling_cleanup(tmp_path, monkeypatch):
+    supervisor = host.supervisor
+    budget = timing.Budget(timing.Limits())
+    path = tmp_path / "lease"
+    resume = threading.Event()
+    published = threading.Event()
+    notify = published.set
+
+    def signal_and_pause():
+        # Force the retry to run as soon as the writer signals completion.
+        notify()
+        resume.wait(10)
+
+    monkeypatch.setattr(published, "set", signal_and_pause)
+    # Leave threading.Thread's internal startup event alone.
+    monkeypatch.setattr(supervisor, "threading", Mock(wraps=threading, Event=lambda: published))
+    try:
+        with path.open("w") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            with pytest.raises(timing.BudgetExpired) as caught, supervisor.supervising(budget, tmp_path, lease.fileno()):
+                raise timing.BudgetExpired(("host",))
+        assert caught.value.cleanup == "complete"
+        with path.open("a") as retry:
+            fcntl.flock(retry, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        resume.set()
 
 
 @pytest.mark.parametrize("failure", ["dup", "start"])
