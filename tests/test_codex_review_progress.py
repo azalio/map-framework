@@ -394,3 +394,66 @@ def test_stream_socket_uses_saved_summary(monkeypatch):
         receiver.setblocking(False)
         with pytest.raises(BlockingIOError):
             receiver.recv(1)
+
+
+def test_socket_stdout_refusal_reaches_stderr(tmp_path):
+    import socket
+    import subprocess
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / "codex_review_runner.py"), "--branch", MARKER, "--delivery-timeout", "-1"],
+            check=False, stdout=sender, stderr=subprocess.PIPE, cwd=tmp_path, timeout=15, text=True)
+        sender.close()
+        assert result.returncode == 1 and not receiver.recv(1)
+        assert MARKER not in result.stderr
+        refusal = json.loads(result.stderr)
+        assert refusal["reason"] == "refused" and "positive" in refusal["recovery"]
+
+
+def test_cleanup_timeout_after_capture(repo, monkeypatch):
+    admit()
+
+    class Blocked(transport.SimulatedHost):
+        def close(self):
+            driver.supervisor.current().cleanup = "blocked"
+            raise driver.BudgetExpired(("cleanup",))
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Blocked)
+    with pytest.raises(driver.BudgetExpired):
+        driver.run("feature")
+    report = summary()
+    assert report["cleanup"] == "blocked" and report["reason"] == "cleanup"
+    assert report["completed"] == 1 and report["reviewers"][0]["status"] == "success"
+    assert "default:monitor" in row()["receipts"]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lens_reconnect_after_finalization(repo, monkeypatch, confirmed):
+    admit("full")
+    collect = driver._collect_role
+
+    def lens_only(branch, round_id, role, *args):
+        if role == "complexity_lens":
+            return collect(branch, round_id, role, *args)
+        control = driver.supervisor.current()
+        control.report.captures.add(control.budget.key)
+        return {"status": "success", "reviewer": role}
+
+    class Lens(transport.SimulatedHost):
+        def turn(self, message):
+            if len(self.resumed) == 1:
+                super().turn(message)
+                response = self.on_tool({"arguments": {}, "callId": "finish"})
+                if confirmed:
+                    transport.complete_result(self.on_event.__self__, response, "finish")
+                raise ConnectionError("disconnect")
+            return "The complexity lens found no issues."
+
+    monkeypatch.setattr(driver, "_collect_role", lens_only)
+    monkeypatch.setattr(driver, "CodexReviewHost", Lens)
+    result = driver.run("feature")
+    assert Lens.resumed == ["", "thread"]
+    lens, = (r for r in result["reviewers"] if r["reviewer"] == "complexity_lens")
+    assert lens["status"] == ("success" if confirmed else "unavailable")

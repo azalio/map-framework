@@ -82,17 +82,23 @@ def test_probe_requires_exact_program_and_host_outputs(tmp_path, failure):
 def test_reader_rejects_user_input_even_while_serving_context(method):
     client = Mock(spec=host.CodexReviewHost)
     client.thread_id = "reader"
+    client.active_turn = "turn"
     client.record_events = False
     client.on_event = None
     client.on_tool = Mock()
     params = {"threadId": "reader", "turnId": "turn", "itemId": "input",
               "questions": [], "isBlocking": True}
     if method == "item/tool/call":
-        params = {"threadId": "reader", "tool": "message_user__request_user_input", "arguments": {}}
+        params = {"threadId": "reader", "turnId": "turn", "tool": "message_user__request_user_input", "arguments": {}}
     host.CodexReviewHost.handle(client, {"id": 7, "method": method, "params": params})
     client.on_tool.assert_not_called()
     client.send.assert_called_once_with({"id": 7, "error": {
         "code": -32601, "message": "MAP review host denies this request"}})
+
+    context = {"threadId": "reader", "turnId": "turn", "tool": "review_context", "arguments": {}}
+    host.CodexReviewHost.handle(client, {"id": 8, "method": "item/tool/call", "params": context})
+    client.on_tool.assert_called_once_with(context)
+    client.send.assert_called_with({"id": 8, "result": client.on_tool.return_value})
 
 
 @pytest.mark.parametrize("tool", [None, "message_user__request_user_input", "message_user__unknown"])
@@ -1249,11 +1255,25 @@ def test_pending_candidate_recheck_recaptures_all_clear_readers(repo, monkeypatc
     with pytest.raises(host.HostError, match="binding is stale"):
         driver.run("feature", recheck_candidates=[identifier])
     path.write_text(json.dumps(ledger))
-    result = driver.run("feature", recheck_candidates=[identifier])
+    canonical = path.parent / ("review-agent-adversarial.json" if adversarial else "review-agent-monitor.json")
+    write = runner._write_text_file
+
+    def deny_mirror(target, text):
+        if target == canonical:
+            raise OSError("mirror unavailable")
+        write(target, text)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_text_file", deny_mirror)
+        result = driver.run("feature", recheck_candidates=[identifier])
+    assert result["mirror_pending"]
+    assert json.loads((path.parent / "codex-review-progress.json").read_text())["mirror_pending"]
     assert all(not item.get("reused") for item in result["reviewers"])
     assert len(RecheckHost.resumed) == 2 * len(reviewers)
     assert all(RecheckHost.resumed[len(reviewers):])
-    runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert not verdict.get("mirror_pending")
+    assert canonical.read_bytes() == canonical.with_suffix(".recheck.json").read_bytes()
     ledger = json.loads(path.read_text())
     finding = next(row for row in ledger["findings_registry"] if row.get("bug_class") == issue["bug_class"])
     assert finding["validation"]["verdict"] == "confirmed", finding

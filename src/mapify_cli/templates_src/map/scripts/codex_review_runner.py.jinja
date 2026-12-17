@@ -110,7 +110,11 @@ class Delivery:
             self._advance_lookup(saved["chunk"], saved["delivered_utc"])
         self.transfers = 0
         self.resize_pending = False
-        self.finalization_token = ""
+        self.finalization_token = (
+            saved.get("finalization_token", "")
+            if saved.get("schema") == "codex_delivery.v1" and saved.get("host_completed") and saved.get("delivered")
+            else ""
+        )
         self._clock = clock
         self._started_monotonic = (
             float(clock())
@@ -436,6 +440,8 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
                     control = supervisor.current()
                     if control and control.report and control.budget.key:
                         control.report.captures.add(control.budget.key)
+                        if captured.get("mirror_pending"):
+                            control.report.mirror_pending = True
                     return {**captured, "output": response, "thread_id": identity, "chunks": delivery.transfers}
                 message = "Correct the final envelope: " + json.dumps(captured)
             else:
@@ -668,7 +674,8 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                     # A blocked owner, exhausted round or shared host stall
                     # cannot safely yield to another job in this invocation.
                     if control.cleanup != "complete" or set(exc.reasons) & {"host", "overall", "cleanup"}:
-                        report.reviewers.append({**job, "status": "timeout"})
+                        status = "success" if key in report.captures else "timeout"
+                        report.reviewers.append({**job, "status": status})
                         raise
                     result = {"status": "timeout", **job, "reason": exc.reasons[0]}
                 except (RejectedTurn, UnverifiedReader) as exc:
@@ -704,8 +711,11 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                                 aggregate["summary"]["per_reviewer_counts"][name] = 0
                                 aggregate["summary"]["all_clear_by_reviewer"][name] = None
                         with supervisor.work(budget, "capture_adversarial"):
-                            require_success(runner.capture_review_output("adversarial", json.dumps(aggregate), row["round_id"],
-                                                                        ordering=ordering, branch=branch, shard=shard))
+                            published = require_success(runner.capture_review_output(
+                                "adversarial", json.dumps(aggregate), row["round_id"],
+                                ordering=ordering, branch=branch, shard=shard))
+                            if published.get("mirror_pending"):
+                                report.mirror_pending = True
                         del groups[ordering, shard]
             if deferred:
                 account.transition()
@@ -716,7 +726,8 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                 delay = min(300, delay * 2)
             pending = deferred
         incomplete = any(item["reviewer"] in required and item["status"] != "success" for item in results)
-        return {"status": "incomplete" if incomplete else "success", "reviewers": results}
+        return {"status": "incomplete" if incomplete else "success", "reviewers": results,
+                **({"mirror_pending": True} if report.mirror_pending else {})}
 
 
 class _UniqueTimeout(argparse.Action):
@@ -748,7 +759,7 @@ if __name__ == "__main__":
         raise SystemExit(1) from exc
     # Keep detailed Python results for the ledger, never relay arbitrary
     # provider errors, report text or native identifiers to the operator.
-    progress.emit({"status": result["status"], "reviewers": [
-        progress.reviewer_outcome(item) for item in result["reviewers"]]})
+    progress.emit({"status": result["status"], **({"mirror_pending": True} if result.get("mirror_pending") else {}),
+                   "reviewers": [progress.reviewer_outcome(item) for item in result["reviewers"]]})
     if result["status"] == "incomplete":
         raise SystemExit(1)

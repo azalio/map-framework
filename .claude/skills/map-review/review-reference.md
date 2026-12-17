@@ -665,8 +665,9 @@ MONITOR_EOF
 
 Repeat for `review-agent-predictor.json`,
 `review-agent-user_experience.json` and `review-agent-maintainer.json`. In
-adversarial or compare-orderings mode persist the complete tagged aggregate to
-`review-agent-adversarial.json`, not its findings array. The producer emits
+adversarial or compare-orderings mode pass the complete tagged aggregate to
+`capture_review_output --reviewer adversarial` with the admitted round, ordering
+and shard arguments. The producer emits
 `schema_version: adversarial_aggregate.v1`, `ledger_findings`, `reviewer_status`
 and `parse_errors`; unknown/malformed tags never fall back to legacy findings.
 Successful scheduled reviewers supply evidence even when they found nothing;

@@ -93,8 +93,15 @@ class LookupRanges:
         root, row, session = self.root, self.row, self.session
         if side not in ("base", "current"):
             offset = session["offsets"].get(resource, 0)
-            if offset and resource in session["required"]:
-                raw = runner._review_context_read(root, session["required"][resource])
+            metadata = session["required"].get(resource)
+            pack = session["required"].get("source_pack")
+            if (pack and resource.startswith("source_") and resource != "source_pack"
+                    and session["offsets"].get("source_pack") == pack["bytes"]):
+                # The acknowledged pack contains every standalone source record.
+                metadata = session["available"][resource]
+                offset = metadata["bytes"]
+            if offset and metadata:
+                raw = runner._review_context_read(root, metadata)
                 end = self._end_position([1, 0], raw[:offset].decode("utf-8"))
                 self._merge_range(resource, [1, 0], end)
             return
@@ -440,7 +447,7 @@ class Account:
         if self.control.pending_journal is None:
             return
         path, job, proposed = self.control.pending_journal
-        current = _digest(_read(path)) if path.exists() else ""
+        current = _digest(_journal_record(path)) if path.exists() else ""
         _require(current in (job.journal_sha256, proposed))
         job.journal_sha256 = current
         self.control.pending_journal = None
@@ -501,16 +508,23 @@ def _position(value: Any) -> bool:
             and type(value[1]) is int and value[1] >= 0)
 
 
-def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any]:
-    """Recover optional cursors. Required progress always comes from the ledger."""
+def _journal_record(path: Path) -> dict[str, Any]:
+    """Recognize the same cursor formats during resume and interrupted journal replacement."""
     data = runner._review_json(path.read_text(encoding="utf-8"))
     if "schema" in data or "checksum" in data:
         _require(data.pop("checksum", None) == _digest(data) and data.get("schema") == "codex_delivery.v1")
-        _require(data.get("session_id") == sid and data.get("agent_id") == session["agent_id"]
-                 and data.get("context_id") == session["context_id"])
     else:
         # Legacy cursors are replayable. Unconfirmed bytes confer no credit.
         _require("read" in data or "chunk" in data)
+    return data
+
+
+def read_journal(path: Path, session: dict[str, Any], sid: str) -> dict[str, Any]:
+    """Recover optional cursors. Required progress always comes from the ledger."""
+    data = _journal_record(path)
+    if "schema" in data:
+        _require(data.get("session_id") == sid and data.get("agent_id") == session["agent_id"]
+                 and data.get("context_id") == session["context_id"])
     _require("delivered_utc" not in data or _number(data["delivered_utc"]))
     cursor = data.get("read")
     if cursor is not None:

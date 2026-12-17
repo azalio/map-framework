@@ -263,9 +263,13 @@ class Reader:
         with endpoint, incoming, outgoing, os.fdopen(write_fd, "wb") as output:
             self.stdin = outgoing.dup()
             fds = (endpoint.fileno(), outgoing.fileno(), driver.lease)
+            # The owner waits for marker publication under the same startup
+            # budget as the driver. Only a subsequent watch can launch work.
+            deadline, reasons = driver.budget.deadline()
+            initial = {"snapshot": identity, "deadline": deadline, "reasons": reasons}
             self.owner = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), str(driver.checkpoint),
-                 *map(str, fds), json.dumps(identity), cwd.name if temporary else "", *argv],
+                 *map(str, fds), json.dumps(initial), cwd.name if temporary else "", *argv],
                 cwd=cwd, pass_fds=(*fds, read_fd), start_new_session=True,
                 stdin=incoming.fileno(), stdout=output, stderr=stderr)
         driver.reader = self
@@ -339,14 +343,13 @@ def _persist(path: Path, record: dict[str, Any]) -> None:
 
 
 def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[str],
-         identity: dict[str, str] | None = None) -> None:
+         state: dict[str, Any]) -> None:
     # The inherited lease stays open for this entire process. No reader inherits it.
     child = None
-    state: dict[str, Any] = {}
     reasons = ["interrupted"]
     try:
         buffer = b""
-        deadline = time.monotonic() + CLEANUP_SECONDS
+        deadline = state["deadline"]
         remaining = EXPIRY_DRAIN_BYTES
         while True:
             # Process complete frames before consulting the old timer. At
@@ -372,7 +375,7 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
                 continue
             line, buffer = buffer.split(b"\n", 1)
             update = json.loads(line)
-            if state and update.get("sent", time.monotonic()) > deadline:
+            if update.get("sent", time.monotonic()) > deadline:
                 reasons = state["reasons"]
                 break
             if update.get("stop"):
@@ -396,8 +399,8 @@ def _own(path: Path, control: socket.socket, writer: socket.socket, argv: list[s
     finally:
         if child is not None:
             _cleanup(path, child, writer, state, reasons)
-        elif reasons:
-            _persist(path, {**_pending(state.get("snapshot", identity or {}), reasons), "cleanup": "complete"})
+        else:
+            _persist(path, {**_pending(state["snapshot"], reasons or ["cleanup"]), "cleanup": "complete"})
 
 
 def _cleanup(path: Path, child: subprocess.Popen, writer: socket.socket,

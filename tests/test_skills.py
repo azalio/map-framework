@@ -4221,6 +4221,11 @@ class TestMapReviewSharedSourceCodexRender:
         reference = (skill / "review-reference.md").read_text()
         guidance = (skill / "SKILL.md").read_text()
         assert "capability verification fails" in guidance and "isolated reader" in guidance
+        assert "codex-review-owner.json" in reference and "before admission" in reference
+        assert "capture_review_output --reviewer adversarial" in reference
+        claude_review = (claude / "map-review/SKILL.md").read_text()
+        capture_step = claude_review.split("Every reviewer envelope")[0]
+        assert "capture_review_output --reviewer adversarial" in capture_step
         for page in ("SKILL.md", "adversarial-reference.md"):
             text = (skill / page).read_text()
             assert driver in text

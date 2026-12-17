@@ -121,8 +121,10 @@ counts separately. Only the ledger gate decides the verdict.
 
 1. Check `cleanup` first. If pending or blocked, wait for
    `.map/<branch>/codex-review-supervisor.json` to report `cleanup: complete`.
-   Match `round_id`, `generation` and `owner_id` to the progress record before
-   reconciling the saved budget. An earlier reader may share the same generation.
+   Match `round_id`, `generation` and `owner_id` to the outstanding
+   `.map/<branch>/codex-review-owner.json` marker. A restart can time out
+   before admission while checking prior cleanup, leaving those fields blank
+   in the new progress record. Reconcile the saved budget only after the match.
    Never remove the lock or start another driver concurrently.
 2. Read `reason`, `resumable` and `recovery`. Resolve any refusal first. Verify the
    same admission, snapshot, policy, reader access and checks. After a clean pause
@@ -717,8 +719,9 @@ MONITOR_EOF
 
 Repeat for `review-agent-predictor.json`,
 `review-agent-user_experience.json` and `review-agent-maintainer.json`. In
-adversarial or compare-orderings mode persist the complete tagged aggregate to
-`review-agent-adversarial.json`, not its findings array. The producer emits
+adversarial or compare-orderings mode pass the complete tagged aggregate to
+`capture_review_output --reviewer adversarial` with the admitted round, ordering
+and shard arguments. The producer emits
 `schema_version: adversarial_aggregate.v1`, `ledger_findings`, `reviewer_status`
 and `parse_errors`; unknown/malformed tags never fall back to legacy findings.
 Successful scheduled reviewers supply evidence even when they found nothing;

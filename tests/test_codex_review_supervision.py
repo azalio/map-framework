@@ -409,7 +409,7 @@ def test_owner_applies_timely_buffered_refresh(tmp_path, monkeypatch, sent, expe
         raise BlockingIOError()
 
     transport.recv.side_effect = receive
-    supervisor._own(tmp_path / "status", transport, Mock(), ["codex"])
+    supervisor._own(tmp_path / "status", transport, Mock(), ["codex"], initial)
     assert cleanup.call_args.args[-1] == expected
 
 
@@ -467,3 +467,38 @@ subprocess.Popen = launch
         assert int((tmp_path / "injected").read_text()) == (errno.EAGAIN if temporary else errno.EACCES)
         assert isinstance(caught.value, host.TransportInterrupted) is temporary
         assert control.reader is None and control.cleanup == "complete"
+
+
+def test_owner_waits_for_startup_budget_during_marker_write(tmp_path, monkeypatch):
+    supervisor = host.supervisor
+    budget = timing.Budget(timing.Limits(host=30))
+    write = supervisor._write
+
+    def slow_marker(path, value):
+        if path.name == "codex-review-owner.json":
+            time.sleep(supervisor.CLEANUP_SECONDS + 1)
+        write(path, value)
+
+    monkeypatch.setattr(supervisor, "_write", slow_marker)
+    with (tmp_path.joinpath("lease").open("w") as lease,
+          supervisor.supervising(budget, tmp_path, lease.fileno()) as control,
+          budget.startup(), supervisor.work(budget, "catalog")):
+        control.round_id, control.generation = "test", "new"
+        assert supervisor.catalog(control, [sys.executable, "-c", "print('ready')"], tmp_path) == b"ready\n"
+
+
+def test_stop_before_first_watch_confirms_cleanup(tmp_path, monkeypatch):
+    supervisor = host.supervisor
+    control = supervisor.Driver(timing.Budget(timing.Limits()), tmp_path, -1)
+    identity = {"round_id": "test", "generation": "new", "owner_id": "current"}
+    supervisor._write(control.owner_marker, identity)
+    transport = Mock()
+    transport.recv.return_value = b'{"stop":true,"reasons":[]}\n'
+    launch = Mock()
+    monkeypatch.setattr(supervisor.subprocess, "Popen", launch)
+    supervisor._own(control.checkpoint, transport, Mock(), ["codex"],
+                    {"snapshot": identity, "deadline": time.monotonic() + 60, "reasons": ["host"]})
+    launch.assert_not_called()
+    assert json.loads(control.checkpoint.read_text())["reason"] == "cleanup"
+    control.verify_cleanup()
+    assert not control.owner_marker.exists()

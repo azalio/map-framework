@@ -34,8 +34,14 @@ def emit(record: dict[str, Any]) -> None:
             return
         mode = os.fstat(fd).st_mode
         if stat.S_ISSOCK(mode):
-            # Streams have no atomic write size. Use the durable summary.
-            return
+            # Streams have no atomic write size. Early refusals may have
+            # no durable summary, so try stderr under the same pipe limits.
+            if record.get("reason") != "refused":
+                return
+            fd = sys.stderr.fileno()
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISSOCK(mode):
+                return
         payload = data.encode()
         if stat.S_ISFIFO(mode):
             limit = os.fpathconf(fd, "PC_PIPE_BUF")
@@ -44,7 +50,7 @@ def emit(record: dict[str, Any]) -> None:
                 # full or refuses it. Keep the detailed summary on disk.
                 compact = {key: record[key] for key in (
                     "status", "reason", "phase", "completed", "scheduled", "cleanup", "resumable",
-                    "round_id", "generation", "owner_id") if key in record}
+                    "round_id", "generation", "owner_id", "mirror_pending") if key in record}
                 if "reviewers" in record:
                     compact["reviewer_count"] = len(record["reviewers"])
                 compact["summarized"] = True
@@ -59,7 +65,7 @@ def emit(record: dict[str, Any]) -> None:
         finally:
             if restore:
                 os.set_blocking(fd, True)
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         pass  # The atomic summary remains available if progress cannot be delivered.
     finally:
         _OUTPUT.release()
@@ -67,7 +73,7 @@ def emit(record: dict[str, Any]) -> None:
 
 def reviewer_outcome(item: dict[str, Any]) -> dict[str, Any]:
     """The CLI and durable report share the same content-free allowlist."""
-    safe = ("status", "reviewer", "ordering", "shard", "reused", "chunks")
+    safe = ("status", "reviewer", "ordering", "shard", "reused", "chunks", "mirror_pending")
     return {key: item[key] for key in safe if key in item}
 
 
@@ -112,6 +118,7 @@ class Reporter:
         self.schedule: dict[str, dict[str, str]] = {}
         self.required: set[str] = set()
         self.required_refused = False
+        self.mirror_pending = False
         self.reviewers: list[dict[str, Any]] = []
         self.expired_jobs: set[str] = set()
         self.previous_account = False
@@ -237,6 +244,8 @@ class Reporter:
                       owner_id=self.driver.owner_id,
                       collection_status="complete" if complete else "pending",
                       resumable=resumable, recovery=action)
+        if self.mirror_pending:
+            result["mirror_pending"] = True
         try:
             with self.driver.final_accounting():
                 runner._write_json_file(self.path, result)

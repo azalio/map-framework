@@ -1,4 +1,5 @@
 """Exercise review continuation through persisted sessions and the installed driver."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -761,14 +762,17 @@ def test_retirement_failure_preserves_success(admitted, monkeypatch):
     runner.capture_review_output("monitor", payload, "resume", branch="feature")
     alternate = ROOT / row()["receipts"][JOB]["artifact"]
     unlink = Path.unlink
+    attempts = []
 
     def deny(path, *args, **kwargs):
         if path == alternate:
+            attempts.append(path)
             raise OSError("retirement unavailable")
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", deny)
     result = runner.capture_review_output("monitor", payload, "resume", branch="feature")
+    assert attempts == [alternate]
     assert result["status"] == "success" and alternate.exists()
     assert ROOT / row()["receipts"][JOB]["artifact"] == original
 
@@ -847,3 +851,121 @@ def test_changed_capture_is_rejected_before_ingesting_findings(admitted):
     path.write_bytes(accepted)
     replay = runner.write_review_verdict_ledger(current_run=True, branch="feature")
     assert replay["code_approval"]["approved"] and not replay["input_errors"]
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_direct_lookup_of_packed_source(admitted, monkeypatch, acknowledged):
+    class Lookup(admitted):
+        def turn(self, message):
+            if acknowledged:
+                report = super().turn(message)
+                page(self, "finish")
+            session = row()["context_sessions"][self.on_event.__self__.state["session_id"]]
+            assert "source_pack" in session["required"]
+            spend(self, 15)
+            assert "value = 2" in page(self, "lookup", resource_id="source_000000")["content"]
+            assert (self.budget.job.inactivity >= 15) == acknowledged
+            return report if acknowledged else super().turn(message)
+
+    monkeypatch.setattr(driver, "CodexReviewHost", Lookup)
+    assert driver.run("feature")["status"] == "success"
+
+
+def test_interrupted_legacy_cursor_replacement(paused, monkeypatch):
+    data = saved()
+    path = ROOT / "review-context-delivery" / data["jobs"][JOB]["session_id"] / "codex-pending.json"
+    cursor = {"read": {"arguments": {"resource_id": "diff"}, "offset": 0, "limit": 65536}}
+    path.write_text(json.dumps(cursor))
+    data.pop("checksum")
+    data["jobs"][JOB]["journal_sha256"] = driver.checkpoint._digest(cursor)
+    data["checksum"] = driver.checkpoint._digest(data)
+    seal = ROOT / "review-context-delivery" / data["account"] / "generation.json"
+    seal.write_text(json.dumps({key: data[key] for key in ("generation", "checksum")}))
+    BUDGET.write_text(json.dumps(data))
+    write = runner._write_json_file
+    attempts = []
+
+    def interrupt(target, value):
+        if target.name == "codex-pending.json":
+            attempts.append(target)
+            raise driver.BudgetExpired(("host",))
+        write(target, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_json_file", interrupt)
+        with pytest.raises(driver.BudgetExpired):
+            driver.run("feature")
+    assert attempts and attempts[0].samefile(path)
+    assert saved()["status"] == "paused" and json.loads(path.read_text()) == cursor
+    assert driver.run("feature", host_timeout=100, extend_reason="resume")["status"] == "success"
+
+
+@pytest.fixture
+def coverage_input(repo):
+    from tests.test_map_step_runner import _coverage_blueprint
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+    blueprint = _coverage_blueprint(["VC1 [AC-1]: timeout"], {"AC-1": "ST-001"})
+    (ROOT / "blueprint.json").write_text(json.dumps(blueprint))
+
+
+def test_coverage_follows_only_published_report(coverage_input, admitted):
+    assert driver.run("feature")["status"] == "success"
+    canonical = ROOT / row()["receipts"][JOB]["artifact"]
+    candidate = json.loads(canonical.read_text())
+    candidate["summary"] = "AC-1 verified"
+    alternate = canonical.with_suffix(".recheck.json")
+    alternate.write_text(json.dumps(candidate))
+
+    def covered():
+        return runner.build_acceptance_coverage_report(branch="feature")["summary"]["covered"]
+
+    assert covered() == 0
+    result = runner.capture_review_output("monitor", alternate.read_text(), "resume", branch="feature")
+    assert result["status"] == "success", result
+    assert covered() == 1
+    alternate.write_text(json.dumps(candidate, indent=4))
+    assert covered() == 0  # Neither changed bytes nor the compatibility copy can substitute.
+
+
+def test_failed_mirror_retries_from_verified_receipt(admitted, monkeypatch):
+    assert driver.run("feature")["status"] == "success"
+    canonical = ROOT / row()["receipts"][JOB]["artifact"]
+    before = canonical.read_bytes()
+    candidate = json.loads(before)
+    candidate["summary"] = "Rechecked"
+    write = runner._write_text_file
+    attempts = []
+
+    def deny(path, content):
+        if path == canonical:
+            attempts.append(path)
+            raise OSError("copy unavailable")
+        write(path, content)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_text_file", deny)
+        result = runner.capture_review_output("monitor", json.dumps(candidate), "resume", branch="feature")
+        assert attempts == [canonical] and canonical.read_bytes() == before
+        assert result["status"] == "success" and result["mirror_pending"]
+        receipt = row()["receipts"][JOB]
+        alternate = ROOT / receipt["artifact"]
+        assert alternate != canonical and json.loads(alternate.read_text()) == candidate
+        verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+        assert verdict["code_approval"]["approved"] and verdict["mirror_pending"]
+        assert attempts == [canonical, canonical]
+    verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert verdict["code_approval"]["approved"] and not verdict.get("mirror_pending")
+    assert row()["receipts"][JOB] == receipt and canonical.read_bytes() == alternate.read_bytes()
+
+    # The previous reader seals every report name, including the compatibility copy.
+    def digest(paths):
+        contents = [(str(p.relative_to(ROOT)), p.read_text()) for p in sorted(paths)]
+        return hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
+
+    assert row()["submission_digest"] == digest(ROOT.glob("review-agent-*.json"))
+    # Rounds sealed by the receipt-only version must still reopen after upgrade.
+    ledger = json.loads(LEDGER.read_text())
+    ledger["convergence"]["rounds"][-1]["submission_digest"] = digest([alternate])
+    LEDGER.write_text(json.dumps(ledger))
+    assert runner.write_review_verdict_ledger(current_run=True, branch="feature")["code_approval"]["approved"]
