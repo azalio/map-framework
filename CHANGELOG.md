@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Codex `map-review` now reports progress in the terminal and saves it to `.map/<branch>/codex-review-progress.json`. Check `reason`, `cleanup`, `resumable` and `recovery` before restarting a timed-out review. (#813)
+
+### Changed
+
+- By default, each Codex reviewer gets 900 seconds for context delivery and 900 seconds for analysis per shard and ordering. The inactivity limit is 120 seconds without verified progress. Host operations have a 60-second limit. The entire round has a two-hour limit, including retries and backoff. Passing `--timeout` selects legacy mode and retains the host and round limits. (#813)
+- After a clean pause, the Codex driver can reuse verified reports and resume with the remaining time. If a crash leaves elapsed time unknown in progress mode, pass higher values for all affected limits and explain the increase with `--extend-reason`. You can also abandon the round and start a new one. In legacy mode, abandon the interrupted round and start a new one if elapsed time is unknown. (#813)
+
+### Fixed
+
+- A completed repair no longer blocks a new workflow when MAP can verify its completion record in the archived workflow state. (#813)
+
 ## [4.5.1] - 2026-12-17
 
 ### Fixed
