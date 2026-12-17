@@ -168,13 +168,14 @@ def test_periodic_reporting_during_wait_and_host_work(repo, monkeypatch, capsys)
         monkeypatch.setattr(progress, "INTERVAL_SECONDS", .05, raising=False)
     turns = []
 
-    def observe():
+    def observe(operation=None):
         records(capsys)
         start = time.monotonic()
         periodic = []
         while len(periodic) < 2 and time.monotonic() - start < 5:
             time.sleep(.01)
-            periodic.extend(item for item in records(capsys) if item.get("phase") == "delivery")
+            periodic.extend(item for item in records(capsys)
+                            if item.get("phase") == "delivery" and item["operation"] == operation)
         assert 2 <= len(periodic) <= 2 + (time.monotonic() - start) / .05
         assert all(event["completed"] == 0 and event["scheduled"] == 1 for event in periodic)
         return periodic
@@ -185,7 +186,7 @@ def test_periodic_reporting_during_wait_and_host_work(repo, monkeypatch, capsys)
             waiting = observe()
             assert waiting[-1]["inactivity"] > waiting[0]["inactivity"]
             with driver.supervisor.work(self.budget, "validation"):
-                processing = observe()
+                processing = observe("validation")
                 assert processing[-1]["host_time"] > processing[0]["host_time"]
                 assert processing[-1]["inactivity"] == pytest.approx(processing[0]["inactivity"], abs=.01)
             return super().turn(message)
@@ -303,6 +304,9 @@ def test_advisory_inactivity_does_not_request_required_resume(repo, monkeypatch)
 
     def collect(branch, round_id, role, *args):
         if role == "complexity_lens":
+            # The owner exited but its nearly spent allowance must not be
+            # inherited by the normal checkpoint and final summary.
+            driver.supervisor.current().cleanup_until = time.monotonic() - 1
             raise driver.BudgetExpired(("inactivity",))
         control = driver.supervisor.current()
         control.report.captures.add(control.budget.key)
@@ -382,7 +386,7 @@ def test_full_pipe_drops_whole_records_without_waiting(monkeypatch):
         assert json.loads(source.read()) == {"status": "complete"}
 
 
-def test_stream_socket_uses_saved_summary(monkeypatch):
+def test_stream_socket_uses_saved_summary(repo, monkeypatch):
     import socket
 
     sender, receiver = socket.socketpair()
@@ -390,7 +394,10 @@ def test_stream_socket_uses_saved_summary(monkeypatch):
         monkeypatch.setattr(sys, "stdout", stream)
         sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         driver.progress.emit({"status": "progress", "reviewers": ["monitor"] * 4000})
-        driver.progress.emit({"status": "complete"})
+        admit()
+        monkeypatch.setattr(driver, "CodexReviewHost", transport.SimulatedHost)
+        assert driver.run("feature")["status"] == "success"
+        assert summary()["collection_status"] == "complete"
         receiver.setblocking(False)
         with pytest.raises(BlockingIOError):
             receiver.recv(1)
@@ -457,3 +464,100 @@ def test_lens_reconnect_after_finalization(repo, monkeypatch, confirmed):
     assert Lens.resumed == ["", "thread"]
     lens, = (r for r in result["reviewers"] if r["reviewer"] == "complexity_lens")
     assert lens["status"] == ("success" if confirmed else "unavailable")
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_terminal_output_is_nonblocking(monkeypatch, fallback):
+    import os
+    import socket
+
+    master, slave = os.openpty()
+    sender, receiver = socket.socketpair()
+    with os.fdopen(master, "rb"), os.fdopen(slave, "w") as terminal, sender, receiver, sender.makefile("w") as stream:
+        monkeypatch.setattr(sys, "stdout", stream if fallback else terminal)
+        monkeypatch.setattr(sys, "stderr", terminal)
+        modes = []
+
+        def short_write(fd, data):
+            modes.append((fd, os.get_blocking(fd), data))
+            return 1
+
+        monkeypatch.setattr(os, "write", short_write)
+        driver.progress.emit({"status": "error", "reason": "refused"} if fallback else {"status": "starting"})
+        (fd, blocking, payload), = modes
+        assert fd == slave and not blocking and payload.startswith(b"\rMAP review ")
+        assert os.get_blocking(slave)
+
+
+def test_periodic_frame_cannot_follow_final_result(tmp_path, monkeypatch, capsys):
+    import threading
+
+    control = driver.supervisor.Driver(driver.Budget(driver.Limits()), tmp_path, -1)
+    report = driver.progress.Reporter(control, tmp_path)
+    sample, release = threading.Event(), threading.Event()
+    frame = report.frame
+
+    def delayed():
+        record = frame()
+        if threading.current_thread() is report.worker:
+            sample.set()
+            release.wait(5)
+        return record
+
+    monkeypatch.setattr(report, "frame", delayed)
+    monkeypatch.setattr(driver.progress, "INTERVAL_SECONDS", .01)
+    try:
+        with report.recording():
+            report.start()
+            assert sample.wait(5)
+    finally:
+        release.set()
+        report.worker.join(5)
+    assert not report.worker.is_alive()
+    assert [r["status"] for r in records(capsys)] == ["starting", "incomplete"]
+
+
+@pytest.mark.parametrize("reason", ["host", "review"])
+def test_timeout_at_committed_capture(repo, monkeypatch, reason):
+    admit()
+    monkeypatch.setattr(driver, "CodexReviewHost", transport.SimulatedHost)
+    capture = runner.capture_review_output
+
+    def interrupt(*args, **kwargs):
+        result = capture(*args, **kwargs)
+        assert result["status"] == "success"
+        raise driver.BudgetExpired((reason,))
+
+    monkeypatch.setattr(runner, "capture_review_output", interrupt)
+    with pytest.raises(driver.BudgetExpired):
+        driver.run("feature")
+    report = summary()
+    assert "default:monitor" in row()["receipts"]
+    assert report["status"] == "timeout" and report["reason"] == reason
+    assert report["completed"] == 1 and report["reviewers"][0]["status"] == "success"
+
+
+def test_timeout_before_recheck_cannot_credit_previous_receipt(repo, monkeypatch):
+    admit()
+    monkeypatch.setattr(driver, "CodexReviewHost", transport.SimulatedHost)
+    assert driver.run("feature")["status"] == "success"
+    before = row()["receipts"]["default:monitor"]
+    monkeypatch.setattr(driver, "_candidate_recheck_messages", lambda *args: {"": "recheck"})
+    capture = runner.capture_review_output
+
+    def interrupt(*args, **kwargs):
+        def stop(_):
+            raise driver.BudgetExpired(("host",))
+
+        token = runner._review_publish_guard.set(stop)
+        try:
+            return capture(*args, **kwargs)
+        finally:
+            runner._review_publish_guard.reset(token)
+
+    monkeypatch.setattr(runner, "capture_review_output", interrupt)
+    with pytest.raises(driver.BudgetExpired):
+        driver.run("feature")
+    assert row()["receipts"]["default:monitor"] == before
+    assert (ROOT / "review-agent-monitor.recheck.json").exists()
+    assert summary()["completed"] == 0 and summary()["reviewers"][0]["status"] == "timeout"

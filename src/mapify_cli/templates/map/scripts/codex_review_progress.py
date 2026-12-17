@@ -21,12 +21,15 @@ INTERVAL_SECONDS = 30.0
 _OUTPUT = threading.Lock()
 
 
-def emit(record: dict[str, Any]) -> None:
+def emit(record: dict[str, Any], *, stopped: threading.Event | None = None) -> None:
     """A full or disconnected progress pipe must never block cancellation."""
     data = json.dumps(record) + "\n"
     if not _OUTPUT.acquire(blocking=False):
         return
     try:
+        # A worker may have sampled its frame before the bounded join.
+        if stopped is not None and stopped.is_set():
+            return
         try:
             fd = sys.stdout.fileno()
         except (AttributeError, OSError):
@@ -57,7 +60,18 @@ def emit(record: dict[str, Any]) -> None:
                 payload = (json.dumps(compact) + "\n").encode()
                 if len(payload) > limit:
                     return
-        restore = stat.S_ISFIFO(mode) and os.get_blocking(fd)
+        if os.isatty(fd):
+            # A TTY can split even a small write. Keep JSON records on
+            # atomic pipes and in the saved summary. The terminal gets a
+            # best-effort status line, never a partial machine-readable frame.
+            fields = ("reviewer", "shard", "phase", "acknowledged_bytes", "required_bytes",
+                      "phase_elapsed", "last_progress_age", "inactivity", "host_time", "completed",
+                      "scheduled", "limits", "remaining", "reason", "cleanup", "resumable", "mirror_pending")
+            details = " ".join(f"{key}={record[key]}" for key in fields if record.get(key) is not None)
+            payload = f"\rMAP review {record.get('status', '')} {details} {record.get('recovery', '')}\n".encode()
+        elif not stat.S_ISFIFO(mode) and not stat.S_ISREG(mode):
+            return  # No atomic record or terminal semantics for other devices.
+        restore = os.get_blocking(fd)
         try:
             if restore:
                 os.set_blocking(fd, False)
@@ -183,7 +197,7 @@ class Reporter:
     def _periodic(self) -> None:
         while not self.stopped.wait(INTERVAL_SECONDS):
             with suppress(OSError, ValueError):
-                emit({"status": "progress", **self.frame()})
+                emit({"status": "progress", **self.frame()}, stopped=self.stopped)
 
     def expired(self, exc: BudgetExpired) -> None:
         key = self.driver.budget.key

@@ -13299,19 +13299,27 @@ def _review_receipt_paths(names: list[str]) -> set[str]:
     return normalized
 
 
+def _read_review_shard(directory: Path, witness: Any) -> dict[str, Any]:
+    """Parse only the bytes authenticated by this shard's published receipt."""
+    if not isinstance(witness, dict) or not isinstance(witness.get("artifact"), str):
+        raise ValueError("Missing shard capture receipt")
+    payload = (directory / witness["artifact"]).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != witness.get("sha256"):
+        raise ValueError("Changed shard capture")
+    return _review_json(payload.decode("utf-8"))
+
+
 def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, reviewer: str) -> list[str]:
     """Verify every shard capture of one (ordering, reviewer): file hash, delivery proof and own-file coverage."""
     problems: list[str] = []
     stored = row.get("shard_receipts", {}).get(f"{ordering}:{reviewer}", {})
     for shard in row.get("shards", []):
         sid, label = shard["id"], f"{ordering}:{reviewer}#{shard['id']}"
-        witness = stored.get(sid)
-        path = directory / witness["artifact"] if isinstance(witness, dict) else directory / "missing-shard"
-        if (not isinstance(witness, dict) or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != witness.get("sha256")):
+        try:
+            envelope = _read_review_shard(directory, stored.get(sid))
+        except (OSError, ValueError):
             problems.append(f"{label}: missing or changed shard capture")
             continue
-        envelope = json.loads(path.read_text(encoding="utf-8"))
         outputs = ({name: entry["raw"] for name, entry in envelope.get("reviewer_status", {}).items()
                     if isinstance(entry, dict) and isinstance(entry.get("raw"), dict)}
                    if reviewer == "adversarial" else {reviewer: envelope})
@@ -13322,7 +13330,7 @@ def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, 
             if reviewer == "adversarial" and name not in ROLE_REVIEWER_IDS and "receipt" not in output:
                 continue  # A hunter without a receipt claims no coverage; a role reviewer must always have one.
             receipt = output.get("receipt")
-            if _review_coverage_receipt_errors(receipt):
+            if not isinstance(receipt, dict) or _review_coverage_receipt_errors(receipt):
                 problems.append(f"{label}:{name}: missing or invalid shard coverage receipt")
             elif (set(shard["files"]) - _review_receipt_paths(receipt["covered_files"])
                   or set(shard["files"]) & _review_receipt_paths(receipt["skipped_files"])):
@@ -13469,7 +13477,7 @@ def capture_review_output(
         if not missing:
             # Validate the merge before publishing a new shard or replacing an accepted one.
             data = _review_merge_shard_outputs(reviewer, [
-                (sid, incoming if sid == shard else json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8")))
+                (sid, incoming if sid == shard else _read_review_shard(root, captured[sid]))
                 for sid in shard_ids], row)
             if not _review_binding_current(row):
                 raise ValueError("Review snapshot or policy changed during shard merge")

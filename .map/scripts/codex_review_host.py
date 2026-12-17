@@ -355,7 +355,15 @@ class CodexReviewHost:
                         handle.close()
             outstanding = isinstance(process, supervisor.Reader) and process.driver.reader is process
             if hasattr(self, "root") and not outstanding:
-                shutil.rmtree(self.root, ignore_errors=True)
+                if isinstance(process, supervisor.Reader) or driver is not None:
+                    # Include the wait and marker removal in the same allowance.
+                    # Early launch failures may have no process to wait for.
+                    deadline = (process.retire_until if isinstance(process, supervisor.Reader)
+                                else time.monotonic() + supervisor.CLEANUP_SECONDS)
+                    with supervisor._timer(deadline, None, cleanup=True):
+                        shutil.rmtree(self.root, ignore_errors=True)
+                else:
+                    shutil.rmtree(self.root, ignore_errors=True)
 
     def send(self, message: dict[str, Any]) -> None:
         with supervisor.work(getattr(self, "budget", None), "write", getattr(self, "legacy_deadline", None)):

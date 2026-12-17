@@ -273,6 +273,7 @@ class Account:
         self.account = ""
         self.checksum = ""
         self.running_digest = ""
+        self.restore_validated = False
         self.control.generation = uuid.uuid4().hex
 
     def _restore(self, record: dict[str, Any], requested: dict[str, float], reason: str | None) -> None:
@@ -315,24 +316,63 @@ class Account:
             raise ValueError("An extension requires an increased absolute limit")
         budget.limits = _limits(new)
         budget.overall += spent
+        # The saved limits, identity and spend are now trusted. Setup may
+        # have consumed the last balance before we can seal a running record.
+        self.restore_validated = True
         budget.check()
         if budget.refresh_deadline:
             budget.refresh_deadline()
 
+    def _sealed_budget(self, row: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+        """Select the committed generation, even before its final rename."""
+        directory = _account_directory(self.directory, row["codex_budget_id"])
+        seal = directory / "generation.json"
+        staged = directory / "pending-budget.json"
+        _require(not staged.is_symlink() and not seal.is_symlink())
+        if not staged.is_file() and not self.path.is_file():
+            raise ValueError("Missing review budget. Restore the original checkpoint or abandon and re-admit.")
+        expected = runner._review_json(seal.read_text())
+        for path in (staged, self.path):
+            if not path.is_file():
+                continue
+            try:
+                record = _read(path)
+            except ValueError:
+                # A damaged uncommitted stage cannot supersede a sealed live file.
+                if path == staged:
+                    continue
+                raise
+            if (record.get("account") == row["codex_budget_id"] and record.get("round_id") == row["round_id"]
+                    and expected == {"generation": record.get("generation"), "checksum": _digest(record)}):
+                return path, record
+        raise ValueError("Invalid or mismatched Codex review checkpoint. Restore the original round state.")
+
     def _archive_previous(self, previous: list[dict[str, Any]]) -> None:
         """Only the ledger can identify the former owner of the branch checkpoint."""
         prior = next((row for row in reversed(previous) if "codex_budget_id" in row), None)
+        if prior is None and not self.path.exists():
+            return
         if prior is None or not runner._review_round_terminal(prior):
             raise ValueError("Review budget belongs to a different admission")
         archive = _account_directory(self.directory, prior["codex_budget_id"])
-        archive.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists() and not (archive / "pending-budget.json").exists():
+            return
         target = archive / self.path.name
-        # Checkpoints publish by atomic replacement. Keep the old inode intact,
-        # even for unreadable JSON. A crash before replacement is replayable.
         try:
-            os.link(self.path, target, follow_symlinks=False)
+            source, _ = self._sealed_budget(prior)
+        except (ValueError, FileNotFoundError):
+            # An explicitly retired round may have damaged storage. Preserve
+            # unmatched bytes separately without attributing them to this round.
+            if not self.path.is_file():
+                return
+            source = self.path
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            target = archive.parent / f"unverified-budget-{digest}.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source, target, follow_symlinks=False)
         except FileExistsError:
-            if target.is_symlink() or not target.samefile(self.path):
+            if target.is_symlink() or not target.samefile(source):
                 raise ValueError("Refusing to overwrite an existing archived review budget") from None
 
     @runner._review_transaction
@@ -346,31 +386,19 @@ class Account:
         _require(not self.path.is_symlink())
         if "codex_budget_id" in row:
             self.account = row["codex_budget_id"]
-            staged = self.seal.with_name("pending-budget.json")
-            _require(not staged.is_symlink() and not self.seal.is_symlink())
-            # The seal commits a complete record. A stop before the final
-            # rename can leave the committed bytes in the account directory.
-            source = self.path
-            if staged.is_file() and self.seal.is_file():
-                seal = runner._review_json(self.seal.read_text())
-                if seal.get("checksum") == _digest(_read(staged)):
-                    source = staged
-            if not source.is_file():
-                raise ValueError("Missing review budget. Restore the original checkpoint or abandon and re-admit.")
-            record = _read(source)
+            source, record = self._sealed_budget(row)
             self.budget.jobs = _validate(record, row, self.directory)
             runner._require_review_delivery_current(row, branch)
-            if source == staged:
-                staged.replace(self.path)
+            if source != self.path:
+                source.replace(self.path)
             self.checksum = _digest(record)
             self._restore(record, requested, reason)
         else:
             if reason:
                 raise ValueError("No previous budget to extend for this review")
             runner._require_review_delivery_current(row, branch)
-            if self.path.exists():
-                _require(self.path.is_file())
-                self._archive_previous(rounds[:-1])
+            _require(not self.path.exists() or self.path.is_file())
+            self._archive_previous(rounds[:-1])
             self.account = uuid.uuid4().hex
             row["codex_budget_id"] = self.account
             # No reader may start before both the initial sealed checkpoint
@@ -476,7 +504,7 @@ class Account:
             if self.control.cleanup == "complete" and (restored or timeout is not None):
                 try:
                     with self.control.final_accounting():
-                        if self._running_committed() or restored:
+                        if self._running_committed() or restored or self.restore_validated:
                             self._finish_journal()
                             reported = self.control.report.reasons if self.control.report else ()
                             reasons = timeout.reasons if timeout else ()

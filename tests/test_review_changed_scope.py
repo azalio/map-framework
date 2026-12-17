@@ -1809,3 +1809,21 @@ def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_m
     assert not verdict["input_errors"] and not replay["input_errors"]
     ledger = runner._read_review_ledger(directory)
     assert any("Replacement lost a write" in item["claim"] for item in ledger["findings_registry"])
+
+
+def test_shard_merge_rejects_modified_sibling_before_publication(sharded_monitor):
+    directory = Path(".map/feature")
+    shards = current_row()["shards"]
+    for part in shards[:-1]:
+        assert capture_shard(current_row(), part)["status"] == "success"
+    receipt = current_row()["shard_receipts"]["default:monitor"][shards[0]["id"]]
+    sibling = directory / receipt["artifact"]
+    original = sibling.read_bytes()
+    sibling.write_text(json.dumps({**json.loads(original), "summary": "AC-999 verified after publication"}))
+    result = capture_shard(current_row(), shards[-1])
+    assert result["status"] == "error" and "shard" in result["message"].lower()
+    assert shards[-1]["id"] not in current_row()["shard_receipts"]["default:monitor"]
+    assert not (sibling.parent.parent / shards[-1]["id"] / sibling.name).exists()
+    assert not (directory / "review-agent-monitor.json").exists()
+    sibling.write_bytes(original)
+    assert capture_shard(current_row(), shards[-1])["merged"]

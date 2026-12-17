@@ -11,7 +11,7 @@ import json
 import math
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from typing import Any
 
 import codex_review_checkpoint as checkpoint
@@ -311,6 +311,26 @@ class Delivery:
         self.transfers += 1
 
 
+def _capture_witness(row: dict[str, Any], key: str, shard: str) -> dict[str, Any]:
+    if shard:
+        return row.get("shard_receipts", {}).get(key, {}).get(shard, {})
+    return row.get("receipts", {}).get(key, {})
+
+
+def _mirror_pending(branch: str, row: dict[str, Any], role: str, ordering: str) -> bool:
+    # Shard reuse also depends on the merged report's compatibility copy.
+    receipt = _capture_witness(row, f"{ordering or 'default'}:{role}", "")
+    root = runner._review_branch_dir(branch)
+    directory = root / "review-collections" / ordering if ordering else root
+    canonical = directory / f"review-agent-{role}.json"
+    if receipt.get("artifact") != str(canonical.with_suffix(".recheck.json").relative_to(root)):
+        return False
+    try:
+        return hashlib.sha256(canonical.read_bytes()).hexdigest() != receipt.get("sha256")
+    except OSError:
+        return True
+
+
 def _saved_review(branch: str, row: dict[str, Any], context_id: str, role: str, ordering: str,
                   shard: str, candidate_recheck: str) -> tuple[str, dict[str, Any] | None]:
     key = f"{ordering or 'default'}:{role}"
@@ -325,21 +345,42 @@ def _saved_review(branch: str, row: dict[str, Any], context_id: str, role: str, 
         # an abandon that would count against the three-round cap.
         old, old_id = {}, ""
     # A shard resumes from its own capture; the merged canonical capture exists only once every shard is done.
-    witness = (row.get("shard_receipts", {}).get(key, {}).get(shard, {}) if shard else row.get("receipts", {}).get(key, {}))
+    witness = _capture_witness(row, key, shard)
     path = runner._review_branch_dir(branch) / witness.get("artifact", "missing")
     if old.get("context_id") == context_id and path.is_file():
-        if hashlib.sha256(path.read_bytes()).hexdigest() != witness.get("sha256"):
+        payload = path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != witness.get("sha256"):
             raise HostError("Captured reviewer output changed; do not silently replace it")
-        output = path.read_text()
+        output = payload.decode("utf-8")
         if not runner._review_delivery_problem(row, role, json.loads(output), ordering, shard):
             # Validate this reader's host proof even when other readers are unfinished.
             single = {**row, "binding": {**row["binding"], "scheduled_reviewers": [role], "review_mode": "normal"},
                       "context_active": {runner._review_session_key("default", role, shard): old_id},
                       **({"shards": [{"id": shard}]} if shard else {})}
             if not candidate_recheck and runner._review_capability_verified(single, runner._review_branch_dir(branch)):
+                pending = _mirror_pending(branch, row, role, ordering)
                 return old["agent_id"], {"status": "success", "reviewer": role, "output": output,
-                                         "thread_id": old["agent_id"], "reused": True}
+                                         "thread_id": old["agent_id"], "reused": True,
+                                         **({"mirror_pending": True} if pending else {})}
     return old.get("agent_id", "") if old.get("context_id") == context_id else "", None
+
+
+def _recover_capture(branch: str, prior: dict[str, Any], context_id: str, role: str, ordering: str,
+                     shard: str, envelope: dict[str, Any]) -> None:
+    """Verify publication under the cleanup deadline without masking the original timeout."""
+    control = supervisor.current()
+    if not control or not control.report or not control.budget.key:
+        return
+    key = f"{ordering or 'default'}:{role}"
+    with suppress(OSError, ValueError, HostError, KeyError, IndexError, BudgetExpired), control.final_accounting():
+        latest = runner._read_review_ledger(runner._review_branch_dir(branch))["convergence"]["rounds"][-1]
+        if (latest["round_id"] != prior["round_id"]
+                or _capture_witness(latest, key, shard) == _capture_witness(prior, key, shard)):
+            return
+        _, accepted = _saved_review(branch, latest, context_id, role, ordering, shard, "")
+        if accepted and json.loads(accepted["output"]) == envelope:
+            control.report.captures.add(control.budget.key)
+            control.report.mirror_pending |= bool(accepted.get("mirror_pending"))
 
 
 def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: str,
@@ -433,11 +474,17 @@ def _review_one(host: CodexReviewHost, branch: str, row: dict[str, Any], role: s
             if receipt_errors:
                 message = "Correct the coverage receipt (all four arrays must contain strings): " + json.dumps(receipt_errors)
             elif checked.get("truncated") is False:
-                with supervisor.work(budget, "capture"):
-                    captured = runner.capture_review_output(role, response, row["round_id"], ordering=ordering,
-                                                            branch=branch, shard=shard)
+                control = supervisor.current()
+                try:
+                    with supervisor.work(budget, "capture"):
+                        captured = runner.capture_review_output(role, response, row["round_id"], ordering=ordering,
+                                                                branch=branch, shard=shard)
+                except BudgetExpired:
+                    # Publication can precede both retirement and the scope's
+                    # exit check. A previous receipt cannot prove this attempt.
+                    _recover_capture(branch, row, context_id, role, ordering, shard, envelope)
+                    raise
                 if captured.get("status") == "success":
-                    control = supervisor.current()
                     if control and control.report and control.budget.key:
                         control.report.captures.add(control.budget.key)
                         if captured.get("mirror_pending"):
@@ -673,10 +720,16 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                     report.expired(exc)
                     # A blocked owner, exhausted round or shared host stall
                     # cannot safely yield to another job in this invocation.
-                    if control.cleanup != "complete" or set(exc.reasons) & {"host", "overall", "cleanup"}:
+                    if (key in report.captures or control.cleanup != "complete"
+                            or set(exc.reasons) & {"host", "overall", "cleanup"}):
                         status = "success" if key in report.captures else "timeout"
                         report.reviewers.append({**job, "status": status})
                         raise
+                    # The scheduler handled this job and cleanup is confirmed.
+                    # Normal final accounting gets its own allowance even if
+                    # this was the last (possibly advisory) reader.
+                    control.cleanup_until = None
+                    control.timeout = None
                     result = {"status": "timeout", **job, "reason": exc.reasons[0]}
                 except (RejectedTurn, UnverifiedReader) as exc:
                     report.required_refused |= role in required
@@ -696,6 +749,7 @@ def run(branch: str | None = None, *, timeout: float | None = None, review_prefe
                         require_success(runner._record_codex_lens_result(row["round_id"], result, ordering, shard, branch=branch))
                         if result["status"] == "success" and result.get("artifact"):
                             report.captures.add(key)
+                report.mirror_pending |= bool(result.get("mirror_pending"))
                 results.append({**job, **{key: value for key, value in result.items() if key != "output"}})
                 report.reviewers.append(progress.reviewer_outcome(results[-1]))
                 if not normal:

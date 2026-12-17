@@ -392,12 +392,10 @@ The optional complexity lens returns plain text, not JSON. Do not run the JSON t
 
 ### Step A.2c: Capture reviewer envelopes (MANDATORY — the ledger reads these)
 
-Once a reviewer clears the truncation gate, write its JSON envelope verbatim to
-`.map/<branch>/review-agent-<role>.json` (`monitor`, `predictor`,
-`user_experience`, `maintainer`; include `security` only when it is in the
-admitted roster, plus `adversarial` in adversarial/compare-orderings mode). The verdict ledger is
-computed from these files — a role whose file is missing is recorded as an
-unobserved review, not as a clean one.
+After the truncation gate, pass each scheduled reviewer's JSON envelope verbatim
+to `capture_review_output`. The command writes the report file and publishes its
+receipt. The verdict ledger treats a file without a receipt as unobserved.
+In normal compare mode, capture each role separately for both orderings.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
@@ -416,8 +414,8 @@ MONITOR_EOF
 
 The quoted heredoc marker (`<<'MONITOR_EOF'`, quotes included) is what stops the
 shell expanding anything inside the payload. Repeat for `predictor`,
-`user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster. In adversarial or
-compare-orderings mode use `capture_review_output --reviewer adversarial` with
+`user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster.
+Only an adversarial roster requires `capture_review_output --reviewer adversarial` with
 the same admitted round, ordering and shard arguments. Pass the complete tagged
 aggregate with `ledger_findings`, `reviewer_status` and `parse_errors` on stdin.
 Only the capture command publishes its receipt.

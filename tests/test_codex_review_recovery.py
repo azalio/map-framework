@@ -969,3 +969,75 @@ def test_failed_mirror_retries_from_verified_receipt(admitted, monkeypatch):
     ledger["convergence"]["rounds"][-1]["submission_digest"] = digest([alternate])
     LEDGER.write_text(json.dumps(ledger))
     assert runner.write_review_verdict_ledger(current_run=True, branch="feature")["code_approval"]["approved"]
+
+
+def test_archive_uses_sealed_stage_after_interrupted_admission(paused, monkeypatch):
+    def replace_round(previous, new):
+        assert runner.abandon_review_round(previous, "new work", branch="feature")["status"] == "success"
+        start = runner.begin_review_run(branch="feature", provider="codex", mode="lightweight", round_id=new)
+        assert start["status"] == "success", start
+        assert runner.create_review_bundle(branch="feature")["status"] == "success"
+
+    previous_bytes = BUDGET.read_bytes()
+    previous = ROOT / "review-context-delivery" / saved()["account"]
+    (previous / "pending-budget.json").write_text("incomplete")
+    replace_round("resume", "second")
+    replace = Path.replace
+
+    def stop(source, target):
+        if source.name == "pending-budget.json":
+            raise OSError("promotion interrupted")
+        return replace(source, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", stop)
+        with pytest.raises(host.HostError, match="promotion interrupted"):
+            driver.run("feature")
+    assert BUDGET.read_bytes() == previous_bytes
+    assert (previous / BUDGET.name).read_bytes() == previous_bytes
+    second = runner._read_review_ledger(ROOT)["convergence"]["rounds"][-1]
+    account = ROOT / "review-context-delivery" / second["codex_budget_id"]
+    sealed = (account / "pending-budget.json").read_bytes()
+    assert json.loads(sealed)["round_id"] == "second"
+    replace_round("second", "third")
+    assert driver.run("feature")["status"] == "success"
+    assert (account / BUDGET.name).read_bytes() == sealed
+    assert json.loads(BUDGET.read_bytes())["round_id"] == "third"
+
+
+def test_restore_expiry_charges_validated_budget(paused, monkeypatch):
+    data = saved()
+    data.pop("checksum")
+    data["overall"] = data["limits"]["overall"] - 1
+    data["checksum"] = driver.checkpoint._digest(data)
+    seal = ROOT / "review-context-delivery" / data["account"] / "generation.json"
+    seal.write_text(json.dumps({key: data[key] for key in ("generation", "checksum")}))
+    BUDGET.write_text(json.dumps(data))
+    restore = driver.checkpoint.Account._restore
+
+    def slow(account, *args):
+        account.budget.overall += 2
+        restore(account, *args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(driver.checkpoint.Account, "_restore", slow)
+        with pytest.raises(driver.BudgetExpired, match="overall"):
+            driver.run("feature")
+    assert saved()["status"] == "paused" and saved()["overall"] >= data["limits"]["overall"]
+    with pytest.raises(driver.BudgetExpired, match="overall"):
+        driver.run("feature")
+    assert driver.run("feature", overall_timeout=7800, extend_reason="more setup time")["status"] == "success"
+
+
+def test_reused_capture_keeps_pending_mirror_warning(admitted, monkeypatch):
+    assert driver.run("feature")["status"] == "success"
+    canonical = ROOT / row()["receipts"][JOB]["artifact"]
+    payload = json.dumps({**json.loads(canonical.read_text()), "summary": "rechecked"})
+    with monkeypatch.context() as fault:
+        fault.setattr(runner, "_write_text_file", Mock(side_effect=OSError("copy unavailable")))
+        assert runner.capture_review_output("monitor", payload, "resume", branch="feature")["mirror_pending"]
+    result = driver.run("feature")
+    assert result["reviewers"][0]["reused"] and result.get("mirror_pending")
+    assert json.loads((ROOT / "codex-review-progress.json").read_text())["mirror_pending"]
+    canonical.write_bytes((ROOT / row()["receipts"][JOB]["artifact"]).read_bytes())
+    assert not driver.run("feature").get("mirror_pending")

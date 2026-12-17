@@ -142,19 +142,27 @@ def supervising(budget: Budget, directory: Path, lease: int) -> Iterator[Driver]
             driver.timeout = record
             published = threading.Event()
 
-            lease_copy = os.dup(lease)
-
-            def publish() -> None:
+            def publish(fd: int) -> None:
                 try:
                     _persist(driver.checkpoint, {**record, "cleanup": "complete"})
                     published.set()
                 finally:
-                    os.close(lease_copy)
+                    os.close(fd)
 
-            writer = threading.Thread(target=publish, daemon=True)
-            writer.start()
-            if not published.wait(driver.cleanup_wait()):
+            # Transfer the lease only once the writer has started. Resource
+            # pressure must not replace the original timeout or leak the lock.
+            lease_copy = None
+            try:
+                lease_copy = os.dup(lease)
+                threading.Thread(target=publish, args=(lease_copy,), daemon=True).start()
+            except (OSError, RuntimeError):
+                if lease_copy is not None:
+                    with suppress(OSError):
+                        os.close(lease_copy)
                 driver.cleanup = "blocked"
+            else:
+                if not published.wait(driver.cleanup_wait()):
+                    driver.cleanup = "blocked"
         exc.cleanup = driver.cleanup
         raise
     finally:
@@ -302,6 +310,7 @@ class Reader:
         if reasons:
             driver.timeout = _pending(driver.snapshot(), reasons)
         limit = driver.cleanup_deadline() if reasons else time.monotonic() + CLEANUP_SECONDS
+        self.retire_until = limit
         if not self.stopped:
             with suppress(OSError):
                 stop = {"stop": True, "reasons": reasons, "sent": time.monotonic()}
@@ -313,9 +322,16 @@ class Reader:
         except subprocess.TimeoutExpired:
             status = -1
         if status in (0, START_FAILED, START_RETRY):
+            # Keep the owner registered until marker retirement completes.
+            # Its confirmation survives a stalled unlink for the next driver.
+            try:
+                with _timer(limit, None, cleanup=True):
+                    driver.owner_marker.unlink(missing_ok=True)
+            except (OSError, BudgetExpired):
+                driver.cleanup = "blocked"
+                raise
             driver.reader = None
             driver.cleanup = "complete"
-            driver.owner_marker.unlink(missing_ok=True)
             if status == START_RETRY and not reasons:
                 raise BlockingIOError(errno.EAGAIN, "Codex reader launch temporarily unavailable")
             if status == START_FAILED and not reasons:

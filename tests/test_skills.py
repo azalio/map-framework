@@ -4226,6 +4226,10 @@ class TestMapReviewSharedSourceCodexRender:
         claude_review = (claude / "map-review/SKILL.md").read_text()
         capture_step = claude_review.split("Every reviewer envelope")[0]
         assert "capture_review_output --reviewer adversarial" in capture_step
+        assert "write its JSON envelope verbatim to" not in capture_step
+        for instructions in (capture_step, reference):
+            assert "Only an adversarial roster" in instructions
+            assert "normal compare" in instructions
         for page in ("SKILL.md", "adversarial-reference.md"):
             text = (skill / page).read_text()
             assert driver in text

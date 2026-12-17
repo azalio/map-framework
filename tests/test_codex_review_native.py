@@ -125,11 +125,18 @@ if progress:
     paths = sorted(target["required_files"])
     assert paths == [f"module_{index:02d}.py" for index in range(82)]
     sizes = runner._review_required_bytes(target, paths, {})
-    overhead = runner._review_fixed_overhead_bytes(
-        target, "codex", list(runner.NORMAL_REVIEWERS), "feature", paths, [], {"smoke": command})
-    # Room for 22 equal-size modules per shard, including the real prompt overhead.
-    budget = max(overhead, runner.REVIEW_CONTEXT_RESERVE_BYTES) + sum(sizes[p] for p in paths[:22])
-    os.environ[runner.REVIEW_CONTEXT_BUDGET_ENV] = str(budget)
+    # Admission sizes report excerpts from the context budget itself. Recompute
+    # until that budget leaves room for 22 modules with its own prompt overhead.
+    source_bytes = sum(sizes[p] for p in paths[:22])
+    for _ in range(10):
+        overhead = runner._review_fixed_overhead_bytes(
+            target, "codex", list(runner.NORMAL_REVIEWERS), "feature", paths, [], {"smoke": command})
+        budget = max(overhead, runner.REVIEW_CONTEXT_RESERVE_BYTES) + source_bytes
+        if os.environ.get(runner.REVIEW_CONTEXT_BUDGET_ENV) == str(budget):
+            break
+        os.environ[runner.REVIEW_CONTEXT_BUDGET_ENV] = str(budget)
+    else:
+        raise AssertionError("Native fixture context budget did not stabilize")
 admitted = runner.begin_review_run(branch='feature', provider='codex', round_id='native',
     mode='lightweight' if recovery else 'full', required_checks=['smoke'], check_specs={'smoke':command})
 assert admitted['status'] == 'success', admitted

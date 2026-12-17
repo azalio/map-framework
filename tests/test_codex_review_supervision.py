@@ -502,3 +502,59 @@ def test_stop_before_first_watch_confirms_cleanup(tmp_path, monkeypatch):
     assert json.loads(control.checkpoint.read_text())["reason"] == "cleanup"
     control.verify_cleanup()
     assert not control.owner_marker.exists()
+
+
+@pytest.mark.parametrize("failure", ["dup", "start"])
+def test_fallback_writer_failure_preserves_timeout_and_releases_lock(tmp_path, monkeypatch, failure):
+    supervisor = host.supervisor
+    budget = timing.Budget(timing.Limits())
+    path = tmp_path / "lease"
+    with path.open("w") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        with monkeypatch.context() as fault:
+            if failure == "dup":
+                fault.setattr(os, "dup", Mock(side_effect=OSError("descriptor limit")))
+            else:
+                fault.setattr(supervisor.threading.Thread, "start", Mock(side_effect=RuntimeError("thread limit")))
+            error = timing.BudgetExpired(("host",))
+            with pytest.raises(timing.BudgetExpired) as caught, supervisor.supervising(budget, tmp_path, lease.fileno()):
+                raise error
+        assert caught.value is error and error.cleanup == "blocked"
+    with path.open("a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("stall", ["marker", "directory"])
+def test_retirement_obeys_cleanup_deadline(tmp_path, monkeypatch, stall):
+    supervisor = host.supervisor
+    control = supervisor.Driver(timing.Budget(timing.Limits()), tmp_path, -1)
+    reader = object.__new__(supervisor.Reader)
+    reader.driver = control
+    reader.stopped = False
+    reader.control = Mock()
+    reader.wait = Mock(return_value=0)
+    control.reader = reader
+    identity = {"round_id": "test", "generation": "new", "owner_id": "owner"}
+    supervisor._write(control.owner_marker, identity)
+    supervisor._write(control.checkpoint, {**identity, "cleanup": "complete"})
+    client = object.__new__(host.CodexReviewHost)
+    client.process = reader
+    client.root = tmp_path / "reader"
+    client.root.mkdir()
+    attempted = []
+
+    def delay(*args, **kwargs):
+        attempted.append(True)
+        time.sleep(1)
+        pytest.fail("retirement outlived its deadline")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(supervisor, "CLEANUP_SECONDS", .1)
+        if stall == "marker":
+            fault.setattr(Path, "unlink", delay)
+        else:
+            fault.setattr(host.shutil, "rmtree", delay)
+        with pytest.raises(timing.BudgetExpired, match="cleanup"):
+            client.close()
+    assert attempted and json.loads(control.checkpoint.read_text())["cleanup"] == "complete"
+    control.verify_cleanup()
