@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `map_step_runner.py record_subtask_result` now exits with a usage hint when stdin is a terminal or you pass subtask arguments. Use `map_orchestrator.py` for CLI arguments or pipe JSON to the step runner. (#818)
+- `map-review` recognizes the isolation check results from Codex CLI 0.177.4 and 0.178.0. The host still rejects requests for user input. An unknown tool still fails the isolation check. (#819)
+- `map-review` reserves space for mutation and diff-hygiene reports when planning shards. Each shard receives a bounded view of its own results, so a large report no longer pushes the shard over its context budget. Reviewers with access to the report can still request the full version. (#820)
+
 ## [4.5.0] - 2026-12-16
 
 ### Added
