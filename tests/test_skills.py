@@ -4194,6 +4194,59 @@ class TestMapReviewSharedSourceCodexRender:
         assert "diff-only" not in skill
         assert "admitted required_files" in skill
 
+    def test_codex_timeout_guidance(self, tmp_path, monkeypatch) -> None:
+        """Check the commands an operator receives against the installed driver."""
+        import subprocess
+        import sys
+
+        from typer.testing import CliRunner
+
+        from mapify_cli import app
+
+        monkeypatch.chdir(tmp_path)
+        cli = CliRunner()
+        for target, options in (("default", []), ("codex", ["--provider", "codex"])):
+            result = cli.invoke(app, ["init", target, "--no-git", "--mcp", "none", *options])
+            assert result.exit_code == 0, result.output
+
+        claude = tmp_path / "default/.claude/skills"
+        catalog = json.loads((claude / "skill-rules.json").read_text())
+        assert catalog["skills"]["map-review"]["skillClass"] == "task"
+        assert "--extend-reason" not in (claude / "map-review/SKILL.md").read_text()
+
+        root = tmp_path / "codex"
+        skill = root / ".agents/skills/map-review"
+        driver = ".map/scripts/codex_review_runner.py"
+        help_text = subprocess.check_output([sys.executable, driver, "--help"], cwd=root, text=True)
+        reference = (skill / "review-reference.md").read_text()
+        guidance = (skill / "SKILL.md").read_text()
+        assert "capability verification fails" in guidance and "isolated reader" in guidance
+        assert "codex-review-owner.json" in reference and "before admission" in reference
+        assert "capture_review_output --reviewer adversarial" in reference
+        claude_review = (claude / "map-review/SKILL.md").read_text()
+        capture_step = claude_review.split("Every reviewer envelope")[0]
+        assert "capture_review_output --reviewer adversarial" in capture_step
+        assert "write its JSON envelope verbatim to" not in capture_step
+        for instructions in (capture_step, reference):
+            assert "Only an adversarial roster" in instructions
+            assert "normal compare" in instructions
+        for page in ("SKILL.md", "adversarial-reference.md"):
+            text = (skill / page).read_text()
+            assert driver in text
+            assert any(token in text for token in ("codex-review-progress.json", "--extend-reason")), page
+        for flag in ("--timeout", "--extend-reason"):
+            assert flag in help_text and flag in reference
+        for name, seconds in (("delivery", 900), ("review", 900), ("inactivity", 120),
+                              ("host", 60), ("overall", 7200)):
+            flag = f"--{name}-timeout"
+            assert re.search(rf"{flag}\b[^-]*default:\s*{seconds}\)", help_text)
+            assert any(flag in line and re.search(rf"\b{seconds}s?\b", line)
+                       for line in reference.splitlines()), flag
+        assert "non-resumable legacy" in (skill / "SKILL.md").read_text()
+        for token in ("legacy", "codex-review-progress.json", "resumable", "cleanup", "abandon_review_round",
+                      "codex-review-supervisor.json", "round_id", "generation", "owner_id"):
+            assert token in reference.lower()
+
     def test_codex_frontmatter_drops_claude_only_keys(self) -> None:
         codex = self._render("SKILL.md.jinja", "codex")
         front = codex.split("---\n")[1]

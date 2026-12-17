@@ -986,8 +986,14 @@ def _validate_exact_string_fields(
     return {key: item[key].strip() for key in sorted(required_keys)}, None
 
 
+_review_publish_guard: ContextVar[Callable[[dict], None] | None] = ContextVar("review_publish_guard", default=None)
+
+
 def _write_json_file(path: Path, payload: dict | list) -> None:
     """Atomically write JSON payload to disk."""
+    guard = _review_publish_guard.get()
+    if guard and path.name == "review-verdict-ledger.json" and isinstance(payload, dict):
+        guard(payload)
     atomic_write_text(
         path,
         json.dumps(payload, indent=2, ensure_ascii=True) + "\n",
@@ -5717,6 +5723,30 @@ def _branch_commit_messages(branch: str | None = None) -> str:
     return _run_git(["log", "--format=%B", f"{base_sha}..HEAD"])
 
 
+def _review_report_receipts(row: dict[str, Any]) -> Iterable[tuple[Path, Path, str]]:
+    """Yield canonical and published names relative to the branch, plus the published digest."""
+    binding = row.get("binding", {})
+    receipts = row.get("receipts", {})
+    if not isinstance(binding, dict) or not isinstance(receipts, dict) or "aborted_at" in row:
+        return
+    roster = binding.get("scheduled_reviewers")
+    if not isinstance(roster, list):
+        return
+    compare = binding.get("review_mode") == "compare_orderings"
+    for ordering in (("default", "reverse") if compare else ("default",)):
+        directory = Path("review-collections") / ordering if compare else Path()
+        for role in (roster if "monitor" in roster else [*roster, "adversarial"]):
+            if not isinstance(role, str) or not re.fullmatch(r"[a-z_]+", role):
+                continue
+            receipt = receipts.get(f"{ordering}:{role}")
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("sha256"), str):
+                continue
+            canonical = directory / f"review-agent-{role}.json"
+            for path in (canonical, canonical.with_suffix(".recheck.json")):
+                if receipt.get("artifact") == str(path):
+                    yield canonical, path, receipt["sha256"]
+
+
 def _collect_acceptance_evidence_texts(
     branch_dir: Path,
     extra_artifacts: Mapping[str, str] | None = None,
@@ -5749,11 +5779,23 @@ def _collect_acceptance_evidence_texts(
     if commit_messages:
         evidence["commit_messages"] = _sanitize_for_json(commit_messages)
 
+    rounds = _read_review_ledger(branch_dir).get("convergence", {}).get("rounds", [])
+    if rounds:
+        for _, published, digest in _review_report_receipts(rounds[-1]):
+            try:
+                payload = (branch_dir / published).read_bytes()
+                if hashlib.sha256(payload).hexdigest() == digest:
+                    evidence[f"review_agent:{published}"] = _sanitize_for_json(payload.decode("utf-8"))
+            except (OSError, UnicodeError):
+                continue
+
     for pattern, label_prefix in (
         ("review-agent-*.json", "review_agent"),
         ("test_contract_*.md", "test_contract"),
         ("test_handoff_*.json", "test_handoff"),
     ):
+        if label_prefix == "review_agent" and rounds:
+            continue
         try:
             matches = sorted(branch_dir.glob(pattern))
         except OSError:
@@ -8336,7 +8378,7 @@ def _clip_probe_output(text: str) -> str:
 def _assert_shared_execution_ownership(directory: Path) -> None:
     ledger_path = directory / "review-verdict-ledger.json"
     if ledger_path.exists():
-        ledger = json.loads(ledger_path.read_text())
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
         if not isinstance(ledger, dict):
             raise ValueError("Corrupt execution ownership ledger")
         for check in ledger.get("execution_checks", {}).values():
@@ -9123,10 +9165,10 @@ def _apply_verdict_table(active_findings: list[dict[str, Any]]) -> tuple[str, st
 REVIEW_RUN_SCHEMA = "review_run.v1"
 ADVERSARIAL_AGGREGATE_SCHEMA = "adversarial_aggregate.v1"
 REVIEW_INPUT_NAMES = (
-    *(f"review-agent-{role}.json" for role in (
+    *(f"review-agent-{role}{suffix}.json" for role in (
         "monitor", "predictor", "evaluator", "adversarial", "user_experience", "maintainer",
         "blind", "edge_case", "acceptance", "security",
-    )),
+    ) for suffix in ("", ".recheck")),
     *(f"adversarial-{role}.json" for role in (
         "blind", "edge", "acceptance", "user-experience", "maintainer", "security",
     )),
@@ -9217,11 +9259,25 @@ def _review_transaction(function: Callable[..., dict[str, Any]]) -> Callable[...
     return locked
 
 
+def _review_json(text: str) -> dict[str, Any]:
+    """Use one unambiguous representation for normal reads and recovery."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate key in review state")
+        return data
+
+    value = json.loads(text, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid review state object")
+    return value
+
+
 def _read_review_ledger(directory: Path) -> dict[str, Any]:
     path = directory / "review-verdict-ledger.json"
     if not path.exists():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _review_json(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") != "review_verdict_ledger.v1":
         raise ValueError("Invalid prior review ledger; refusing to reset history")
     convergence = data.get("convergence")
@@ -10822,6 +10878,13 @@ def _review_lightweight_attribution(target: dict[str, Any], required_paths: list
     return {"base": base_ref, "files": entries}
 
 
+def _review_carried_findings(ledger: dict[str, Any]) -> list[dict[str, Any]]:
+    # Missing captures are transient operator diagnostics. Feeding them back
+    # to the reader would change the very context it needs to finish.
+    return [row for row in ledger.get("findings_registry", []) if isinstance(row, dict)
+            and row.get("status") in {"active", "downgraded"} and row.get("transition_reason") != "input_integrity"]
+
+
 def review_round_scope(branch: str | None = None) -> dict[str, Any]:
     """Conservative delta scope from a complete covered baseline; never from AC citations."""
     fallback: dict[str, Any] = {"kind": "full", "reason": "No reusable completed full-review baseline"}
@@ -10853,8 +10916,7 @@ def review_round_scope(branch: str | None = None) -> dict[str, Any]:
             return {"kind": "full", "reason": "Affected dependencies lack prior reviewer coverage"}
         return {"kind": "incremental", "reason": "Static dependency closure and prior covered baseline verified",
                 "affected_files": affected, "delta_base": baseline["head"], "head": target["head"],
-                "unresolved_findings": [row for row in ledger.get("findings_registry", [])
-                                        if row.get("status") in {"active", "downgraded"}]}
+                "unresolved_findings": _review_carried_findings(ledger)}
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.TimeoutExpired) as exc:
         return {"kind": "full", "reason": f"Cannot establish reusable impact/baseline: {exc}"}
 
@@ -11088,7 +11150,7 @@ def _scoped_review_diff(
     required: set[str] = set()
     try:
         prior = _read_review_ledger(_review_branch_dir(branch))
-        unresolved = [row for row in prior.get("findings_registry", []) if row.get("status") in {"active", "downgraded"}]
+        unresolved = _review_carried_findings(prior)
         rounds = prior.get("convergence", {}).get("rounds", [])
         if rounds and not _review_round_terminal(rounds[-1]):
             required = set(rounds[-1].get("required_files", []))
@@ -11601,8 +11663,7 @@ def begin_review_run(
         )
         planned_error, planned = _review_plan_admission(
             target, sizes, budget, review_config, measure,
-            [row for row in prior.get("findings_registry", [])
-             if isinstance(row, dict) and row.get("status") in {"active", "downgraded"}],
+            _review_carried_findings(prior),
             scheduled_reviewers, review_mode)
         if planned_error:
             return planned_error
@@ -12467,8 +12528,8 @@ def record_review_objection(
         }
 
     try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {"status": "error", "message": f"review-verdict-ledger.json is unreadable: {exc}"}
 
     finding = next(
@@ -13213,19 +13274,27 @@ def _review_receipt_paths(names: list[str]) -> set[str]:
     return normalized
 
 
+def _read_review_shard(directory: Path, witness: Any) -> dict[str, Any]:
+    """Parse only the bytes authenticated by this shard's published receipt."""
+    if not isinstance(witness, dict) or not isinstance(witness.get("artifact"), str):
+        raise ValueError("Missing shard capture receipt")
+    payload = (directory / witness["artifact"]).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != witness.get("sha256"):
+        raise ValueError("Changed shard capture")
+    return _review_json(payload.decode("utf-8"))
+
+
 def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, reviewer: str) -> list[str]:
     """Verify every shard capture of one (ordering, reviewer): file hash, delivery proof and own-file coverage."""
     problems: list[str] = []
     stored = row.get("shard_receipts", {}).get(f"{ordering}:{reviewer}", {})
     for shard in row.get("shards", []):
         sid, label = shard["id"], f"{ordering}:{reviewer}#{shard['id']}"
-        witness = stored.get(sid)
-        path = directory / witness["artifact"] if isinstance(witness, dict) else directory / "missing-shard"
-        if (not isinstance(witness, dict) or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != witness.get("sha256")):
+        try:
+            envelope = _read_review_shard(directory, stored.get(sid))
+        except (OSError, ValueError):
             problems.append(f"{label}: missing or changed shard capture")
             continue
-        envelope = json.loads(path.read_text(encoding="utf-8"))
         outputs = ({name: entry["raw"] for name, entry in envelope.get("reviewer_status", {}).items()
                     if isinstance(entry, dict) and isinstance(entry.get("raw"), dict)}
                    if reviewer == "adversarial" else {reviewer: envelope})
@@ -13236,12 +13305,25 @@ def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, 
             if reviewer == "adversarial" and name not in ROLE_REVIEWER_IDS and "receipt" not in output:
                 continue  # A hunter without a receipt claims no coverage; a role reviewer must always have one.
             receipt = output.get("receipt")
-            if _review_coverage_receipt_errors(receipt):
+            if not isinstance(receipt, dict) or _review_coverage_receipt_errors(receipt):
                 problems.append(f"{label}:{name}: missing or invalid shard coverage receipt")
             elif (set(shard["files"]) - _review_receipt_paths(receipt["covered_files"])
                   or set(shard["files"]) & _review_receipt_paths(receipt["skipped_files"])):
                 problems.append(f"{label}:{name}: shard scope is unread or skipped")
     return problems
+
+
+def _sync_review_mirror(canonical: Path, published: Path, digest: str) -> bool:
+    """Retry a compatibility copy from the committed receipt without changing it."""
+    try:
+        payload = published.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != digest:
+            return False
+        if not canonical.is_file() or canonical.read_bytes() != payload:
+            _write_text_file(canonical, payload.decode("utf-8"))
+        return True
+    except (OSError, UnicodeError):
+        return False
 
 
 @_review_transaction
@@ -13334,6 +13416,35 @@ def capture_review_output(
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
     shard_state: dict[str, Any] = {}
+    retired: list[tuple[Path, Path]] = []
+
+    def store_capture(path: Path, previous: dict[str, Any], value: dict[str, Any]) -> Path:
+        # A recheck must not overwrite the bytes still witnessed by the ledger.
+        # Alternate between two local names and switch only at ledger publication.
+        alternate = path.with_suffix(".recheck.json")
+        prior = previous.get("artifact")
+        if prior == str(path.relative_to(root)):
+            retired.append((path, alternate))
+            path = alternate
+        elif prior == str(alternate.relative_to(root)):
+            retired.append((alternate, path))
+        _write_json_file(path, value)
+        return path
+
+    def publish() -> None:
+        _write_json_file(root / "review-verdict-ledger.json", ledger)
+        for old, accepted in retired:
+            if old.name.startswith("review-agent-") and accepted.name.endswith(".recheck.json"):
+                # Older verdict readers only open the canonical name.
+                if not _sync_review_mirror(old, accepted, row["receipts"][key]["sha256"]):
+                    shard_state["mirror_pending"] = True
+                continue
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                # Retiring an unreferenced file cannot undo publication.
+                continue
+
     if shard:
         captured = row.setdefault("shard_receipts", {}).setdefault(key, {})
         missing = [sid for sid in shard_ids if sid != shard and sid not in captured]
@@ -13341,14 +13452,13 @@ def capture_review_output(
         if not missing:
             # Validate the merge before publishing a new shard or replacing an accepted one.
             data = _review_merge_shard_outputs(reviewer, [
-                (sid, incoming if sid == shard else json.loads((root / captured[sid]["artifact"]).read_text(encoding="utf-8")))
+                (sid, incoming if sid == shard else _read_review_shard(root, captured[sid]))
                 for sid in shard_ids], row)
             if not _review_binding_current(row):
                 raise ValueError("Review snapshot or policy changed during shard merge")
         shard_dir = root / "review-shards" / round_id.encode().hex() / (ordering or "default") / shard
         shard_dir.mkdir(parents=True, exist_ok=True)
-        shard_artifact = shard_dir / f"shard-{reviewer}.json"
-        _write_json_file(shard_artifact, incoming)
+        shard_artifact = store_capture(shard_dir / f"shard-{reviewer}.json", captured.get(shard, {}), incoming)
         captured[shard] = {
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
@@ -13356,20 +13466,19 @@ def capture_review_output(
         if missing:
             # Intent: a partial set of shards never produces the canonical capture, so completeness stays INCOMPLETE.
             row.get("receipts", {}).pop(key, None)
-            _write_json_file(root / "review-verdict-ledger.json", ledger)
+            publish()
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)
-    artifact = directory / f"review-agent-{reviewer}.json"
-    _write_json_file(artifact, data)
+    artifact = store_capture(directory / f"review-agent-{reviewer}.json", row.get("receipts", {}).get(key, {}), data)
     row.setdefault("receipts", {})[f"{ordering or 'default'}:{reviewer}"] = {
         "artifact": str(artifact.relative_to(root)), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "snapshot_evidence": "tool_witnessed", "coverage_evidence": "self_reported",
         "target": row["target"], "policy_hash": row["policy_hash"],
         "capability_enforcement": row["capability"]["status"], "capability_reason": row["capability"]["reason"],
     }
-    _write_json_file(root / "review-verdict-ledger.json", ledger)
+    publish()
     return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
 
 
@@ -13684,6 +13793,9 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
                 continue
             reasons.extend(_review_shard_problems(row, directory, ordering, reviewer))
             envelope = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(envelope, dict):
+                reasons.append(f"{ordering}:{reviewer}: invalid capture envelope")
+                continue
             if not normal:
                 for name in binding["scheduled_reviewers"]:
                     status = envelope.get("reviewer_status", {}).get(name, {})
@@ -13790,15 +13902,26 @@ def _complete_review_round(
         raise ValueError("Current review round is not admitted")
     if "aborted_at" in row:
         raise ValueError("Abandoned review round cannot be finalized")
-    files = sorted([*(path for path in directory.rglob("review-agent-*.json")
-                      if "review-input-archive" not in path.parts)])
-    shard_root = directory / "review-shards" / str(run.get("round_id", "")).encode().hex()
-    # Intent: only this round's shard captures belong to its digest; earlier rounds' files are history.
-    shard_files = sorted(shard_root.rglob("shard-*.json")) if shard_root.is_dir() else []
-    digest = hashlib.sha256(json.dumps(
-        [(str(path.relative_to(directory)), path.read_text(encoding="utf-8")) for path in [*files, *shard_files]],
-        sort_keys=True,
-    ).encode()).hexdigest()
+    # Only the ledger publishes captures. A failed recheck or interrupted
+    # retirement can leave either filename on disk beside the accepted one.
+    def captures(receipts: Iterable[dict[str, Any]]) -> list[Path]:
+        paths = {directory / entry["artifact"] for entry in receipts if entry.get("artifact")}
+        return sorted(path for path in paths if path.is_file())
+
+    files = captures(row.get("receipts", {}).values())
+    shard_files = captures(entry for group in row.get("shard_receipts", {}).values() for entry in group.values())
+    reports = {path.relative_to(directory): path.read_text(encoding="utf-8") for path in files}
+    shards = [(str(path.relative_to(directory)), path.read_text(encoding="utf-8")) for path in shard_files]
+    # The previous reader seals both filenames. Derive the canonical copy
+    # from the accepted bytes even if its write is still pending.
+    mirrors = {canonical: reports[published] for canonical, published, _ in _review_report_receipts(row)
+               if canonical != published and published in reports}
+
+    def submission_digest(contents: dict[Path, str]) -> str:
+        items = [(str(name), text) for name, text in sorted(contents.items())]
+        return hashlib.sha256(json.dumps(items + shards, sort_keys=True).encode()).hexdigest()
+
+    digest = submission_digest({**reports, **mirrors})
     if not _review_binding_current(row):
         raise ValueError("Review target or policy changed during this round; refusing completion")
     completeness = _review_completeness(row, directory)
@@ -13807,7 +13930,8 @@ def _complete_review_round(
         if completeness["status"] == "COMPLETE":
             completeness["status"] = "INCOMPLETE"
     if "completed_at" in row:
-        if row["submission_digest"] != digest:
+        # Also recognize rounds already sealed with just the receipt names.
+        if row["submission_digest"] != digest and (not mirrors or row["submission_digest"] != submission_digest(reports)):
             raise ValueError("Completed round payload changed; start the next review/fix iteration")
         if completeness["status"] != prior.get("completeness", {}).get("status"):
             raise ValueError("Completed review evidence is no longer verifiable")
@@ -14204,20 +14328,33 @@ def write_review_verdict_ledger(
         role_json = {}
 
     def _read_source(raw: str, path: str, label: str) -> str:
-        """Return the payload for one reviewer, preferring an on-disk file."""
+        """Verify the published bytes before parsing an admitted reviewer report."""
+        receipt = None
         if path:
-            if admitted is not None and admitted.get("shards") and label.removeprefix("reverse ") in roster:
+            if admitted is not None:
                 name = label.removeprefix("reverse ")
                 ordering = "reverse" if label.startswith("reverse ") else "default"
-                if f"{ordering}:{name}" not in admitted.get("receipts", {}):
+                receipt = admitted.get("receipts", {}).get(f"{ordering}:{name}")
+                if receipt is None:
                     input_errors.append(f"{label}: missing complete reviewer capture")
+                    if not admitted.get("shards") or name not in roster:
+                        return ""
                     reports = [(sid, data) for sid, _, data in _review_individual_outputs(branch_dir, admitted, ordering, name)]
                     if not reports:
                         return ""
                     owners = {shard["id"]: set(shard["files"]) for shard in admitted["shards"]}
                     return json.dumps(_review_merge_envelopes(reports, owners))
+                canonical = Path(path).relative_to(branch_dir)
+                if receipt.get("artifact") not in (str(canonical), str(canonical.with_suffix(".recheck.json"))):
+                    input_errors.append(f"{label}: invalid capture receipt path")
+                    return ""
+                path = str(branch_dir / receipt["artifact"])
             try:
-                content = Path(path).read_text(encoding="utf-8")
+                payload = Path(path).read_bytes()
+                if receipt is not None and hashlib.sha256(payload).hexdigest() != receipt.get("sha256"):
+                    input_errors.append(f"{label}: changed capture receipt")
+                    return ""
+                content = payload.decode("utf-8")
                 if not content.strip():
                     input_errors.append(f"{label}: empty reviewer file {path}")
                 return content
@@ -14742,8 +14879,17 @@ def write_review_verdict_ledger(
     )
     manifest_result = save_artifact_manifest(manifest, branch_name)
 
+    # A previous copy may have failed after publication. Retry under the
+    # ledger lock, only for the latest admission and its verified rechecks.
+    mirror_pending = False
+    if admitted is not None and admitted["round_id"] == ledger["convergence"]["rounds"][-1]["round_id"]:
+        for canonical, published, digest in _review_report_receipts(ledger["convergence"]["rounds"][-1]):
+            if canonical != published and not _sync_review_mirror(branch_dir / canonical, branch_dir / published, digest):
+                mirror_pending = True
+
     return {
         "status": "success",
+        **({"mirror_pending": True} if mirror_pending else {}),
         "computed_verdict": verdict,
         "json_path": str(json_path),
         "md_path": str(md_path),
@@ -14863,8 +15009,8 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
         }
 
     try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {
             "status": "error",
             "message": (
@@ -19069,6 +19215,10 @@ def _require_review_delivery_current(row: dict[str, Any], branch: str) -> None:
         raise ValueError("Review snapshot, policy or bundle changed during context delivery")
 
 
+def _review_session_id(round_id: str, context_id: str, reviewer: str, ordering: str, agent_id: str) -> str:
+    return hashlib.sha256(json.dumps([round_id, context_id, reviewer, ordering, agent_id]).encode()).hexdigest()
+
+
 @_review_transaction
 def bind_review_context(
     reviewer: str, context_id: str, agent_id: str, round_id: str, *,
@@ -19088,7 +19238,7 @@ def bind_review_context(
     available = {"manifest": {"sha256": context_id, "bytes": len(raw)}, **manifest["resources"]}
     required = {name: metadata for name, metadata in available.items() if metadata.get("required", True)}
     ordering = ordering or "default"
-    session_id = hashlib.sha256(json.dumps([round_id, context_id, reviewer, ordering, agent_id]).encode()).hexdigest()
+    session_id = _review_session_id(round_id, context_id, reviewer, ordering, agent_id)
     shard = registered.get("shard", "")
     session = row.setdefault("context_sessions", {}).setdefault(session_id, {
         **({"shard": shard} if shard else {}),

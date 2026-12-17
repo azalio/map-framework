@@ -252,6 +252,18 @@ def _review_prompt_entries(function: ast.FunctionDef, *, returns_entry: bool = F
 
 def _codex_review_setup(function: ast.FunctionDef) -> list[ast.AST]:
     """The driver prepares a round's prompts and roster before starting its retry loop."""
+    class TransportBounds(ast.NodeTransformer):
+        def visit_With(self, node: ast.With) -> ast.AST:
+            # Keep each statement that prepares the prompt exactly as admitted.
+            # Only the single-statement deadline wrapper is transport bookkeeping.
+            match node:
+                case ast.With(items=[ast.withitem(context_expr=ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="supervisor"), attr="work"),
+                    args=[ast.Name(id="budget"), ast.Constant(value="preferences" | "bundle" | "prompts")],
+                    keywords=[]), optional_vars=None)], body=[statement]):
+                    return statement
+            return node
+
     for block in function.body:
         if not isinstance(block, ast.With):
             continue
@@ -264,7 +276,8 @@ def _codex_review_setup(function: ast.FunctionDef) -> list[ast.AST]:
                 setup.append(statement)
                 if isinstance(statement, ast.Assign) and any(
                         isinstance(target, ast.Name) and target.id == "pending" for target in statement.targets):
-                    return setup
+                    bounds = TransportBounds()
+                    return [bounds.visit(item) for item in setup]
     # A different driver layout needs a new comparison before any of it can be treated as transport.
     return list(function.body)
 
@@ -341,9 +354,11 @@ def _cached_review_rules(path: Path, script: str, expected_sha: str, *stat_key: 
                 declarations[node.name] = _review_prompt_entries(node, returns_entry=True)
             case ast.FunctionDef(name="run") if script == "codex_review_runner.py":
                 declarations[node.name] = _codex_review_setup(node)
-                # This keyword-only deadline controls the host, not the instructions it receives.
+                # Only delivery controls are omitted. Prompt, recheck and roster arguments remain bound.
+                timing = {"timeout", "delivery_timeout", "review_timeout", "inactivity_timeout",
+                          "host_timeout", "overall_timeout", "extend_reason"}
                 keywords = [(arg, default) for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
-                            if arg.arg != "timeout"]
+                            if arg.arg not in timing]
                 node.args.kwonlyargs = [arg for arg, _ in keywords]
                 node.args.kw_defaults = [default for _, default in keywords]
             case ast.FunctionDef(name="_review_one"):

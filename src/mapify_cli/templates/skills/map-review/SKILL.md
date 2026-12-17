@@ -392,12 +392,10 @@ The optional complexity lens returns plain text, not JSON. Do not run the JSON t
 
 ### Step A.2c: Capture reviewer envelopes (MANDATORY — the ledger reads these)
 
-Once a reviewer clears the truncation gate, write its JSON envelope verbatim to
-`.map/<branch>/review-agent-<role>.json` (`monitor`, `predictor`,
-`user_experience`, `maintainer`; include `security` only when it is in the
-admitted roster, plus `adversarial` in adversarial/compare-orderings mode). The verdict ledger is
-computed from these files — a role whose file is missing is recorded as an
-unobserved review, not as a clean one.
+After the truncation gate, pass each scheduled reviewer's JSON envelope verbatim
+to `capture_review_output`. The command writes the report file and publishes its
+receipt. The verdict ledger treats a file without a receipt as unobserved.
+In normal compare mode, capture each role separately for both orderings.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
@@ -416,10 +414,11 @@ MONITOR_EOF
 
 The quoted heredoc marker (`<<'MONITOR_EOF'`, quotes included) is what stops the
 shell expanding anything inside the payload. Repeat for `predictor`,
-`user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster. In adversarial or
-compare-orderings mode write the complete tagged aggregate to
-`review-agent-adversarial.json` instead, including `ledger_findings`,
-`reviewer_status` and `parse_errors`; an empty findings array alone cannot prove review.
+`user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster.
+Only an adversarial roster requires `capture_review_output --reviewer adversarial` with
+the same admitted round, ordering and shard arguments. Pass the complete tagged
+aggregate with `ledger_findings`, `reviewer_status` and `parse_errors` on stdin.
+Only the capture command publishes its receipt.
 
 Every reviewer envelope opens with `paraphrase={change,existing_system}` (at most 1200 characters each; capture rejects a missing or invalid one, so retry the live reviewer via Step A.2b) and includes
 `receipt={covered_files:[],skipped_files:[],denied_access:[],check_evidence:[check_id]}`.
@@ -511,8 +510,8 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 3. Validate:       Each must return valid JSON per adversarial finding schema; retry ONCE on failure
 4. Aggregate:      python3 .map/scripts/map_step_runner.py aggregate_adversarial_findings --blind <path> [--edge-case <path> when admitted] --acceptance <path> --user-experience <path> --maintainer <path> [--security <path> when admitted]
 5. Present:        Unified report: CRITICAL/IMPORTANT/MINOR, convergence section, all-clear statements (--show-raw-findings for debug)
-6. Feed ledger:    persist the complete tagged aggregate to "$BRANCH_DIR/review-agent-adversarial.json"
-                   including ledger_findings, reviewer_status and parse_errors
+6. Feed ledger:    publish the complete tagged aggregate through capture_review_output --reviewer adversarial
+                   with the admitted round, ordering and shard. Only a published receipt admits the report.
 7. Skip to:        Final Verdict → Handoff Artifacts; do NOT run normal 4-section walkthrough
                    The verdict is computed by the ledger from those findings — this phase
                    does not assign one.

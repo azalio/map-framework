@@ -465,7 +465,8 @@ class TestWorktreeGuards:
         base = _git(["rev-parse", "HEAD"], repo).stdout.strip()
         created = m.create_subtask_worktree("ST-010")
         (Path(str(created["worktree_path"])) / "b.txt").write_text("x\n")
-        command = 'bash -lc "printf baseline; exit 7"'
+        # A login shell can add profile diagnostics to the exact stderr digest.
+        command = 'bash -c "printf baseline; exit 7"'
         _approved_gate_record(repo, command, base, ["ST-010"])
         result = m.merge_subtask_worktree("ST-010", verify_cmds=[command])
         assert result["status"] == "success", result
@@ -477,7 +478,7 @@ class TestWorktreeGuards:
         base = _git(["rev-parse", "HEAD"], repo).stdout.strip()
         created = m.create_subtask_worktree("ST-010")
         (Path(str(created["worktree_path"])) / "b.txt").write_text("x\n")
-        command = 'bash -lc "printf changed; exit 7"'
+        command = 'bash -c "printf changed; exit 7"'
         _approved_gate_record(repo, command, base, ["ST-010"])
         result = m.merge_subtask_worktree("ST-010", verify_cmds=[command])
         assert result["kind"] == "VERIFY_FAILED"
@@ -754,7 +755,7 @@ class TestWaveWorktreeMerge:
         base = _git(["rev-parse", "HEAD"], repo).stdout.strip()
         _wt_with_files("ST-001", {"b.txt": "x\n"})
         _wt_with_files("ST-002", {"c.txt": "y\n"})
-        command = 'bash -lc "printf baseline; exit 7"'
+        command = 'bash -c "printf baseline; exit 7"'
         _approved_gate_record(repo, command, base, ["ST-001", "ST-002"])
         result = m.merge_wave_worktrees(
             ["ST-001", "ST-002"], verify_cmds=[], post_wave_cmds=[command]

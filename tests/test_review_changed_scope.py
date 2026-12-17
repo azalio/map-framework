@@ -520,6 +520,8 @@ def test_admission_over_budget_fails_fast_without_consuming_a_round(repo, monkey
 
 def test_budget_comes_from_trusted_config_and_env_overrides_it(repo, monkeypatch):
     del repo
+    # Exercise trusted configuration before explicitly enabling the local override.
+    monkeypatch.delenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", raising=False)
     trust_on_main({".map/config.yaml": f"review:\n  context_budget_bytes: {runner.REVIEW_CONTEXT_RESERVE_BYTES + 20_000}\n"})
     big_change()
     result = runner.begin_review_run(branch="feature", provider="codex", round_id="cfg", base_ref="main")
@@ -1759,3 +1761,69 @@ def test_embedded_ack_rejects_forged_proofs_without_mutation(repo, fault):
     assert result["status"] == "error", result
     assert "candidates" not in result
     assert ledger.read_bytes() == before
+
+
+def test_recheck_switches_shard_and_merged_capture_only_on_publication(sharded_monitor):
+    directory = Path(".map/feature")
+    shards = current_row()["shards"]
+    for shard in shards:
+        assert capture_shard(current_row(), shard)["status"] == "success"
+    sid = shards[0]["id"]
+    key = "default:monitor"
+
+    def witnesses():
+        row = current_row()
+        return [row["shard_receipts"][key][sid], row["receipts"][key]]
+
+    before = witnesses()
+    paths = [directory / witness["artifact"] for witness in before]
+    content = [path.read_bytes() for path in paths]
+    issue = {"description": "Replacement lost a write", "severity": "HIGH", "category": "correctness"}
+    update = json.dumps({**json.loads(content[0]), "summary": "rechecked", "issues": [issue],
+                         "verdict": "rejected", "valid": False})
+
+    def refuse(_):
+        raise ValueError("publication refused")
+
+    token = runner._review_publish_guard.set(refuse)
+    try:
+        result = runner.capture_review_output("monitor", update, "r", branch="feature", shard=sid)
+        assert result["status"] == "error" and "publication refused" in result["message"]
+    finally:
+        runner._review_publish_guard.reset(token)
+    assert witnesses() == before and [path.read_bytes() for path in paths] == content
+    result = runner.capture_review_output("monitor", update, "r", branch="feature", shard=sid)
+    assert result["status"] == "success" and result["merged"]
+    assert not paths[0].exists()
+    assert paths[1].read_bytes() == (directory / witnesses()[1]["artifact"]).read_bytes()
+    assert all((directory / witness["artifact"]).is_file() for witness in witnesses())
+    # Simulate interruption between committing the ledger and retiring old files.
+    for path, data in zip(paths, content, strict=True):
+        path.write_bytes(data)
+    verdict = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert verdict["completeness"]["status"] == "COMPLETE", verdict
+    for path in paths:
+        path.unlink()
+    replay = runner.write_review_verdict_ledger(current_run=True, branch="feature")
+    assert replay["completeness"]["status"] == "COMPLETE", replay
+    assert not verdict["input_errors"] and not replay["input_errors"]
+    ledger = runner._read_review_ledger(directory)
+    assert any("Replacement lost a write" in item["claim"] for item in ledger["findings_registry"])
+
+
+def test_shard_merge_rejects_modified_sibling_before_publication(sharded_monitor):
+    directory = Path(".map/feature")
+    shards = current_row()["shards"]
+    for part in shards[:-1]:
+        assert capture_shard(current_row(), part)["status"] == "success"
+    receipt = current_row()["shard_receipts"]["default:monitor"][shards[0]["id"]]
+    sibling = directory / receipt["artifact"]
+    original = sibling.read_bytes()
+    sibling.write_text(json.dumps({**json.loads(original), "summary": "AC-999 verified after publication"}))
+    result = capture_shard(current_row(), shards[-1])
+    assert result["status"] == "error" and "shard" in result["message"].lower()
+    assert shards[-1]["id"] not in current_row()["shard_receipts"]["default:monitor"]
+    assert not (sibling.parent.parent / shards[-1]["id"] / sibling.name).exists()
+    assert not (directory / "review-agent-monitor.json").exists()
+    sibling.write_bytes(original)
+    assert capture_shard(current_row(), shards[-1])["merged"]

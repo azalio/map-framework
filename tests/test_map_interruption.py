@@ -266,6 +266,61 @@ def test_private_normal_workflow_apis_complete(workspace: Any):
     assert workspace.engine.finish_repair(operation["operation_id"], workspace.branch)["stage"] == "done"
 
 
+def test_fresh_plan_after_archived_repair(workspace: Any):
+    w = workspace
+    operation = start(w)
+    certify(w, operation)
+    op = operation["operation_id"]
+    assert w.engine.finish_repair(op, w.branch)["stage"] == "done"
+    assert w.engine.get_interruption_status("another") == {"status": "idle"}
+    archive = w.directory.parent / "archive" / "previous"
+    active = w.directory / "step_state.json"
+    dump(active, {**json.loads(active.read_bytes()), "workflow_status": "WORKFLOW_COMPLETE",
+                  "current_step_id": "COMPLETE", "current_step_phase": "COMPLETE"})
+    command = [sys.executable, str(ROOT / "src/mapify_cli/templates/map/scripts/map_orchestrator.py"),
+               "archive", "--branch", w.branch]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    archived = json.loads(result.stdout)
+    assert archived["status"] == "archived"
+    state = Path(archived["archive_file"])
+    assert state.name.startswith("step_state.completed-")
+    plan = w.directory / "task_plan_feature.md"
+    plan.write_text("# Task Plan: next\n### ST-001: next\n")
+    journal = w.gitdir / "map-repairs" / op / "journal.json"
+    original, saved = journal.read_bytes(), state.read_bytes()
+    assert w.engine.get_interruption_status(w.branch) == {"status": "idle"}
+    for bad in ({"stage": "active"}, {"root": "/other"}, {"receipt": {}}, {"operation_id": "wrong"}):
+        dump(journal, {**json.loads(original), **bad})
+        assert w.engine.interruption_guard(w.branch)["status"] == "error"
+    journal.write_bytes(original)
+    for bad in ({"active_interruption": {"operation_id": op}}, {"completed_repair_operations": {}},
+                {"completed_repair_operations": {op: {"status": "completed"}}}):
+        dump(state, {**json.loads(saved), **bad})
+        assert w.engine.interruption_guard(w.branch)["status"] == "error"
+    state.write_bytes(b'{"active_interruption":{},' + saved[1:])
+    assert w.engine.interruption_guard(w.branch)["status"] == "error"
+    state.write_bytes(saved)
+    # All operations must match even when their receipts live in separate archives.
+    second = json.loads(original)
+    second["repair_id"] = second["contract"]["repair_id"] = "SECOND"
+    other, digest, _ = w.engine._binding(w.branch, second["contract"])
+    second.update(operation_id=other, contract_digest=digest)
+    second["receipt"].update(operation_id=other, contract_digest=digest, repair_id="SECOND")
+    dump(w.gitdir / "map-repairs" / other / "journal.json", second)
+    assert w.engine.interruption_guard(w.branch)["status"] == "error"
+    dump(archive.parent / "older" / "step_state.json",
+         {"active_interruption": None, "completed_repair_operations": {other: second["receipt"]}})
+    state.write_text("{}")
+    assert w.engine.interruption_guard(w.branch)["status"] == "error"
+    state.write_bytes(saved)
+    assert not (w.directory / "step_state.json").exists()
+    result = subprocess.run([sys.executable, str(ROOT / "src/mapify_cli/templates/map/scripts/map_orchestrator.py"),
+                             "resume_from_plan", "--branch", w.branch], capture_output=True, text=True, check=False)
+    assert json.loads(result.stdout)["status"] == "success", result.stdout
+    assert (w.directory / "step_state.json").is_file()
+    assert journal.read_bytes() == original and state.read_bytes() == saved
+
+
 @pytest.mark.parametrize("phase,tdd", [("ACTOR", False), ("MONITOR", False), ("TEST_WRITER", True)])
 def test_lossless_lifecycle_preserves_exact_paused_frame(workspace: Any, phase: str, tdd: bool):
     w = workspace

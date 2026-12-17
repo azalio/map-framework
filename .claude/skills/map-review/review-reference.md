@@ -650,8 +650,8 @@ First process intermediate `context_request` responses through Step A.2a's
 as `not_context_request`, carrying the post-delivery `context_receipt`, and
 validated against the final role schema is eligible for capture. A denied or stale context request leaves collection incomplete.
 
-Write each reviewer's JSON envelope verbatim with a quoted heredoc, so nothing
-inside the payload is expanded by the shell:
+Pass each scheduled reviewer's JSON envelope verbatim to `capture_review_output`
+using a quoted heredoc. The command writes the report and publishes its receipt.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
@@ -663,10 +663,10 @@ python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor
 MONITOR_EOF
 ```
 
-Repeat for `review-agent-predictor.json`,
-`review-agent-user_experience.json` and `review-agent-maintainer.json`. In
-adversarial or compare-orderings mode persist the complete tagged aggregate to
-`review-agent-adversarial.json`, not its findings array. The producer emits
+Repeat for each admitted role. In normal compare mode, capture each role in
+both orderings. Only an adversarial roster requires a tagged aggregate. Pass it to
+`capture_review_output --reviewer adversarial` with the admitted round, ordering
+and shard arguments. The producer emits
 `schema_version: adversarial_aggregate.v1`, `ledger_findings`, `reviewer_status`
 and `parse_errors`; unknown/malformed tags never fall back to legacy findings.
 Successful scheduled reviewers supply evidence even when they found nothing;

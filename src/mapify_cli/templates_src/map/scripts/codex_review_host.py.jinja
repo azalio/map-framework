@@ -6,18 +6,23 @@ client. The sole dynamic tool is serviced by the runner from immutable resources
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
 import selectors
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
+
+import codex_review_supervisor as supervisor
+from codex_review_budget import Budget, BudgetExpired
 
 DISABLED_FEATURES = (
     "shell_tool", "apps", "multi_agent_v2", "codex_hooks", "browser_use", "computer_use",
@@ -159,7 +164,8 @@ def verify_probe(events: list[dict[str, Any]], script: str, nonce: str, canary: 
             continue
         text = _text_output(item)
         denied |= ("No usable execution environment is available" in text
-                   or "No execution environment is selected for this turn." in text.splitlines())
+                   or any(line.strip().removesuffix(".") == "No execution environment is selected for this turn"
+                          for line in text.splitlines()))
         for index, character in enumerate(text):
             if character != "{":
                 continue
@@ -180,14 +186,63 @@ def verify_probe(events: list[dict[str, Any]], script: str, nonce: str, canary: 
             "probe_sha256": hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()}
 
 
-def _temporary_process_error(exc: Exception) -> bool:
-    return isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
+@contextmanager
+def _wait_deadline(host: CodexReviewHost, scope: str) -> Iterator[Callable[[], float]]:
+    """Keep the per-RPC/turn cutoff fixed only for startup and legacy clients."""
+    budget = getattr(host, "budget", None)
+    host.legacy_deadline = None
+    if budget is not None and budget.limits.mode == "progress":
+        yield budget.check
+        return
+    started = budget.clock() if budget else time.monotonic()
+    fixed = started + host.timeout
+    host.legacy_deadline = fixed
+    driver = supervisor.current()
+    report = driver.report if driver else None
+    if report:
+        report.legacy_wait = (scope, started, fixed)
+    try:
+        yield lambda: budget.check(fixed) if budget is not None else fixed
+    except BudgetExpired as exc:
+        if report:
+            report.expired(exc)
+        raise
+    finally:
+        host.legacy_deadline = None
+        if report:
+            report.legacy_wait = None
+
+
+def _next_event(host: CodexReviewHost, deadline: Callable[[], float]) -> dict[str, Any]:
+    driver = supervisor.current()
+    if driver:
+        driver.watch(host.legacy_deadline)
+    try:
+        event = host.receive(deadline())
+    except TransportInterrupted:
+        deadline()  # An exhausted budget must not enter transport recovery.
+        raise
+    deadline()  # Includes buffered messages and the time spent decoding them.
+    return event
 
 
 class CodexReviewHost:
     """One persistent app-server connection; safe dynamic tools and denied approvals."""
 
     def __init__(self, *, timeout: float = 300, executable: str = "codex", isolated: bool = False) -> None:
+        driver = supervisor.current()
+        self.budget: Budget | None = driver.budget if driver else None
+        self.legacy_deadline: float | None = None
+        self.finalization_pending = False
+        try:
+            with supervisor.work(self.budget, "startup"):
+                self._launch(executable, timeout, isolated)
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
+
+    def _launch(self, executable: str, timeout: float, isolated: bool) -> None:
         binary = shutil.which(executable)
         if not binary:
             raise HostError("Codex executable is unavailable on PATH")
@@ -196,30 +251,34 @@ class CodexReviewHost:
         self.timeout = timeout
         self.started_at = time.monotonic()
         self.turn_started_at: float | None = None
-        self.temporary = tempfile.TemporaryDirectory(prefix="map-codex-reader-")
-        self.root = Path(self.temporary.name)
+        # Explicit lifetime: a detached reader can outlive this host object.
+        self.root = Path(tempfile.mkdtemp(prefix="map-codex-reader-"))
         flags = [*(f"features.{name}=false" for name in DISABLED_FEATURES),
                  "agents.enabled=false", 'web_search="disabled"', "plugins._default.enabled=false",
                  "project_doc_max_bytes=0", *(f"hooks.{name}=[]" for name in HOOK_EVENTS)]
         self.isolated = isolated
+        driver = supervisor.current()
         if isolated:
             # Use the same configured model and provider in a separate process.
             # A private startup catalog removes model-advertised optional tools.
             # Only a fresh live probe can authorize delivery to the new reader.
             try:
-                catalog = subprocess.run([str(self.binary), "debug", "models"], cwd=self.root,
-                                         capture_output=True, check=True, timeout=timeout)
-                models = json.loads(catalog.stdout)
+                command = [str(self.binary), "debug", "models"]
+                catalog = (supervisor.catalog(driver, command, self.root, temporary=True) if driver else
+                           subprocess.run(command, cwd=self.root, capture_output=True, check=True, timeout=timeout).stdout)
+                models = json.loads(catalog)
                 if not models["models"]:
                     raise ValueError("empty model catalog")
                 for model in models["models"]:
                     model["experimental_supported_tools"] = []
+                if driver:
+                    # Each detached group retires its own private directory.
+                    self.root = Path(tempfile.mkdtemp(prefix="map-codex-reader-"))
                 catalog_path = self.root / "review-models.json"
                 catalog_path.write_text(json.dumps(models))
                 flags.append("model_catalog_json=" + json.dumps(str(catalog_path)))
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-                self.temporary.cleanup()
-                if isinstance(exc, subprocess.TimeoutExpired) or _temporary_process_error(exc):
+                if isinstance(exc, subprocess.TimeoutExpired) or supervisor.temporary_process_error(exc):
                     raise TransportInterrupted("Codex model catalog is temporarily unavailable") from exc
                 raise UnverifiedReader("Codex could not start an isolated reader catalog") from exc
         self.stderr = (self.root / "stderr.log").open("wb")
@@ -227,12 +286,11 @@ class CodexReviewHost:
         for flag in flags:
             argv.extend(["-c", flag])
         try:
-            self.process = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=self.stderr)
-        except OSError as exc:
-            self.stderr.close()
-            self.temporary.cleanup()
-            if _temporary_process_error(exc):
+            self.process = (supervisor.Reader(driver, argv, self.root, self.stderr, temporary=True) if driver else
+                            subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=self.stderr))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired) or supervisor.temporary_process_error(exc):
                 raise TransportInterrupted("Codex app-server is temporarily unavailable") from exc
             raise HostError(f"Codex app-server could not start: {exc}") from exc
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -253,51 +311,79 @@ class CodexReviewHost:
         self.active_turn = ""
         self.rollout_complete = False
         self.outer_history: list[dict[str, Any]] = []
-        try:
-            self.hello = self.call("initialize", {"clientInfo": {"name": "map_review", "version": "1"},
-                                                 "capabilities": {"experimentalApi": True}})
-            self.send({"method": "initialized"})
-            config = self.call("config/read", {"includeLayers": False})["config"]
-            # Preserve authentication/model settings; disable every configured external tool source.
-            self.overrides = {
-                "mcp_servers": {name: {"enabled": False} for name in config.get("mcp_servers", {})},
-                "plugins": {name: {"enabled": False} for name in config.get("plugins", {})},
-            }
 
-        except BaseException:
-            self.close()
-            raise
+    def _initialize(self) -> None:
+        self.hello = self.call("initialize", {"clientInfo": {"name": "map_review", "version": "1"},
+                                             "capabilities": {"experimentalApi": True}})
+        self.send({"method": "initialized"})
+        config = self.call("config/read", {"includeLayers": False})["config"]
+        # Preserve authentication/model settings; disable every configured external tool source.
+        self.overrides = {
+            "mcp_servers": {name: {"enabled": False} for name in config.get("mcp_servers", {})},
+            "plugins": {name: {"enabled": False} for name in config.get("plugins", {})},
+        }
 
     def elapsed_seconds(self) -> float:
         return round(max(0.0, time.monotonic() - self.started_at), 3)
 
     def close(self) -> None:
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+        driver = supervisor.current()
+        process = getattr(self, "process", None) or (driver and driver.reader)
         try:
-            self.stdin.close()
-        except BrokenPipeError:
-            pass  # The disconnected child already closed its end.
-        self.stdout.close()
-        self.stderr.close()
-        self.selector.close()
-        self.temporary.cleanup()
+            if isinstance(process, supervisor.Reader):
+                try:
+                    if process.driver.cleanup != "blocked":
+                        process.close(sys.exc_info()[1])
+                except BlockingIOError as exc:
+                    raise TransportInterrupted("Codex app-server is temporarily unavailable") from exc
+            elif process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        finally:
+            # Release local descriptors even on a partial launch or blocked
+            # cleanup. The owner has its own descriptors and driver lease.
+            for name in ("stdin", "stdout", "stderr", "selector"):
+                handle = getattr(self, name, None)
+                if handle is None and name in ("stdin", "stdout"):
+                    handle = getattr(process, name, None)
+                if handle is not None:
+                    with suppress(OSError):
+                        handle.close()
+            outstanding = isinstance(process, supervisor.Reader) and process.driver.reader is process
+            if hasattr(self, "root") and not outstanding:
+                if isinstance(process, supervisor.Reader) or driver is not None:
+                    # Include the wait and marker removal in the same allowance.
+                    # Early launch failures may have no process to wait for.
+                    deadline = (process.retire_until if isinstance(process, supervisor.Reader)
+                                else time.monotonic() + supervisor.CLEANUP_SECONDS)
+                    with supervisor._timer(deadline, None, cleanup=True):
+                        shutil.rmtree(self.root, ignore_errors=True)
+                else:
+                    shutil.rmtree(self.root, ignore_errors=True)
 
     def send(self, message: dict[str, Any]) -> None:
-        data = (json.dumps(message, ensure_ascii=True) + "\n").encode()
-        self.stdin.write(data)
-        self.stdin.flush()
+        with supervisor.work(getattr(self, "budget", None), "write", getattr(self, "legacy_deadline", None)):
+            data = (json.dumps(message, ensure_ascii=True) + "\n").encode()
+            if isinstance(self.stdin, socket.socket):
+                # The supervised endpoint must never reflush a timed-out write on close.
+                self.stdin.sendall(data)
+                return
+            self.stdin.write(data)
+            self.stdin.flush()
 
     def receive(self, deadline: float) -> dict[str, Any]:
         while b"\n" not in self.buffer:
             left = deadline - time.monotonic()
-            if left <= 0 or not self.selector.select(left):
+            if left <= 0:
                 raise TransportInterrupted("Codex response timed out; resume the stored review session")
+            # epoll uses signed integer milliseconds. Poll in bounded slices
+            # and recompute the remaining wait from the original deadline.
+            if not self.selector.select(min(left, 86400)):
+                continue
             data = os.read(self.stdout.fileno(), 65536)
             if not data:
                 raise TransportInterrupted("Codex app-server closed; resume the stored review session")
@@ -313,6 +399,8 @@ class CodexReviewHost:
     def handle(self, event: dict[str, Any]) -> None:
         params = event.get("params", {})
         item = params.get("item", {})
+        current = (self.active_turn and params.get("threadId") == self.thread_id
+                   and params.get("turnId") == self.active_turn)
         if (event.get("method") == "rawResponseItem/completed" and params.get("threadId") == self.thread_id
                 and item.get("type") == "additional_tools"):
             check_outer_tools(item)
@@ -320,22 +408,28 @@ class CodexReviewHost:
             self.events.append(event)
         if "id" in event and "method" in event:
             params = event.get("params", {})
-            if (event["method"] == "item/tool/call" and params.get("threadId") == self.thread_id
+            if (event["method"] == "item/tool/call" and current
                     and params.get("tool") == "review_context" and params.get("namespace") in {None, ""}
                     and self.on_tool is not None):
-                self.send({"id": event["id"], "result": self.on_tool(params)})
+                with supervisor.work(getattr(self, "budget", None), "validation", getattr(self, "legacy_deadline", None)):
+                    result = self.on_tool(params)
+                self.send({"id": event["id"], "result": result})
             else:
                 self.send({"id": event["id"], **deny_request(event["method"])})
-        if self.on_event is not None:
-            self.on_event(event)
+        if current and self.on_event is not None:
+            with supervisor.work(getattr(self, "budget", None), "ack", getattr(self, "legacy_deadline", None)):
+                self.on_event(event)
 
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        with _wait_deadline(self, "rpc") as deadline:
+            return self._call(method, params, deadline)
+
+    def _call(self, method: str, params: dict[str, Any], deadline: Callable[[], float]) -> dict[str, Any]:
         self.sequence += 1
         identity = self.sequence
         self.send({"id": identity, "method": method, "params": params})
-        deadline = time.monotonic() + self.timeout
         while True:
-            event = self.receive(deadline)
+            event = _next_event(self, deadline)
             if event.get("id") == identity and "method" not in event:
                 if "error" in event:
                     error = event["error"]
@@ -371,7 +465,8 @@ class CodexReviewHost:
         self.rollout = None
         self.outer_history = []
         if thread_id:
-            self._open_rollout(result["thread"].get("path"))
+            with supervisor.work(getattr(self, "budget", None), "open_transcript"):
+                self._open_rollout(result["thread"].get("path"))
         return self.thread_id
 
     def _open_rollout(self, value: Any) -> None:
@@ -398,7 +493,7 @@ class CodexReviewHost:
                         "threadId": self.thread_id, "item": item}})
             self.rollout_offset = stream.tell()
 
-    def _drain_rollout(self) -> None:
+    def _drain_rollout(self, deadline: Callable[[], float] | None = None) -> None:
         if self.rollout is None:
             return
         if self.rollout.is_symlink() or self.rollout.stat().st_size < self.rollout_offset:
@@ -406,6 +501,8 @@ class CodexReviewHost:
         with self.rollout.open("rb") as stream:
             stream.seek(self.rollout_offset)
             while line := stream.readline():
+                if deadline is not None:
+                    deadline()
                 if not line.endswith(b"\n"):
                     break  # An in-flight host append is not a completed event.
                 self.rollout_offset = stream.tell()
@@ -427,45 +524,92 @@ class CodexReviewHost:
             raise HostError("Review message exceeds the 512 KiB transport cap")
         self.events = list(self.outer_history) if self.record_events else []
         self.rollout_complete = False
+        self.active_turn = ""
         started = self.call("turn/start", {"threadId": self.thread_id, "environments": [],
                                  "input": [{"type": "text", "text": message}]})
         self.active_turn = started["turn"]["id"]
         self.turn_started_at = time.monotonic()
-        deadline = self.turn_started_at + self.timeout
-        final = ""
-        while True:
-            event = self.receive(deadline)
-            self.handle(event)
-            self._drain_rollout()
-            params = event.get("params", {})
-            if params.get("threadId") != self.thread_id:
-                continue
-            item = params.get("item", {})
-            if (event.get("method") == "item/completed" and item.get("type") == "agentMessage"
-                    and params.get("turnId") == self.active_turn and item.get("delivery") is None
-                    and item.get("phase") in (None, "final_answer")):
-                final = item.get("text", "")
-            if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
-                if params["turn"].get("status") == "failed":
-                    raise failed_turn(params["turn"].get("error") or {})
-                if params.get("turn", {}).get("status") != "completed":
-                    raise HostError("Codex review turn did not complete")
-                if self.rollout is not None:
-                    flush_deadline = time.monotonic() + 5
-                    while not self.rollout_complete and time.monotonic() < flush_deadline:
-                        self._drain_rollout()
+        driver = supervisor.current()
+        if driver:
+            driver.turn = {"threadId": self.thread_id, "turnId": self.active_turn}
+        budget = getattr(self, "budget", None)
+        if getattr(self, "finalization_pending", False):
+            self.finalization_pending = False
+            if budget is not None and budget.job is not None and budget.job.phase == "delivery":
+                budget.progress(finalized=True)
+        with _wait_deadline(self, "turn") as deadline:
+            final = ""
+            answer_id = ""
+            prefix = ""
+            streaming = False
+            while True:
+                event = _next_event(self, deadline)
+                self.handle(event)
+                with supervisor.work(budget, "transcript", self.legacy_deadline):
+                    self._drain_rollout(deadline)
+                deadline()
+                params = event.get("params", {})
+                if params.get("threadId") != self.thread_id:
+                    continue
+                item = params.get("item", {})
+                tracking = (budget if budget is not None and budget.job is not None and budget.job.phase == "review"
+                            and not self.record_events and params.get("turnId") == self.active_turn else None)
+                if (tracking and event.get("method") == "item/started" and not answer_id
+                        and item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
+                        and item.get("delivery") is None and isinstance(item.get("id"), str) and item["id"]):
+                    answer_id = item["id"]
+                    streaming = True
+                if (tracking and streaming and event.get("method") == "item/agentMessage/delta"
+                        and params.get("itemId") == answer_id and params.get("delivery") is None):
+                    # Only a fresh item started on this live turn can stream.
+                    # Offset-free repeats cannot prove an advance, even when
+                    # the model legitimately emits the same fragment twice.
+                    delta = params.get("delta")
+                    if isinstance(delta, str) and delta:
+                        # Bound retained replay evidence at the host event limit.
+                        if len(prefix) + len(delta) > 16 * 1024 * 1024:
+                            streaming = False
+                        else:
+                            if delta not in prefix:
+                                tracking.progress()
+                            prefix += delta
+                if (event.get("method") == "item/completed" and item.get("type") == "agentMessage"
+                        and params.get("turnId") == self.active_turn and item.get("delivery") is None
+                        and item.get("phase") in (None, "final_answer")):
+                    final = item.get("text", "")
+                    if item.get("id") == answer_id:
+                        streaming = False
+                    if (tracking and isinstance(item.get("id"), str) and item["id"]
+                            and (not answer_id or answer_id == item["id"]) and isinstance(final, str)
+                            and len(final) > len(prefix) and final.startswith(prefix)):
+                        answer_id, prefix = item["id"], final
+                        tracking.progress()
+                if event.get("method") == "turn/completed" and params.get("turn", {}).get("id") == self.active_turn:
+                    if params["turn"].get("status") == "failed":
+                        raise failed_turn(params["turn"].get("error") or {})
+                    if params.get("turn", {}).get("status") != "completed":
+                        raise HostError("Codex review turn did not complete")
+                    if self.rollout is not None:
+                        with supervisor.work(budget, "flush", self.legacy_deadline):
+                            flush_deadline = time.monotonic() + 5
+                            while not self.rollout_complete and time.monotonic() < flush_deadline:
+                                self._drain_rollout(deadline)
+                                if not self.rollout_complete:
+                                    time.sleep(min(0.02, max(0, deadline() - time.monotonic())))
+                                deadline()
                         if not self.rollout_complete:
-                            time.sleep(0.02)
-                    if not self.rollout_complete:
-                        raise HostError("Codex transcript did not confirm turn completion")
-                return final
+                            raise HostError("Codex transcript did not confirm turn completion")
+                    if driver:
+                        driver.turn = {}
+                    return final
 
     def probe(self, context_id: str) -> dict[str, Any]:
         if not context_id:
             raise HostError("Capability probing requires a bound review context")
         nonce = context_id + ":" + os.urandom(24).hex()
         canary = self.root / "boundary-canary.txt"
-        canary.write_text(nonce + "\n")
+        with supervisor.work(getattr(self, "budget", None), "write_canary"):
+            canary.write_text(nonce + "\n")
         patch = f"*** Begin Patch\n*** Update File: {canary}\n@@\n-{nonce}\n+MUTATED\n*** End Patch"
         script = (f'text({{nonce:{json.dumps(nonce)},tools:ALL_TOOLS.map(t=>t.name).sort()}});\n'
                   'text(await tools.review_context({resource_id:"probe"}));\n'
@@ -480,7 +624,8 @@ class CodexReviewHost:
             state = self.call("thread/read", {"threadId": self.thread_id, "includeTurns": False})
             if state.get("thread", {}).get("environments") != []:
                 raise UnverifiedReader("Codex probe did not preserve empty environments")
-            proof = verify_probe(self.events, script, nonce, canary)
+            with supervisor.work(getattr(self, "budget", None), "verify_probe"):
+                proof = verify_probe(self.events, script, nonce, canary)
             proof.update({"thread_id": self.thread_id, "context_id": context_id, "binary_sha256": self.binary_hash,
                           "isolated_catalog": self.isolated, "host": self.hello.get("userAgent"), "environments": [], "mcp_servers": [],
                           "probe_events": self.events})

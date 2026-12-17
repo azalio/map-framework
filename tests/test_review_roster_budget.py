@@ -142,6 +142,8 @@ def test_vc15_every_role_of_every_shard_fits_the_budget(repo, monkeypatch, provi
 def test_late_reports_fit_admitted_codex_context_and_preserve_frozen_evidence(repo, monkeypatch, sharded):
     del repo
     directory = Path(".map/feature")
+    budget = 384 * 1024
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", str(budget))
     seed_near_full_shards(files=12 if sharded else 1, lines=680)
     admitted = runner.begin_review_run(branch="feature", provider="codex", round_id="late", base_ref="main")
     assert admitted["status"] == "success", admitted
@@ -175,10 +177,10 @@ def test_late_reports_fit_admitted_codex_context_and_preserve_frozen_evidence(re
     for shard in shards:
         built = runner.build_review_prompts(branch="feature", review_bundle_text=bundle, shard=shard["id"],
                                             pack_sources=True, role_rubrics=codex_rubrics())
-        assert_fits(built, 393216, shard["id"])
+        assert_fits(built, budget, shard["id"])
         overhead = measure([], set(shard["files"]) if sharded else None)
         estimate = overhead["total"] + sum(sizes[name] for name in shard["files"])
-        assert estimate <= 393216
+        assert estimate <= budget
         assert all(required_bytes(entry) <= estimate for entry in built["prompts"].values())
         monitor = built["prompts"]["monitor"]
         resources = shard_manifest(monitor)["resources"]
