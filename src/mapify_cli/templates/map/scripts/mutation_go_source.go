@@ -111,12 +111,14 @@ type testEvidence struct {
 	outputs       map[int]int
 	visited       map[*ast.BlockStmt]bool
 	testingParams map[*ast.Object]bool
+	reassigned    map[*ast.Object]bool
 }
 
 func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bool {
 	evidence := testEvidence{
 		lines: map[int]bool{}, outputs: map[int]int{},
 		visited: map[*ast.BlockStmt]bool{}, testingParams: map[*ast.Object]bool{},
+		reassigned: map[*ast.Object]bool{},
 	}
 	if isTestingTFunc(fn, file) {
 		evidence.inspectBody(fn, fs)
@@ -130,9 +132,13 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 }
 
 // Recognize local function literals bound by := or var in the same file.
-func callbackExpr(arg ast.Expr) ast.Expr {
+func (e *testEvidence) callbackExpr(arg ast.Expr) ast.Expr {
 	expr := unwrapParen(arg)
 	if name, ok := expr.(*ast.Ident); ok && name.Obj != nil {
+		// A mutable binding does not establish which function ran.
+		if e.reassigned[name.Obj] {
+			return nil
+		}
 		switch decl := name.Obj.Decl.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range decl.Lhs {
@@ -156,8 +162,8 @@ func callbackExpr(arg ast.Expr) ast.Expr {
 
 // Resolve only literal callbacks and functions declared in this parsed file.
 // Named callbacks in another file have a different source location.
-func runCallback(arg ast.Expr) *ast.FuncDecl {
-	switch child := callbackExpr(arg).(type) {
+func (e *testEvidence) runCallback(arg ast.Expr) *ast.FuncDecl {
+	switch child := e.callbackExpr(arg).(type) {
 	case *ast.FuncLit:
 		return &ast.FuncDecl{Type: child.Type, Body: child.Body}
 	case *ast.Ident:
@@ -171,12 +177,16 @@ func runCallback(arg ast.Expr) *ast.FuncDecl {
 
 // A locally bound helper can use the enclosing test's receiver without
 // passing it at the call site. A failure from that helper is not direct.
-func (e *testEvidence) closureMayFail(call *ast.CallExpr) bool {
-	fn, ok := callbackExpr(call.Fun).(*ast.FuncLit)
+func (e *testEvidence) closureMayReport(call *ast.CallExpr) bool {
+	expr := e.callbackExpr(call.Fun)
+	if expr == nil {
+		return true
+	}
+	fn, ok := expr.(*ast.FuncLit)
 	if !ok {
 		return false
 	}
-	fails := false
+	fails, logs, helper := false, false, false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok {
@@ -186,11 +196,15 @@ func (e *testEvidence) closureMayFail(call *ast.CallExpr) bool {
 			switch sel.Sel.Name {
 			case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
 				fails = true
+			case "Log", "Logf", "Skip", "Skipf":
+				logs = true
+			case "Helper":
+				helper = true
 			}
 		}
 		return !fails
 	})
-	return fails
+	return fails || (helper && logs)
 }
 
 func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
@@ -205,6 +219,31 @@ func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
 	if len(names) == 1 && names[0].Obj != nil {
 		e.testingParams[names[0].Obj] = true
 	}
+	// Obj.Decl points at the initializer even when a later assignment
+	// changes the callback. Collect writes before following any callbacks.
+	markWrite := func(expr ast.Expr, decl ast.Node) {
+		if id, ok := unwrapParen(expr).(*ast.Ident); ok && id.Obj != nil && id.Obj.Decl != decl {
+			e.reassigned[id.Obj] = true
+		}
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range v.Lhs {
+				markWrite(lhs, v)
+			}
+		case *ast.RangeStmt:
+			if v.Tok == token.ASSIGN {
+				markWrite(v.Key, v)
+				markWrite(v.Value, v)
+			}
+		case *ast.UnaryExpr:
+			if v.Op == token.AND {
+				markWrite(v.X, v)
+			}
+		}
+		return true
+	})
 	receivers := map[*ast.Ident]bool{}
 	direct := map[*ast.CallExpr]bool{}
 	children := map[*ast.BlockStmt]bool{}
@@ -230,7 +269,7 @@ func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
 		switch sel.Sel.Name {
 		case "Run":
 			if len(call.Args) == 2 {
-				if child := runCallback(call.Args[1]); child != nil {
+				if child := e.runCallback(call.Args[1]); child != nil {
 					children[child.Body] = true
 					e.inspectBody(child, fs)
 				}
@@ -264,7 +303,7 @@ func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
 		return true
 	})
 	for _, call := range calls {
-		if !escapes && !e.closureMayFail(call) {
+		if !escapes && !e.closureMayReport(call) {
 			continue
 		}
 		first, last := fs.PositionFor(call.Pos(), false).Line, fs.PositionFor(call.End(), false).Line

@@ -257,6 +257,13 @@ type SubT = testing.T
 func TestDiscount(t *testing.T) {
     fail := func() { t.Helper(); t.Error("from closure") }
     var logOnly = func() { t.Log("note") }
+    note := func() { t.Helper(); t.Log("note") }
+    changed := func() {}
+    changed = func() { t.Helper(); t.Error("replacement") }
+    cb := func(c *SubT) { c.Error("unused") }; cb = func(c *SubT) { c.Log("ok") }
+    t.Run("reassigned", cb)
+    stable := func(c *SubT) { c.Error("stable") } // witness
+    t.Run("stable", stable)
     t.Run("group", func(c *SubT) {
         t.Error("parent") // witness
         t.Run("sibling", func(s *SubT) {
@@ -264,6 +271,8 @@ func TestDiscount(t *testing.T) {
                 Error("split") // witness
         })
         if false { c.Error("never") }; fail()
+        if false { c.Error("unused") }; note()
+        if false { c.Error("stale") }; changed()
         if false { c.Error("direct") }; logOnly() // witness
     })
     t.Run("one", func(c *testing.T) { c.Error("bad") }); t.Run("two", func(c *SubT) { c.Log("ok") })
