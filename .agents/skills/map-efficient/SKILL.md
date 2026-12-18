@@ -57,6 +57,7 @@ These constraints apply before any write-capable step:
    isolation would add no value.
 7. Stop on any Monitor `valid=false` verdict and fix the issue before advancing.
 
+After the last Monitor call `get_next_step`. For `PREDICTOR` or `FINAL_VERIFICATION`, follow [impact review](efficient-reference.md#impact-review) before completion. Predictor also supports stuck recovery.
 ## Independent Serial Blocker Repair
 
 If an unrelated blocker needs a separately approved repair while a serial
@@ -410,15 +411,15 @@ again immediately and continue with the next subtask.
 
 ## Step 3: Final Verification
 
-Run final verification for the whole plan, not only the last subtask.
+For the whole plan, follow [impact review](efficient-reference.md#impact-review) first, including `record_impact_verdict`.
 
 ```bash
 python3 .map/scripts/map_orchestrator.py check_circuit_breaker
 ```
 
 Dispatch the configured `final-verifier` with the task plan, state file,
-artifact manifest, final diff, test commands, and Monitor artifacts. It may
-write only its `.map/` verification artifacts and must return its structured
+artifact manifest, final diff, test commands, and Monitor artifacts. The parent
+writes its `.map/` verification artifacts. The verifier returns its structured
 verdict. If dispatch is unavailable, run the identical protocol independently
 in the parent session. Close only when the verifier reports `passed=true` and
 the implemented behavior and tests satisfy all subtasks.
@@ -428,7 +429,7 @@ FINAL_VERIFIER_TASK_NAME="final_verify_<normalized_branch>_<iteration>"
 spawn_agent(
   agent_type="final-verifier",
   task_name=FINAL_VERIFIER_TASK_NAME,
-  message="Read the whole MAP plan, state, manifest, final diff, Monitor artifacts, and required test commands. Write only .map/ verification artifacts and return the final-verification JSON contract. Do not edit product code."
+  message="Read the whole MAP plan, state, manifest, final diff, Monitor artifacts, and required test commands. Check the supplied impact summary. Return the final-verification JSON contract with snapshot and junction_checks. Do not edit product code."
 )
 ```
 

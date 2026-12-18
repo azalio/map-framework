@@ -1,0 +1,155 @@
+# Final impact is a deterministic list of places to inspect. Only an independent
+# reader can decide whether a transition is legal for the actual domain.
+_IMPACT_PATH = re.compile(r"(?:^|/)(?:charts?|helm|rbac|crds?|api|schemas?)(?:/|[._-])|\.(?:proto|graphql|openapi)$", re.IGNORECASE)
+_IMPACT_PUBLIC = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]*\)\s+)?[A-Z]|type\s+[A-Z]|(?:async\s+)?def\s+[^_\s]|"
+    r"class\s+\w|export\s+|public\s+|pub\s+|(?:apiGroups|resources|verbs|roleRef):|"
+    r"kind:\s*(?:ClusterRole|Role|CustomResourceDefinition)|.*\+kubebuilder:rbac)")
+_IMPACT_FIELD = re.compile(
+    r"\b(?:status|state|conditions?|reason|error_?code|uuid|path)\b|\b\w+(?:Status|Reason|Condition|ErrorCode)\b",
+    re.IGNORECASE)
+_IMPACT_NAME = re.compile(
+    r"\b(?:[Ss]tatus|[Ss]tate|[Cc]ondition)\.(\w+)|\b([A-Z][A-Za-z0-9_]*(?:Failed|Blocked|Error|Reason|Status|Condition))\b"
+    r"|\b(Err[A-Z]\w*|[A-Z][A-Z_]{2,})\b|\b(?:[Rr]eason|[Cc]ode)\s*[:=]+\s*[\x22']?(\w+)"
+    r"|\b([A-Z]\w*)\s+[^\s]+\s+`json:")
+_IMPACT_FUNCTION = re.compile(r"^\s*(?:func\s+(?:\([^)]*\)\s+)?|(?:async\s+)?def\s+|function\s+)(\w+)\s*\(")
+
+
+def _impact_readers(names: set[str], touched: set[str]) -> tuple[dict[str, list[str]], set[str]]:
+    """Inspect complete source files, including unmodified functions and external consumers."""
+    readers: dict[str, list[str]] = {name: [] for name in sorted(names)}
+    external: set[str] = set()
+    if not names:
+        return readers, external
+    pattern = "|".join(re.escape(name) for name in sorted(names))
+    files = set(touched)
+    extensions = (".go", ".py", ".ts", ".js", ".rs", ".java", ".kt", ".tsx")
+    try:
+        matches = subprocess.run(
+            ["git", "grep", "--untracked", "-l", "-z", "-I", "-w", "-E", "-e", pattern, "--",
+             *("*" + ext for ext in extensions)], capture_output=True, check=False, timeout=10)
+        if matches.returncode not in (0, 1):
+            external.add("source inventory unavailable")
+        files.update(os.fsdecode(path) for path in matches.stdout.split(b"\0") if path)
+    except (OSError, subprocess.TimeoutExpired):
+        external.add("source inventory unavailable")
+    word = re.compile(r"\b(?:" + pattern + r")\b")
+    for path in sorted(files, key=lambda p: (p not in touched, p)):
+        file = Path(path)
+        if (file.suffix not in extensions
+                or path.startswith((".map/", ".claude/", ".codex/", ".agents/", "vendor/"))
+                or _is_test_path(path) or not file.is_file() or file.is_symlink()
+                or not file.resolve().is_relative_to(Path.cwd().resolve())):
+            continue
+        source = file.read_text(encoding="utf-8", errors="replace")
+        if not word.search(source):
+            continue
+        function = "<module>"
+        for number, line in enumerate(source.splitlines(), 1):
+            match = _IMPACT_FUNCTION.match(line)
+            if match:
+                function = match[1]
+            for name in sorted(set(word.findall(line))):
+                location = f"{path}:{number} {function}"
+                if path not in touched:
+                    external.add(f"{name} in {location}")
+                if len(readers[name]) < 8:
+                    readers[name].append(location)
+    return readers, external
+
+
+def build_subtask_impact(branch: str, state: dict, tasks: dict) -> dict:
+    """Bind the final impact review to the actual ST commits and current source."""
+    results = state.get("subtask_results", {})
+    ids = list(dict.fromkeys([*state.get("subtask_sequence", []), *results]))
+    reasons: set[str] = set()
+    owners: dict[str, set[str]] = {}
+    touched: set[str] = set()
+    revisions: dict[str, list[str]] = {}
+    digest = hashlib.sha256()
+
+    def inspect_lines(sid: str, path: str, lines: list[str]) -> None:
+        if not path or path.startswith((".map/", ".claude/", ".codex/", ".agents/")) or _is_test_path(path):
+            return
+        if path.endswith((".md", ".txt", ".rst")):
+            return
+        touched.add(path)
+        if _IMPACT_PATH.search(path):
+            reasons.add(f"{sid}: API, RBAC, schema or chart path {path}")
+        for line in lines:
+            if _IMPACT_PUBLIC.search(line):
+                reasons.add(f"{sid}: public contract or permissions in {path}")
+            fields = {m.group() for m in _IMPACT_FIELD.finditer(line)}
+            fields.update(next(value for value in group if value) for group in _IMPACT_NAME.findall(line))
+            if fields:
+                reasons.add(f"{sid}: state or error contract in {path}")
+            for name in fields:
+                owners.setdefault(name, set()).add(sid)
+
+    def inspect_diff(sid: str, patch: str) -> None:
+        path = ""
+        for line in patch.splitlines():
+            if line.startswith(("--- a/", "+++ b/")):
+                path = line[6:]
+            elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
+                inspect_lines(sid, path, [line[1:]])
+
+    for sid in ids:
+        task, result = tasks.get(sid, {}), results.get(sid, {})
+        if (str(task.get("risk_level", result.get("risk_level", ""))).lower() in {"high", "critical"}
+                or task.get("escalation_required") or task.get("escalated") or state.get("subtask_retry_counts", {}).get(sid, 0) >= 3):
+            reasons.add(f"{sid}: high risk or escalation")
+        if result.get("status") in {"no-op", "prior_pr", "deferred", "stub"}:
+            continue
+        files = result.get("files_changed") or state.get("subtask_files_changed", {}).get(sid, [])
+        commits = [*state.get("impact_commits", {}).get(sid, [])]
+        if result.get("commit_sha"):
+            commits.append(result["commit_sha"])
+        revisions[sid] = list(dict.fromkeys(commits))
+        for sha in revisions[sid]:
+            if not re.fullmatch(r"[a-fA-F0-9]{7,64}", sha):
+                reasons.add(f"{sid}: invalid commit reference")
+                continue
+            try:
+                patch = _review_git_bytes("show", "--format=", "--no-ext-diff", "--no-renames", "-U0", sha, "--")
+                inspect_diff(sid, patch.decode("utf-8", "replace"))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                reasons.add(f"{sid}: cannot inspect {sha}")
+        for path in files:
+            file = Path(path)
+            if file.is_absolute() or ".." in file.parts or file.is_symlink() or not file.resolve().is_relative_to(Path.cwd().resolve()):
+                continue
+            if file.is_file() and not commits:
+                data = file.read_bytes()
+                digest.update(hashlib.sha256(data).digest())
+                inspect_lines(sid, path, data.decode("utf-8", "replace").splitlines())
+            else:
+                inspect_lines(sid, path, [])
+        if any(path.endswith(".py") and not _is_test_path(path) for path in files):
+            radius = detect_symbol_blast_radius(branch, sid)
+            for caller in radius.get("external_callers", []):
+                reasons.add(f"{sid}: external caller {caller.get('file')}:{caller.get('line')} {caller.get('symbol')}")
+
+    if touched or reasons:
+        head = _review_git_optional(["rev-parse", "--verify", "HEAD"])
+        digest.update(head.encode())
+        if head:
+            dirty = _review_git_bytes("diff", "--no-ext-diff", "--no-renames", "-U0", "HEAD", "--", ".", ":(exclude).map")
+            digest.update(dirty)
+            inspect_diff(state.get("current_subtask_id") or "working tree", dirty.decode("utf-8", "replace"))
+            for raw in _review_git_bytes("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"):
+                if not raw or raw.startswith(b".map/"):
+                    continue
+                file = Path(os.fsdecode(raw))
+                if file.is_file() and not file.is_symlink():
+                    digest.update(raw + b"\0" + hashlib.sha256(file.read_bytes()).digest())
+    names = sorted(owners, key=lambda name: (-len(owners[name]), name))
+    if len(names) > 64:
+        reasons.add("More than 64 symbols. Inspect the remaining diff manually.")
+    readers, external = _impact_readers(set(names[:64]), touched)
+    junctions = [{"symbol": name, "subtasks": sorted(owners[name]), "readers": readers[name]} for name in names[:64]]
+    summary = {"commits": revisions, "junctions": junctions, "external_consumers": sorted(external)[:24],
+               "reasons": sorted(reasons)[:32], "predictor_required": bool(reasons or external),
+               "verification_required": bool(reasons or external or (len(ids) > 1 and touched))}
+    digest.update(json.dumps(summary, sort_keys=True).encode())
+    return {**summary, "snapshot": digest.hexdigest()}

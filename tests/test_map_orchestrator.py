@@ -906,6 +906,7 @@ class TestRepairSuspension:
             ("defer_flaky_subtask", {"subtask_id": "ST-002", "check_id": "flaky"}),
             ("reopen_for_fixes", {}),
             ("mark_workflow_complete", {}),
+            ("record_impact_verdict", {"phase": "PREDICTOR", "verdict_file": "prediction.json"}),
             ("mark_subtask_complete", {"subtask_id": "ST-002"}),
             (
                 "record_subtask_result",

@@ -416,3 +416,115 @@ def test_installed_tdd_price_observations_at_monitor(completion_workspace, monke
     assert runner("run_acceptance_proofs", rerun=True)["status"] == "success"
     assert json.loads(handoff.read_bytes())["proof_file_hashes"] == frozen
     assert hashlib.sha256(proof.read_bytes()).hexdigest() == frozen[proof.name]
+
+
+def _impact_changes(directory):
+    def commit(file, text):
+        Path(file).write_text(text)
+        subprocess.run(["git", "add", file], check=True)
+        subprocess.run(["git", "commit", "-qm", file], check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+    commit("controller.go", """package main
+func reconcileDelete() {
+    if vg.Status.UUID != "" { remove(vg.Status.UUID) }
+}
+""")
+    commit("consumer.go", """package main
+func ready() bool { return condition.Reason != "VolumeGroupSyncFailed" }
+""")
+    one = commit("inventory.go", """package main
+func discover() { vg.Status.UUID = device.UUID }
+""")
+    two = commit("controller.go", Path("controller.go").read_text() + """
+func reconcileCreate() {
+    vg.Status.UUID = ""
+    condition.Reason = "DestructiveSyncBlocked"
+}
+""")
+    state_path = directory / "step_state.json"
+    state = json.loads(state_path.read_text())
+    state.update(subtask_sequence=["ST-001", "ST-002"], subtask_index=1, current_subtask_id="ST-002",
+                 subtask_results={"ST-001": {"status": "valid", "commit_sha": one, "files_changed": ["inventory.go"]},
+                                  "ST-002": {"status": "valid", "commit_sha": two, "files_changed": ["controller.go"]}})
+    state_path.write_text(json.dumps(state))
+    return state_path
+
+
+def _verdict(directory, step, **verdict):
+    path = directory / "verdict.json"
+    path.write_text(json.dumps({"snapshot": step["impact"]["snapshot"], **verdict}))
+    return orchestrator("record_impact_verdict", step["phase"], "--verdict-file", str(path))
+
+
+def test_impact_gate_binds_both_readers_to_the_completed_code(completion_workspace):
+    directory = completion_workspace
+    state_path = _impact_changes(directory)
+    step = orchestrator("get_next_step")
+    assert step["phase"] == "PREDICTOR" and not step["is_complete"]
+    assert orchestrator("mark_workflow_complete")["status"] == "error"
+    assert not json.loads(state_path.read_text())["predictor_called"]
+    summary = step["impact"]
+    uuid = next(item for item in summary["junctions"] if item["symbol"] == "UUID")
+    assert uuid["subtasks"] == ["ST-001", "ST-002"]
+    assert "reconcileDelete" in str(uuid["readers"])
+    assert "ready" in str(summary["junctions"]) and "DestructiveSyncBlocked" in str(summary)
+    verdict = {"risk_assessment": "low", "predicted_state": {"breaking_changes": [], "required_updates": []}}
+    assert _verdict(directory, step, **verdict)["status"] == "success"
+    final = orchestrator("get_next_step")
+    assert final["phase"] == "FINAL_VERIFICATION" and not final["is_complete"]
+    assert _verdict(directory, final, passed=True, junction_checks={})["status"] == "error"
+    checks = {item["symbol"]: "controller.go:3 delete checks status" for item in summary["junctions"]}
+    assert _verdict(directory, final, passed=True, junction_checks=checks)["status"] == "success"
+    assert orchestrator("mark_workflow_complete")["status"] == "success"
+    state = json.loads(state_path.read_text())
+    assert state["predictor_called"] and not state["predictor_skipped"] and state["final_verifier_executed"]
+    assert orchestrator("peek_current_step")["is_complete"]
+    Path("consumer.go").write_text("package main\n")
+    assert orchestrator("get_next_step")["phase"] == "PREDICTOR"
+    assert _verdict(directory, step, **verdict)["status"] == "error"
+
+
+@pytest.mark.parametrize("role", ["PREDICTOR", "FINAL_VERIFICATION"])
+def test_blocking_contract_impact_returns_to_actor(completion_workspace, role):
+    directory = completion_workspace
+    state_path = _impact_changes(directory)
+    step = orchestrator("get_next_step")
+    prediction = {"breaking_changes": [], "required_updates": []}
+    if role == "PREDICTOR":
+        prediction["required_updates"].append({"priority": "must", "location": "consumer.go", "reason": "ignores reason"})
+        result = _verdict(directory, step, risk_assessment="medium", predicted_state=prediction)
+    else:
+        _verdict(directory, step, risk_assessment="low", predicted_state=prediction)
+        final = orchestrator("get_next_step")
+        result = _verdict(directory, final, passed=False,
+                          root_cause={"invalidated_subtasks": ["ST-001"], "suggested_action": "guard deletion"})
+    assert result["status"] == "reopened"
+    state = json.loads(state_path.read_text())
+    assert state["pending_steps"] == ["2.3", "2.4"] and not state["completed_at"]
+    assert state["current_subtask_id"] == ("ST-001" if role == "FINAL_VERIFICATION" else "ST-002")
+    assert orchestrator("mark_workflow_complete")["status"] == "error"
+
+
+@pytest.mark.parametrize("path,content", [("charts/api/values.yaml", "replicas: 2"), ("roles.yaml", "kind: ClusterRole"),
+                                         ("api.go", "package api\nfunc GetName() string { return name }")])
+def test_contract_changes_require_predictor_without_high_risk_label(completion_workspace, path, content):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(content)
+    state_path = completion_workspace / "step_state.json"
+    state = json.loads(state_path.read_text())
+    state["subtask_results"] = {"ST-001": {"files_changed": [path], "status": "valid"}}
+    state_path.write_text(json.dumps(state))
+    assert orchestrator("get_next_step")["phase"] == "PREDICTOR"
+
+
+def test_low_risk_skip_and_high_risk_plan(completion_workspace):
+    path = completion_workspace / "step_state.json"
+    state = json.loads(path.read_text())
+    state.setdefault("subtask_results", {})["ARCHIVED-REPAIR"] = {"files_changed": ["charts/old.yaml"]}
+    path.write_text(json.dumps(state))
+    assert orchestrator("mark_workflow_complete")["status"] == "success"
+    state = json.loads(path.read_text())
+    assert not state["predictor_called"] and state["predictor_skipped"] and state["predictor_skip_reason"]
+    (completion_workspace / "blueprint.json").write_text(json.dumps({"subtasks": [{"id": "ST-001", "risk_level": "high"}]}))
+    assert orchestrator("get_next_step")["phase"] == "PREDICTOR"

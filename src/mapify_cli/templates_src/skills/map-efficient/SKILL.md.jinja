@@ -91,8 +91,8 @@ or redispatch. Retry from base only after successful cleanup, bounded by
    isolation would add no value.
 7. Stop on any Monitor `valid=false` verdict and fix the issue before advancing.
 [% endif %]
-[% if PROVIDER == "claude" %]Predictor is conditional: invoke it during stuck recovery or high-risk/escalated subtasks as described in [efficient-reference.md](efficient-reference.md#predictor-recovery).
-[% else %][% include "_partials/serial-blocker-repair.md.jinja" %]
+After the last Monitor call `get_next_step`. For `PREDICTOR` or `FINAL_VERIFICATION`, follow [impact review](efficient-reference.md#impact-review) before completion. Predictor also supports stuck recovery.
+[% if PROVIDER != "claude" %][% include "_partials/serial-blocker-repair.md.jinja" %]
 [% endif %]
 [% if PROVIDER == "claude" %]## State File
 [% else %]## Script Routing
@@ -716,7 +716,7 @@ a checkpoint for the user — the only legitimate stops are:
 [% else %]## Step 3: Final Verification
 [% endif %]
 [% if PROVIDER == "claude" %]1. `next_step: "COMPLETE"` with `subtask_index + 1 == len(subtask_sequence)`
-   → workflow done, run Final Verification (Step 3).
+   → run Final Verification (Step 3). Also enter Step 3 for PREDICTOR or FINAL_VERIFICATION.
 2. `monitor_failed` retry quarantine requires user adjudication
    (`retry_isolation=clean_retry_required` AND clean_retry_count > max).
 3. User explicitly interrupts via the conversation.
@@ -733,10 +733,10 @@ run final verification.
 
 ## Step 3: Final Verification (Ralph Loop)
 
-Final verification proves the whole task, not just the last subtask.
+Verify the whole task. Follow [impact review](efficient-reference.md#impact-review) first, including `record_impact_verdict`.
 
 ### 3.1 Circuit Breaker Check
-[% else %]Run final verification for the whole plan, not only the last subtask.
+[% else %]For the whole plan, follow [impact review](efficient-reference.md#impact-review) first, including `record_impact_verdict`.
 [% endif %]
 ```bash
 python3 .map/scripts/map_orchestrator.py check_circuit_breaker
@@ -744,8 +744,8 @@ python3 .map/scripts/map_orchestrator.py check_circuit_breaker
 
 [% if PROVIDER == "claude" %]### 3.2 Run Final Verifier
 [% else %]Dispatch the configured `final-verifier` with the task plan, state file,
-artifact manifest, final diff, test commands, and Monitor artifacts. It may
-write only its `.map/` verification artifacts and must return its structured
+artifact manifest, final diff, test commands, and Monitor artifacts. The parent
+writes its `.map/` verification artifacts. The verifier returns its structured
 verdict. If dispatch is unavailable, run the identical protocol independently
 in the parent session. Close only when the verifier reports `passed=true` and
 the implemented behavior and tests satisfy all subtasks.
@@ -754,12 +754,12 @@ the implemented behavior and tests satisfy all subtasks.
 [% if PROVIDER == "claude" %]Task(
   subagent_type="final-verifier",
   description="Verify workflow completion",
-  prompt="Read the task plan, state file, artifact manifest, verification artifacts, code diff, and test output. Return PASS, REVISE, or BLOCK with evidence."
+  prompt="Read the task plan, state file, artifact manifest, verification artifacts, code diff, test output and the supplied impact summary. Return final verification JSON with snapshot, junction_checks and evidence."
 [% else %]FINAL_VERIFIER_TASK_NAME="final_verify_<normalized_branch>_<iteration>"
 spawn_agent(
   agent_type="final-verifier",
   task_name=FINAL_VERIFIER_TASK_NAME,
-  message="Read the whole MAP plan, state, manifest, final diff, Monitor artifacts, and required test commands. Write only .map/ verification artifacts and return the final-verification JSON contract. Do not edit product code."
+  message="Read the whole MAP plan, state, manifest, final diff, Monitor artifacts, and required test commands. Check the supplied impact summary. Return the final-verification JSON contract with snapshot and junction_checks. Do not edit product code."
 [% endif %])
 ```
 

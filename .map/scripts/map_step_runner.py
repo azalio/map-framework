@@ -6169,7 +6169,7 @@ def _derive_terminal_status(state: dict[str, object]) -> str:
         return "superseded"
     if workflow_status in {"WONT_DO", "WON'T_DO"}:
         return "won't_do"
-    if workflow_status == "FINAL_VERIFICATION" and state.get("approved_feature_contracts"):
+    if workflow_status in {"PREDICTOR", "FINAL_VERIFICATION"}:
         return "pending"
     # Cursor-independent fallback: if every subtask has a recorded result
     # (Monitor success OR mark_subtask_complete no-op), treat the run as
@@ -6551,6 +6551,7 @@ def write_run_health_report(
             "guard_rework_counts": guard_rework_counts,
             "predictor_called": bool(state.get("predictor_called")),
             "predictor_skipped": bool(state.get("predictor_skipped")),
+            "predictor_skip_reason": state.get("predictor_skip_reason", ""),
             "final_verifier_executed": bool(
                 state.get("final_verifier_executed")
                 or artifact_inventory["verification_summary"]["present"]
@@ -10910,6 +10911,19 @@ def _review_carried_findings(ledger: dict[str, Any]) -> list[dict[str, Any]]:
             and row.get("status") in {"active", "downgraded"} and row.get("transition_reason") != "input_integrity"]
 
 
+def _review_admitted_findings(directory: Path, row: dict[str, Any], ledger: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the round input, never a partial verdict produced by the same round."""
+    if "carried_snapshot" not in row:  # Unbound previews and pre-snapshot admissions.
+        return _review_carried_findings(ledger)
+    metadata = row["carried_snapshot"]
+    if not isinstance(metadata, dict) or not {"sha256", "bytes"} <= metadata.keys():
+        raise ValueError("Invalid carried findings snapshot")
+    rows = _review_json(_review_context_read(directory, metadata).decode("utf-8")).get("findings")
+    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        raise ValueError("Invalid carried findings")
+    return rows
+
+
 def review_round_scope(branch: str | None = None) -> dict[str, Any]:
     """Conservative delta scope from a complete covered baseline; never from AC citations."""
     fallback: dict[str, Any] = {"kind": "full", "reason": "No reusable completed full-review baseline"}
@@ -10941,7 +10955,7 @@ def review_round_scope(branch: str | None = None) -> dict[str, Any]:
             return {"kind": "full", "reason": "Affected dependencies lack prior reviewer coverage"}
         return {"kind": "incremental", "reason": "Static dependency closure and prior covered baseline verified",
                 "affected_files": affected, "delta_base": baseline["head"], "head": target["head"],
-                "unresolved_findings": _review_carried_findings(ledger)}
+                "unresolved_findings": _review_admitted_findings(_review_branch_dir(branch), admitted, ledger)}
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.TimeoutExpired) as exc:
         return {"kind": "full", "reason": f"Cannot establish reusable impact/baseline: {exc}"}
 
@@ -11114,6 +11128,12 @@ def _review_resolution_entry(row: dict[str, Any]) -> str:
                  for details in _review_finding_locations(row)]
     if locations:
         entry["finding_location"] = locations
+    known = _review_known_occurrences(row)
+    if known:
+        entry["known_sibling_occurrences"] = [
+            {key: _review_wrap_value(value) if isinstance(value, str) else value
+             for key, value in _review_occurrence_identity(item).items()} for item in known
+        ]
     for field in ("claim", "bug_class", "cause", "failure_scenario"):
         value = row.get(field)
         if isinstance(value, str) and value:
@@ -11170,17 +11190,11 @@ def _review_public_scope(scope: dict[str, Any]) -> dict[str, Any]:
 def _scoped_review_diff(
     branch: str | None, supplied: str | None, shard_row: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    _review_admitted_binding(branch)
+    admitted = _review_admitted_row(branch)
     scope = review_round_scope(branch)
-    required: set[str] = set()
-    try:
-        prior = _read_review_ledger(_review_branch_dir(branch))
-        unresolved = _review_carried_findings(prior)
-        rounds = prior.get("convergence", {}).get("rounds", [])
-        if rounds and not _review_round_terminal(rounds[-1]):
-            required = set(rounds[-1].get("required_files", []))
-    except (OSError, ValueError, TypeError):
-        unresolved = []
+    directory = _review_branch_dir(branch)
+    unresolved = _review_admitted_findings(directory, admitted, _read_review_ledger(directory))
+    required = set(admitted.get("required_files", [])) if admitted and not _review_round_terminal(admitted) else set()
     total = len(unresolved)
     unresolved = _review_carried_relevant(unresolved, set(shard_row["files"]) if shard_row else None, required)
     scope["unresolved_findings"] = unresolved
@@ -11753,6 +11767,9 @@ def begin_review_run(
                "archive_inputs": [path.name for path in previous], "prepared": False, "policy_inputs_version": 2,
                "target": target, "policy_hash": policy_hash,
                "capability": _review_capability(dict(payload)), "receipts": {}}
+        # Store once outside the mutable ledger. A recheck can follow several partial writes.
+        row["carried_snapshot"] = _review_context_store(
+            branch_dir, _review_json_text({"findings": _review_carried_findings(prior)}, sort_keys=True))
         skipped = {item["path"] for item in coverage_skips}
         row["required_files"] = [name for name in row["target"].get("required_files", []) if name not in skipped]
         if coverage_skips:
@@ -11771,7 +11788,7 @@ def begin_review_run(
         _write_json_file(branch_dir / "review-verdict-ledger.json", prior)
         _prepare_review_inputs(branch_dir, prior, row)
         archive_path = branch_dir / "review-input-archive" / round_id.encode().hex()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return {"status": "error", "message": f"Review start failed: {exc}",
                 "archive_path": str(archive_path) if archive_path else None}
     return {"status": "success", "mode": mode, "review_mode": review_mode, "round_id": round_id, "resumed": False,
@@ -12648,33 +12665,63 @@ def _review_refs_checked(refs: Any, target: dict[str, Any], revisions: set[str])
         return False
 
 
+def _review_occurrence_identity(occurrence: dict[str, Any]) -> dict[str, Any]:
+    return {key: occurrence[key] for key in ("file_path", "symbol", "location", "line", "line_range")
+            if key in occurrence}
+
+
 def _review_occurrence_key(occurrence: dict[str, Any]) -> str:
-    return json.dumps({key: occurrence[key] for key in
-                      ("file_path", "symbol", "location", "line", "line_range") if key in occurrence}, sort_keys=True)
+    return json.dumps(_review_occurrence_identity(occurrence), sort_keys=True)
+
+
+def _review_sibling_search_error(search: Any, target: dict[str, Any], finding: dict[str, Any]) -> str:
+    if not isinstance(search, dict):
+        return "sibling_search must be an object"
+    scope, occurrences = search.get("searched_scope"), search.get("occurrences")
+    allowed = target.get("context_files", target.get("required_files", []))
+    if not isinstance(scope, list) or not 1 <= len(scope) <= 100:
+        return "sibling_search.searched_scope must list 1 to 100 admitted paths"
+    for path in scope:
+        if not isinstance(path, str) or path not in allowed:
+            return f"sibling_search.searched_scope contains an unadmitted path: {path!r}"
+    if not isinstance(search.get("method"), str) or not search["method"].strip():
+        return "sibling_search.method must be a nonempty string"
+    if search.get("uncertainty") != "":
+        return 'sibling_search.uncertainty must be the empty string "" for closure'
+    if search.get("scope_expansion") != []:
+        return "sibling_search.scope_expansion must be the empty array [] for closure"
+    if not isinstance(occurrences, list) or not occurrences:
+        return "sibling_search.occurrences must be a nonempty array"
+    affected = set(finding.get("affected_files", [])) or _review_affected_files(finding)
+    if not affected:
+        return "sibling_search requires known affected_files"
+    for path in sorted(affected - set(scope)):
+        return f"sibling_search.searched_scope missing {path}"
+    identities, files = set(), set()
+    for index, item in enumerate(occurrences):
+        prefix = f"sibling_search.occurrences[{index}]"
+        if not isinstance(item, dict) or item.get("file_path") not in scope:
+            return f"{prefix}.file_path must be in searched_scope"
+        if item.get("disposition") not in ("fixed", "not_affected"):
+            return f"{prefix}.disposition must be fixed or not_affected"
+        refs = item.get("evidence_refs")
+        if (not isinstance(refs, list)
+                or not any(isinstance(ref, dict) and ref.get("file_path") == item["file_path"] for ref in refs)
+                or not _review_refs_checked(refs, target, {"current"})):
+            return f"{prefix}.evidence_refs requires checked current evidence for {item['file_path']}"
+        identities.add(_review_occurrence_key(item))
+        files.add(item["file_path"])
+    for item in _review_known_occurrences(finding):
+        key = _review_occurrence_key(item)
+        if key not in identities:
+            return f"sibling_search.occurrences missing location {key}"
+    for path in sorted(affected - files):
+        return f"sibling_search.occurrences missing {path}"
+    return ""
 
 
 def _review_sibling_search_checked(search: Any, target: dict[str, Any], finding: dict[str, Any]) -> bool:
-    if not isinstance(search, dict):
-        return False
-    scope, occurrences = search.get("searched_scope"), search.get("occurrences")
-    if (not isinstance(scope, list) or not scope or len(scope) > 100
-            or any(not isinstance(path, str) or path not in target.get("context_files", target.get("required_files", [])) for path in scope)
-            or not str(search.get("method") or "").strip() or search.get("uncertainty") != ""
-            or search.get("scope_expansion") != [] or not isinstance(occurrences, list) or not occurrences):
-        return False
-    affected = set(finding.get("affected_files", [])) or _review_affected_files(finding)
-    known = finding.get("known_sibling_occurrences", [])
-    identities = {_review_occurrence_key(item) for item in occurrences if isinstance(item, dict)}
-    occurrence_files = {item.get("file_path") for item in occurrences if isinstance(item, dict)}
-    if (not affected or not affected.issubset(scope) or not affected.issubset(occurrence_files)
-            or any(_review_occurrence_key(item) not in identities for item in known)):
-        return False
-    return all(isinstance(item, dict) and item.get("file_path") in scope
-               and item.get("disposition") in {"fixed", "not_affected"}
-               and isinstance(item.get("evidence_refs"), list)
-               and any(isinstance(ref, dict) and ref.get("file_path") == item["file_path"]
-                       for ref in item["evidence_refs"])
-               and _review_refs_checked(item.get("evidence_refs"), target, {"current"}) for item in occurrences)
+    return not _review_sibling_search_error(search, target, finding)
 
 
 def _review_individual_outputs(
@@ -12810,8 +12857,9 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
             reasons.append("No admitted validator capture provenance")
         if finding.get("resolution_requested"):
             search = finding.get("sibling_search")
-            if not _review_sibling_search_checked(search, target, finding):
-                reasons.append("Remediation requires bounded sibling scope, checked occurrences and explicit disposition")
+            error = _review_sibling_search_error(search, target, finding)
+            if error:
+                reasons.append(error)
             else:
                 search.update(status="complete", snapshot=snapshot)
         verdict = "insufficient_evidence" if reasons else ("refuted" if reach["status"] == "unreachable" else "confirmed")
@@ -12874,8 +12922,8 @@ def _review_known_occurrences(finding: dict[str, Any]) -> list[dict[str, Any]]:
     search = finding.get("sibling_search")
     occurrences = search.get("occurrences", []) if isinstance(search, dict) else []
     known = {_review_occurrence_key(item): dict(item)
-             for item in [*finding.get("known_sibling_occurrences", []), *occurrences]
-             if isinstance(item, dict)}
+             for group in (finding.get("known_sibling_occurrences"), occurrences)
+             if isinstance(group, list) for item in group if isinstance(item, dict)}
     return [known[key] for key in sorted(known)]
 
 
@@ -17194,9 +17242,11 @@ from validity. Positive unreachable counter-evidence can refute; unknown cannot.
 For re-review, submit resolved_findings referencing the finding by finding_id, with a nonempty evidence string describing
 the re-check, bug_class and cause copied verbatim from the carried finding (or omitted; a mismatch
 rejects that resolution and the finding stays open), an optional restated scenario, checked counter-evidence, and sibling_search: searched_scope (explicit
-paths covering original affected files, at most 100), method, occurrences (file_path,
-symbol/location or line_range to distinguish same-file sites, disposition and evidence_refs),
-uncertainty and scope_expansion. Unresolved occurrences, uncertainty or required
+array of 1–100 admitted paths covering all affected files), method (nonempty string),
+occurrences (nonempty array of objects with file_path, exact known location fields,
+disposition "fixed" or "not_affected", and evidence_refs with checked current quotes
+for this file), uncertainty: "" (empty string), scope_expansion: [] (empty array).
+Unresolved occurrences, uncertainty or required
 scope expansion prevent closure. Author reactions ('fixed', 'wrong', 'intentional',
 'unimportant') never close findings or replace validation. Adversarial confirmation
 requires independent admitted captures with checked evidence, not copied agreement.
@@ -17230,7 +17280,9 @@ def _review_resolution_request(prompt: str, scope: dict[str, Any], reviewer: str
             "with the same finding_id; copy bug_class/cause verbatim from the entry or omit them (a restated "
             "failure_scenario is allowed); describe the re-check in a nonempty evidence string; add checked evidence_refs, "
             "reachability, baseline_attribution and bounded sibling_search whose searched_scope and occurrences "
-            "cover EVERY path in the entry's affected_files. "
+            "cover EVERY path in the entry's affected_files. Repeat every known_sibling_occurrences identity "
+            "exactly (file_path and any symbol, location, line, line_range), even for sites in the same file. "
+            'Only "fixed" or "not_affected" with current evidence, uncertainty: "" and scope_expansion: [] allow closure. '
             "If it remains valid or evidence is insufficient, report it as unresolved with the same bug_class, "
             "cause and failure_scenario; an all_clear verdict or prose saying fixed does not close it.\n"
             + "\n".join(_review_resolution_entry(row) for row in sorted(findings, key=lambda item: str(item.get("id"))))
@@ -17827,7 +17879,7 @@ def _review_lazy_finding_resource(
     evidence from reviewers with spec or artifact access, which a blind co-reporter must not read.
     """
     finding_id = resource_id.removeprefix("finding:")
-    registry = _read_review_ledger(directory).get("findings_registry", [])
+    registry = _review_admitted_findings(directory, row, _read_review_ledger(directory))
     source = next((item for item in registry if isinstance(item, dict) and item.get("id") == finding_id), None)
     if (not finding_id or source is None or source.get("status") not in {"active", "downgraded"}
             or (manifest.get("context_access") == "diff_only" and source.get("originating_reviewer") != reviewer)):
@@ -28721,6 +28773,164 @@ def _grep_external_callers(
 
     callers.sort(key=lambda d: (d["file"], d["line"], d["symbol"]))
     return callers
+
+
+# Final impact is a deterministic list of places to inspect. Only an independent
+# reader can decide whether a transition is legal for the actual domain.
+_IMPACT_PATH = re.compile(r"(?:^|/)(?:charts?|helm|rbac|crds?|api|schemas?)(?:/|[._-])|\.(?:proto|graphql|openapi)$", re.IGNORECASE)
+_IMPACT_PUBLIC = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]*\)\s+)?[A-Z]|type\s+[A-Z]|(?:async\s+)?def\s+[^_\s]|"
+    r"class\s+\w|export\s+|public\s+|pub\s+|(?:apiGroups|resources|verbs|roleRef):|"
+    r"kind:\s*(?:ClusterRole|Role|CustomResourceDefinition)|.*\+kubebuilder:rbac)")
+_IMPACT_FIELD = re.compile(
+    r"\b(?:status|state|conditions?|reason|error_?code|uuid|path)\b|\b\w+(?:Status|Reason|Condition|ErrorCode)\b",
+    re.IGNORECASE)
+_IMPACT_NAME = re.compile(
+    r"\b(?:[Ss]tatus|[Ss]tate|[Cc]ondition)\.(\w+)|\b([A-Z][A-Za-z0-9_]*(?:Failed|Blocked|Error|Reason|Status|Condition))\b"
+    r"|\b(Err[A-Z]\w*|[A-Z][A-Z_]{2,})\b|\b(?:[Rr]eason|[Cc]ode)\s*[:=]+\s*[\x22']?(\w+)"
+    r"|\b([A-Z]\w*)\s+[^\s]+\s+`json:")
+_IMPACT_FUNCTION = re.compile(r"^\s*(?:func\s+(?:\([^)]*\)\s+)?|(?:async\s+)?def\s+|function\s+)(\w+)\s*\(")
+
+
+def _impact_readers(names: set[str], touched: set[str]) -> tuple[dict[str, list[str]], set[str]]:
+    """Inspect complete source files, including unmodified functions and external consumers."""
+    readers: dict[str, list[str]] = {name: [] for name in sorted(names)}
+    external: set[str] = set()
+    if not names:
+        return readers, external
+    pattern = "|".join(re.escape(name) for name in sorted(names))
+    files = set(touched)
+    extensions = (".go", ".py", ".ts", ".js", ".rs", ".java", ".kt", ".tsx")
+    try:
+        matches = subprocess.run(
+            ["git", "grep", "--untracked", "-l", "-z", "-I", "-w", "-E", "-e", pattern, "--",
+             *("*" + ext for ext in extensions)], capture_output=True, check=False, timeout=10)
+        if matches.returncode not in (0, 1):
+            external.add("source inventory unavailable")
+        files.update(os.fsdecode(path) for path in matches.stdout.split(b"\0") if path)
+    except (OSError, subprocess.TimeoutExpired):
+        external.add("source inventory unavailable")
+    word = re.compile(r"\b(?:" + pattern + r")\b")
+    for path in sorted(files, key=lambda p: (p not in touched, p)):
+        file = Path(path)
+        if (file.suffix not in extensions
+                or path.startswith((".map/", ".claude/", ".codex/", ".agents/", "vendor/"))
+                or _is_test_path(path) or not file.is_file() or file.is_symlink()
+                or not file.resolve().is_relative_to(Path.cwd().resolve())):
+            continue
+        source = file.read_text(encoding="utf-8", errors="replace")
+        if not word.search(source):
+            continue
+        function = "<module>"
+        for number, line in enumerate(source.splitlines(), 1):
+            match = _IMPACT_FUNCTION.match(line)
+            if match:
+                function = match[1]
+            for name in sorted(set(word.findall(line))):
+                location = f"{path}:{number} {function}"
+                if path not in touched:
+                    external.add(f"{name} in {location}")
+                if len(readers[name]) < 8:
+                    readers[name].append(location)
+    return readers, external
+
+
+def build_subtask_impact(branch: str, state: dict, tasks: dict) -> dict:
+    """Bind the final impact review to the actual ST commits and current source."""
+    results = state.get("subtask_results", {})
+    ids = list(dict.fromkeys([*state.get("subtask_sequence", []), *results]))
+    reasons: set[str] = set()
+    owners: dict[str, set[str]] = {}
+    touched: set[str] = set()
+    revisions: dict[str, list[str]] = {}
+    digest = hashlib.sha256()
+
+    def inspect_lines(sid: str, path: str, lines: list[str]) -> None:
+        if not path or path.startswith((".map/", ".claude/", ".codex/", ".agents/")) or _is_test_path(path):
+            return
+        if path.endswith((".md", ".txt", ".rst")):
+            return
+        touched.add(path)
+        if _IMPACT_PATH.search(path):
+            reasons.add(f"{sid}: API, RBAC, schema or chart path {path}")
+        for line in lines:
+            if _IMPACT_PUBLIC.search(line):
+                reasons.add(f"{sid}: public contract or permissions in {path}")
+            fields = {m.group() for m in _IMPACT_FIELD.finditer(line)}
+            fields.update(next(value for value in group if value) for group in _IMPACT_NAME.findall(line))
+            if fields:
+                reasons.add(f"{sid}: state or error contract in {path}")
+            for name in fields:
+                owners.setdefault(name, set()).add(sid)
+
+    def inspect_diff(sid: str, patch: str) -> None:
+        path = ""
+        for line in patch.splitlines():
+            if line.startswith(("--- a/", "+++ b/")):
+                path = line[6:]
+            elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
+                inspect_lines(sid, path, [line[1:]])
+
+    for sid in ids:
+        task, result = tasks.get(sid, {}), results.get(sid, {})
+        if (str(task.get("risk_level", result.get("risk_level", ""))).lower() in {"high", "critical"}
+                or task.get("escalation_required") or task.get("escalated") or state.get("subtask_retry_counts", {}).get(sid, 0) >= 3):
+            reasons.add(f"{sid}: high risk or escalation")
+        if result.get("status") in {"no-op", "prior_pr", "deferred", "stub"}:
+            continue
+        files = result.get("files_changed") or state.get("subtask_files_changed", {}).get(sid, [])
+        commits = [*state.get("impact_commits", {}).get(sid, [])]
+        if result.get("commit_sha"):
+            commits.append(result["commit_sha"])
+        revisions[sid] = list(dict.fromkeys(commits))
+        for sha in revisions[sid]:
+            if not re.fullmatch(r"[a-fA-F0-9]{7,64}", sha):
+                reasons.add(f"{sid}: invalid commit reference")
+                continue
+            try:
+                patch = _review_git_bytes("show", "--format=", "--no-ext-diff", "--no-renames", "-U0", sha, "--")
+                inspect_diff(sid, patch.decode("utf-8", "replace"))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                reasons.add(f"{sid}: cannot inspect {sha}")
+        for path in files:
+            file = Path(path)
+            if file.is_absolute() or ".." in file.parts or file.is_symlink() or not file.resolve().is_relative_to(Path.cwd().resolve()):
+                continue
+            if file.is_file() and not commits:
+                data = file.read_bytes()
+                digest.update(hashlib.sha256(data).digest())
+                inspect_lines(sid, path, data.decode("utf-8", "replace").splitlines())
+            else:
+                inspect_lines(sid, path, [])
+        if any(path.endswith(".py") and not _is_test_path(path) for path in files):
+            radius = detect_symbol_blast_radius(branch, sid)
+            for caller in radius.get("external_callers", []):
+                reasons.add(f"{sid}: external caller {caller.get('file')}:{caller.get('line')} {caller.get('symbol')}")
+
+    if touched or reasons:
+        head = _review_git_optional(["rev-parse", "--verify", "HEAD"])
+        digest.update(head.encode())
+        if head:
+            dirty = _review_git_bytes("diff", "--no-ext-diff", "--no-renames", "-U0", "HEAD", "--", ".", ":(exclude).map")
+            digest.update(dirty)
+            inspect_diff(state.get("current_subtask_id") or "working tree", dirty.decode("utf-8", "replace"))
+            for raw in _review_git_bytes("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"):
+                if not raw or raw.startswith(b".map/"):
+                    continue
+                file = Path(os.fsdecode(raw))
+                if file.is_file() and not file.is_symlink():
+                    digest.update(raw + b"\0" + hashlib.sha256(file.read_bytes()).digest())
+    names = sorted(owners, key=lambda name: (-len(owners[name]), name))
+    if len(names) > 64:
+        reasons.add("More than 64 symbols. Inspect the remaining diff manually.")
+    readers, external = _impact_readers(set(names[:64]), touched)
+    junctions = [{"symbol": name, "subtasks": sorted(owners[name]), "readers": readers[name]} for name in names[:64]]
+    summary = {"commits": revisions, "junctions": junctions, "external_consumers": sorted(external)[:24],
+               "reasons": sorted(reasons)[:32], "predictor_required": bool(reasons or external),
+               "verification_required": bool(reasons or external or (len(ids) > 1 and touched))}
+    digest.update(json.dumps(summary, sort_keys=True).encode())
+    return {**summary, "snapshot": digest.hexdigest()}
+
 
 
 def detect_symbol_blast_radius(branch: str, subtask_id: str) -> dict:

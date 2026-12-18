@@ -96,6 +96,7 @@ When tests fail on first run, apply the confirmation policy:
 5. Linter checks: always **1/1** (deterministic, no re-run needed)
 6. Record `test_run_count` (how many times the test suite was executed)
 
+[% include '_partials/verify-junctions.md.jinja' %]
 ### Step 3: Adversarial Checks
 - Are there edge cases not covered by tests?
 - Do subtask outputs integrate correctly?

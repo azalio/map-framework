@@ -96,6 +96,16 @@ When tests fail on first run, apply the confirmation policy:
 5. Linter checks: always **1/1** (deterministic, no re-run needed)
 6. Record `test_run_count` (how many times the test suite was executed)
 
+Review integration points between subtasks. When supplied an impact summary,
+trace every junction from the listed ST commits through all writers and readers,
+including untouched branches and external consumers. Check create failure followed
+by delete, retry and re-read, conflicting or missing data, ownership and permission
+boundaries. Check the full diff where the scan is incomplete. For each symbol
+return a nonempty path:line and the witnessed invariant in the JSON object
+`junction_checks`, keyed by the exact symbol. Echo the supplied `snapshot`.
+Missing evidence or a violated invariant requires `passed=false` and `root_cause`
+with invalidated_subtasks, error_files, fix_type and suggested_action.
+
 ### Step 3: Adversarial Checks
 - Are there edge cases not covered by tests?
 - Do subtask outputs integrate correctly?

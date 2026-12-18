@@ -1379,6 +1379,7 @@ RUN_HEALTH_REPORT_SCHEMA = {
                 "guard_rework_counts": {"type": "object"},
                 "predictor_called": {"type": "boolean"},
                 "predictor_skipped": {"type": "boolean"},
+                "predictor_skip_reason": {"type": "string"},
                 "final_verifier_executed": {"type": "boolean"},
                 "environment_issues": _RUN_HEALTH_ENVIRONMENT_ISSUES_SCHEMA,
             },

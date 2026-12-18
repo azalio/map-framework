@@ -48,7 +48,7 @@ STEP PHASES (10 total, 8 standard + 2 TDD):
   2.4  MONITOR            - Monitor validation
 
   Per-wave gates (TESTS + LINTER) run once after all Monitor passes (in map-efficient.md).
-  Predictor runs only in stuck recovery at retry 3 (not a pipeline phase).
+  PREDICTOR runs after the final Monitor when the impact scan requires it.
 
 CLI INTERFACE:
   python3 map_orchestrator.py get_next_step [--branch BRANCH]
@@ -1035,6 +1035,12 @@ class StepState:
     active_interruption: "ActiveInterruption | None" = None
     completed_repair_operations: dict[str, dict] = field(default_factory=dict)
     subtask_diff_bases: dict[str, str] = field(default_factory=dict)
+    predictor_called: bool = False
+    predictor_skipped: bool = False
+    predictor_skip_reason: str = ""
+    impact_commits: dict[str, list[str]] = field(default_factory=dict)
+    impact_verdicts: dict[str, dict] = field(default_factory=dict)
+    final_verifier_executed: bool = False
     last_subtask_commit_sha: str | None = None
     contract_ready_subtasks: dict[str, dict] = field(default_factory=dict)
     acceptance_authoring: dict[str, dict] = field(default_factory=dict)
@@ -1125,6 +1131,12 @@ class StepState:
             "active_interruption": self.active_interruption,
             "completed_repair_operations": self.completed_repair_operations,
             "subtask_diff_bases": self.subtask_diff_bases,
+            "predictor_called": self.predictor_called,
+            "predictor_skipped": self.predictor_skipped,
+            "predictor_skip_reason": self.predictor_skip_reason,
+            "impact_commits": self.impact_commits,
+            "impact_verdicts": self.impact_verdicts,
+            "final_verifier_executed": self.final_verifier_executed,
             "last_subtask_commit_sha": self.last_subtask_commit_sha,
             "contract_ready_subtasks": self.contract_ready_subtasks,
             "acceptance_authoring": self.acceptance_authoring,
@@ -1181,6 +1193,12 @@ class StepState:
             active_interruption=data.get("active_interruption"),
             completed_repair_operations=data.get("completed_repair_operations", {}),
             subtask_diff_bases=data.get("subtask_diff_bases", {}),
+            predictor_called=data.get("predictor_called", False),
+            predictor_skipped=data.get("predictor_skipped", False),
+            predictor_skip_reason=data.get("predictor_skip_reason", ""),
+            impact_commits=data.get("impact_commits", {}),
+            impact_verdicts=data.get("impact_verdicts", {}),
+            final_verifier_executed=data.get("final_verifier_executed", False),
             last_subtask_commit_sha=data.get("last_subtask_commit_sha"),
             contract_ready_subtasks=data.get("contract_ready_subtasks", {}),
             acceptance_authoring=data.get("acceptance_authoring", {}),
@@ -1687,9 +1705,93 @@ def _feature_blocker(branch: str, state: StepState, ids: list[str]) -> dict | No
     return None
 
 
+def _impact_gate(branch: str, state: StepState) -> dict:
+    from map_step_runner import build_subtask_impact  # pyright: ignore[reportMissingImports]
+
+    tasks = _blueprint_subtasks_by_id(_read_plan_object(Path(".map") / branch / "blueprint.json"))
+    # Private repair checkouts retain results from their suspended parent.
+    # Only subtasks in this workflow participate in its completion decision.
+    current = state.to_dict()
+    if state.subtask_sequence:
+        current["subtask_results"] = {sid: state.subtask_results[sid] for sid in state.subtask_sequence
+                                      if sid in state.subtask_results}
+    impact = build_subtask_impact(branch, current, tasks)
+    required = impact["predictor_required"]
+    state.predictor_skipped = not required
+    state.predictor_skip_reason = "" if required else "Low risk: no contract changes or external callers detected"
+    for phase in ("PREDICTOR", "FINAL_VERIFICATION"):
+        if phase == "PREDICTOR" and not required:
+            continue
+        if not impact["verification_required"]:
+            break
+        receipt = state.impact_verdicts.get(phase, {})
+        if receipt.get("snapshot") != impact["snapshot"] or receipt.get("accepted") is not True:
+            role = "predictor" if phase == "PREDICTOR" else "final-verifier"
+            return {"step_id": phase, "phase": phase, "is_complete": False, "implementation_complete": True,
+                    "impact": impact, "instruction": f"Dispatch {role} with impact and the final diff. "
+                    f"Run record_impact_verdict {phase} --verdict-file with its snapshot-bound JSON."}
+    return {}
+
+
+@_parent_mutation()
+def record_impact_verdict(branch: str, phase: str, verdict_file: str) -> dict:
+    """Accept an independent assessment only for the pending role and current source."""
+    path = Path(".map") / branch / "step_state.json"
+    state = StepState.load(path)
+    if state.pending_steps or phase not in {"PREDICTOR", "FINAL_VERIFICATION"} or not path.is_file():
+        return {"status": "error", "message": "No matching impact review is pending"}
+    gate = _impact_gate(branch, state)
+    try:
+        verdict = json.loads(Path(verdict_file).read_text(encoding="utf-8"), object_pairs_hook=_unique_state_keys)
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "message": f"Invalid impact verdict: {exc}"}
+    if (gate.get("phase") != phase or not isinstance(verdict, dict)
+            or verdict.get("snapshot") != gate["impact"]["snapshot"]):
+        return {"status": "error", "message": "Stale impact snapshot or wrong phase"}
+    if phase == "PREDICTOR":
+        risk = verdict.get("risk_assessment")
+        prediction = verdict.get("predicted_state")
+        if risk not in ("low", "medium", "high", "critical") or not isinstance(prediction, dict):
+            return {"status": "error", "message": "Expected Predictor risk_assessment and predicted_state"}
+        updates, breaking = prediction.get("required_updates"), prediction.get("breaking_changes")
+        if (not isinstance(breaking, list) or not isinstance(updates, list)
+                or any(not isinstance(item, dict) or item.get("priority") not in ("must", "should", "could")
+                       for item in updates)):
+            return {"status": "error", "message": "Invalid predicted_state breaking_changes or required_updates"}
+        blocked = bool(breaking or risk in ("high", "critical") or any(item["priority"] == "must" for item in updates))
+        state.predictor_called = True
+    else:
+        blocked = verdict.get("passed") is False
+        checks = verdict.get("junction_checks")
+        if blocked:
+            if not isinstance(verdict.get("root_cause"), dict) or not verdict["root_cause"]:
+                return {"status": "error", "message": "A failed final verification requires root_cause"}
+        elif (verdict.get("passed") is not True or not isinstance(checks, dict)
+              or any(not isinstance(checks.get(item["symbol"]), str) or not checks[item["symbol"]].strip()
+                     for item in gate["impact"]["junctions"])):
+            return {"status": "error", "message": "Missing final junction_checks evidence"}
+        state.final_verifier_executed = True
+    if blocked:
+        state.impact_verdicts.clear()
+        state.impact_commits = gate["impact"]["commits"]
+        root = verdict.get("root_cause")
+        ids = root.get("invalidated_subtasks") if isinstance(root, dict) else None
+        if isinstance(ids, list) and ids and ids[0] in state.subtask_sequence:
+            state.current_subtask_id = ids[0]
+            state.subtask_index = state.subtask_sequence.index(ids[0])
+        return _reopen_actor(state, branch, path, json.dumps(verdict, ensure_ascii=False, indent=2))
+    state.impact_verdicts[phase] = {"snapshot": verdict["snapshot"], "accepted": True, "verdict": verdict}
+    next_gate = _finish_implementation(state, branch)
+    state.save(path)
+    return {"status": "success", **next_gate}
+
+
 def _acceptance_completion(branch: str, state: StepState, *, finalizing: bool = False) -> dict:
     report = _acceptance_report(branch)
     features = _feature_reports(branch, state)
+    gate = _impact_gate(branch, state)
+    if gate:
+        return {**gate, "acceptance": report, **({"feature_checks": features} if features else {})}
     incomplete = [sid for sid, item in features.items() if item["status"] != "complete"]
     # Exhaustion schedules final proof execution. Explicit finalization uses
     # the evaluator's warn-first policy, reporting unexecuted proofs honestly.
@@ -1722,7 +1824,7 @@ def _finish_implementation(state: StepState, branch: str, *, finalizing: bool = 
     state.current_step_id = result["step_id"]
     state.current_step_phase = result["phase"]
     state.workflow_status = (
-        "WORKFLOW_COMPLETE" if result["is_complete"] else "FINAL_VERIFICATION"
+        "WORKFLOW_COMPLETE" if result["is_complete"] else result["phase"]
     )
     state.completed_at = _utc_timestamp() if result["is_complete"] else None
     return result
@@ -1750,7 +1852,7 @@ def peek_current_step(branch: str) -> dict:
     if state is None:
         return {"status": "no_workflow"}
 
-    if state.workflow_status in {"WORKFLOW_COMPLETE", "FINAL_VERIFICATION"}:
+    if state.workflow_status in {"WORKFLOW_COMPLETE", "PREDICTOR", "FINAL_VERIFICATION"}:
         return {
             **_acceptance_completion(
                 branch, state, finalizing=state.workflow_status == "WORKFLOW_COMPLETE"
@@ -1779,6 +1881,15 @@ def peek_current_step(branch: str) -> dict:
     }
 
 
+def _exhausted_step(branch: str, state: StepState, state_file: Path) -> dict:
+    result = _acceptance_completion(branch, state)
+    if result.get("impact"):
+        state.workflow_status = state.current_step_id = state.current_step_phase = result["phase"]
+        state.completed_at = None
+        state.save(state_file)
+    return {**result, **_timing_payload(state, persist=False)}
+
+
 @_parent_mutation()
 def get_next_step(branch: str) -> dict:
     """
@@ -1800,10 +1911,10 @@ def get_next_step(branch: str) -> dict:
     # got repopulated by a partial recovery path. Otherwise the function walks
     # the per-subtask branches and returns a stale "2.2 RESEARCH" instruction
     # for a workflow that already closed out.
-    if state.workflow_status in {"WORKFLOW_COMPLETE", "FINAL_VERIFICATION"}:
+    if state.workflow_status in {"WORKFLOW_COMPLETE", "PREDICTOR", "FINAL_VERIFICATION"}:
         result = _acceptance_completion(branch, state, finalizing=state.workflow_status == "WORKFLOW_COMPLETE")
-        if state.workflow_status == "WORKFLOW_COMPLETE" and result.get("feature_checks") and not result["is_complete"]:
-            state.workflow_status = state.current_step_id = state.current_step_phase = "FINAL_VERIFICATION"
+        if not result["is_complete"] and result["phase"] != state.workflow_status:
+            state.workflow_status = state.current_step_id = state.current_step_phase = result["phase"]
             state.completed_at = None
             timing = _timing_payload(state, persist=True)
             state.save(state_file)
@@ -1861,7 +1972,7 @@ def get_next_step(branch: str) -> dict:
             for sid in state.subtask_sequence
         )
         if not has_forward_slot and not has_deferred:
-            return {**_acceptance_completion(branch, state), **_timing_payload(state, persist=False)}
+            return _exhausted_step(branch, state, state_file)
         ready_idx, skipped_for_deps = _find_next_ready_subtask_index(
             state, branch, start_after_index=state.subtask_index,
             treat_current_as_done=True,
@@ -1892,7 +2003,7 @@ def get_next_step(branch: str) -> dict:
                 sid for sid in state.subtask_sequence if sid not in completed
             ]
             if not remaining:
-                return {**_acceptance_completion(branch, state), **_timing_payload(state, persist=False)}
+                return _exhausted_step(branch, state, state_file)
             # Deadlock: subtasks remain but every one of them has an
             # unmet dep. Surface BLOCKED_ON_DEPS so the caller doesn't
             # silently spin or report COMPLETE prematurely.
@@ -4057,7 +4168,7 @@ def mark_workflow_complete(branch: str) -> dict:
 
     completion = _finish_implementation(state, branch, finalizing=True)
     if not completion["is_complete"]:
-        if completion.get("feature_checks"):
+        if completion.get("feature_checks") or completion.get("impact"):
             state.save(state_file)
         return {"status": "error", "message": "Acceptance blocks completion", **completion}
     state.save(state_file)
@@ -4819,6 +4930,8 @@ def _is_workflow_complete(state: "StepState") -> bool:
     stuck cursor (ST-033 case) made write_run_health_report report ``pending``
     even when 51/51 entries were already recorded.
     """
+    if state.workflow_status in {"PREDICTOR", "FINAL_VERIFICATION"}:
+        return False
     if (
         state.workflow_status == "WORKFLOW_COMPLETE"
         or state.current_step_id == "COMPLETE"
@@ -4866,7 +4979,13 @@ def reopen_for_fixes(branch: str, feedback: str = "") -> dict:
             ),
         }
 
+    return _reopen_actor(state, branch, state_file, feedback)
+
+
+def _reopen_actor(state: StepState, branch: str, state_file: Path, feedback: str) -> dict:
+    state.impact_verdicts.clear()
     state.execution_driver = "sequential"
+    state.completed_steps = [step for step in state.completed_steps if step not in ("2.3", "2.4")]
     # Reset to ACTOR+MONITOR cycle. Reset every completion field atomically —
     # the same rule that ``mark_workflow_complete`` enforces in the forward
     # direction. Leaving ``workflow_status="WORKFLOW_COMPLETE"`` here would
@@ -5966,6 +6085,7 @@ MUTATING_COMMANDS = {
     "mark_workflow_complete",
     "monitor_failed",
     "record_subtask_result",
+    "record_impact_verdict",
     "reopen_for_fixes",
     "request_acceptance_revision",
     "request_repair",
@@ -6008,6 +6128,7 @@ def main():
     parser.add_argument("--benchmark", action="store_true", help="Read Actor benchmark JSON from stdin at step 2.3")
     parser.add_argument("--author", default="test-writer")
     parser.add_argument("--authoring-stage", default="test_first")
+    parser.add_argument("--verdict-file", help="Independent impact verdict JSON")
     parser.add_argument("--approval-hold", help="Approved hold ID for begin_repair")
     parser.add_argument(
         "--monitor-file", help="Persisted Monitor JSON file path for verify_repair"
@@ -6568,6 +6689,11 @@ def main():
             if result.get("status") != "success":
                 sys.exit(1)
 
+        elif args.command == "record_impact_verdict":
+            result = record_impact_verdict(branch, args.task_or_step or "", args.verdict_file or "")
+            print(json.dumps(result, indent=2))
+            if result["status"] == "error":
+                sys.exit(1)
         elif args.command == "reopen_for_fixes":
             feedback = args.feedback or ""
             result = reopen_for_fixes(branch, feedback)

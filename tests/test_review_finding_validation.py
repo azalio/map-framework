@@ -446,3 +446,28 @@ def test_omitted_finding_cannot_borrow_an_unrelated_fresh_capture(evidence_revie
     assert finding["validation"]["verdict"] == "insufficient_evidence"
     assert finding["validation"]["capture_receipts"] == {}
     assert ledger["findings_verdict"] != "PROCEED"
+
+
+def test_sibling_prompt_and_diagnostics_expose_required_same_file_sites(evidence_review):
+    runner = cast(Any, map_step_runner)
+    identity = {"file_path": "divide.py", "symbol": "keep", "line_range": "1-2"}
+    finding = {"id": "RVF-001", "source_agent": "monitor", "affected_files": ["divide.py"],
+               "known_sibling_occurrences": [identity]}
+    assert runner._review_known_occurrences({**finding, "sibling_search": {"occurrences": None}}) == [identity]
+    prompt = runner._review_resolution_request(runner.REVIEW_EVIDENCE_CONTRACT, {"unresolved_findings": [finding]}, "monitor")
+    for value in ("keep", "1-2", "not_affected", 'uncertainty: ""', "scope_expansion: []"):
+        assert value in prompt
+    target = {"context_files": ["divide.py"]}
+    site = {**identity, "disposition": "not_affected", "evidence_refs": _issue()["evidence_refs"]}
+    repair = {**site, "symbol": "repair", "disposition": "fixed"}
+    search = {"searched_scope": ["divide.py"], "occurrences": [repair, site],
+              "method": "inspect both sites", "uncertainty": "", "scope_expansion": []}
+    assert runner._review_sibling_search_checked(search, target, finding)
+    for field, value, diagnostic in [
+        ("uncertainty", False, "uncertainty"), ("scope_expansion", False, "scope_expansion"),
+        ("occurrences", [repair], "keep"), ("occurrences", [repair, {**site, "disposition": "safe"}], "disposition"),
+        ("occurrences", [repair, {**site, "evidence_refs": []}], "evidence_refs"),
+    ]:
+        invalid = {**search, field: value}
+        assert not runner._review_sibling_search_checked(invalid, target, finding)
+        assert diagnostic in runner._review_sibling_search_error(invalid, target, finding)
