@@ -265,6 +265,9 @@ func inspect(req request) (inspection, error) {
 			return true
 		})
 		ops := out.Operators[path]
+		if ops == nil {
+			ops = []boundary{}
+		}
 		sort.SliceStable(ops, func(i, j int) bool {
 			if ops[i].Line != ops[j].Line {
 				return ops[i].Line < ops[j].Line

@@ -748,7 +748,7 @@ def run_mutation_precheck(
                             "baseline": None,
                         })
                         cands = []
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
                         report["groups"].append({
                             "runner": "pytest",
                             "package": ".",
@@ -902,7 +902,7 @@ def run_mutation_precheck(
                 tests: list[str] = []
                 seen_go_fn_names: set[str] = set()
                 for tf in go_test_files:
-                    for sel in source.get("DiscoveredTests", {}).get(tf, []):
+                    for sel in (source.get("DiscoveredTests") or {}).get(tf) or []:
                         fn_name = sel.split("::", 1)[1] if "::" in sel else sel
                         if fn_name not in seen_go_fn_names:
                             seen_go_fn_names.add(fn_name)
@@ -940,6 +940,17 @@ def run_mutation_precheck(
                         "tests": tests,
                         "status": "inconclusive",
                         "reason": "Round mutation precheck time budget exhausted",
+                        "baseline": None,
+                    })
+                    continue
+                except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+                    report["groups"].append({
+                        "runner": "go",
+                        "package": pkg_dir,
+                        "prod_files": pkg_prods,
+                        "tests": tests,
+                        "status": "inconclusive",
+                        "reason": f"Go mutation discovery failed: {exc}",
                         "baseline": None,
                     })
                     continue
