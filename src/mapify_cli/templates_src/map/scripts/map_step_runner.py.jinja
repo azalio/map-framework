@@ -29554,6 +29554,16 @@ def _review_diff_header_paths(line: str) -> tuple[str, str] | None:
     return (rest[2:positions[0]], rest[positions[0] + 3:]) if positions else None
 
 
+def _review_base_batch(base: str, names: list[str], mode: str) -> bytes:
+    # Feed Git a rewound file so a large response cannot block the writer of the next request.
+    with tempfile.TemporaryFile() as requests:
+        for name in names:
+            requests.write(f"{base}:".encode() + os.fsencode(name) + b"\n")
+        requests.seek(0)
+        return subprocess.run(["git", "cat-file", mode], stdin=requests, capture_output=True,
+                              timeout=60, check=False).stdout
+
+
 def _review_base_missing(base: str, names: list[str]) -> set[str]:
     """Paths that do not exist at the review base (an existing empty blob is NOT missing).
 
@@ -29565,10 +29575,7 @@ def _review_base_missing(base: str, names: list[str]) -> set[str]:
     missing: set[str] = set()
     batchable = [name for name in names if "\n" not in name]
     if batchable:
-        result = subprocess.run(["git", "cat-file", "--batch-check"],
-                                input=b"".join(f"{base}:".encode() + os.fsencode(name) + b"\n" for name in batchable),
-                                capture_output=True, timeout=60, check=False)
-        lines = result.stdout.split(b"\n")
+        lines = _review_base_batch(base, batchable, "--batch-check").split(b"\n")
         for index, name in enumerate(batchable):
             if index >= len(lines) or lines[index].endswith(b" missing"):
                 missing.add(name)
@@ -29585,10 +29592,7 @@ def _review_base_contents(base: str, names: list[str]) -> dict[str, bytes]:
     if not base:
         return contents
     batchable = [name for name in names if "\n" not in name]
-    result = subprocess.run(["git", "cat-file", "--batch"],
-                            input=b"".join(f"{base}:".encode() + os.fsencode(name) + b"\n" for name in batchable),
-                            capture_output=True, timeout=60, check=False)
-    data, position = result.stdout, 0
+    data, position = _review_base_batch(base, batchable, "--batch"), 0
     for name in batchable:
         end = data.find(b"\n", position)
         if end == -1:

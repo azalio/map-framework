@@ -410,3 +410,25 @@ def test_vc11_an_undecodable_name_keeps_its_added_diff_in_the_estimate_on_every_
     monkeypatch.setattr(runner, "_review_stub_eligible_name", lambda _name: False)
     full = runner._review_required_bytes(admitted["target"], ["later_bad.md"])["later_bad.md"]
     assert full >= stubbed + len("Привет, мир! " * 2500) // 2, (full, stubbed)
+
+
+def test_review_git_batch_does_not_write_requests_while_reading_blobs(repo, monkeypatch):
+    payload = b"x" * 131072
+    Path("large file.bin").write_bytes(payload)
+    Path("empty.txt").touch()
+    Path("utf8-слово").write_bytes(b"data")
+    git("add", "large file.bin", "empty.txt", "utf8-слово")
+    git("commit", "-qm", "add base blobs")
+    names = ["large file.bin", "empty.txt", "utf8-слово"] + [f"missing-file-{i}" for i in range(512)]
+    run = runner.subprocess.run
+
+    def checked_run(argv, **kwargs):
+        if argv[:2] == ["git", "cat-file"] and argv[2].startswith("--batch"):
+            assert "input" not in kwargs
+            assert kwargs["stdin"].seekable() and kwargs["stdin"].tell() == 0
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(runner.subprocess, "run", checked_run)
+    assert runner._review_base_missing("HEAD", names) == set(names[3:])
+    contents = runner._review_base_contents("HEAD", names)
+    assert contents == {**dict.fromkeys(names, b""), "large file.bin": payload, "utf8-слово": b"data"}
