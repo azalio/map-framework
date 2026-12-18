@@ -204,12 +204,16 @@ def test_go_subtest_cannot_complete_another_parent_or_mask_a_failure(tmp_path):
     spec.loader.exec_module(discovery)
     stream = tmp_path / "events.json"
     events = [("TestDiscount", "run"), ("TestDiscount/group/child", "run"),
-              ("TestDiscount/group/child", "fail"), ("TestDiscount/other", "pass"),
+              ("TestDiscount/group/child", "fail"), ("TestDiscount/other", "run"),
+              ("TestDiscount/other", "pass"),
               ("TestDiscount", "pass"), ("TestDiscountExtra/child", "run"), ("", "fail")]
     stream.write_text("".join(json.dumps({"Test": name, "Action": action}) + "\n" for name, action in events))
     evidence = discovery.go_evidence(stream, {GO_POINT: {}})
     assert evidence["items"] == {GO_POINT: "failed"}
-    assert evidence["problems"] == [["TestDiscountExtra/child", "run", "subtest outside selected observations"]]
+    assert evidence["problems"] == [
+        ["TestDiscount", "pass", "subtest failed but parent did not"],
+        ["TestDiscountExtra/child", "run", "subtest outside selected observations"],
+    ]
 
 
 @pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")

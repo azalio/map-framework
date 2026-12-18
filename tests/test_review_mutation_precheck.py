@@ -543,9 +543,11 @@ def test_go_standard_review_precheck_excludes_err_nil_and_surfaces_survivor(
             "billing_test.go": (
                 'package billing\n\nimport "testing"\n\n'
                 "func TestQualifies(t *testing.T) {\n"
-                "\tif !Qualifies(5) {\n"
-                '\t\tt.Fatal("expected qty=5 to qualify")\n'
-                "\t}\n"
+                '\tt.Run("boundary", func(t *testing.T) {\n'
+                "\t\tif !Qualifies(5) {\n"
+                '\t\t\tt.Fatal("expected qty=5 to qualify")\n'
+                "\t\t}\n"
+                "\t})\n"
                 "\tif Qualifies(4) {\n"
                 '\t\tt.Fatal("expected qty=4 not to qualify")\n'
                 "\t}\n"

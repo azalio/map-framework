@@ -343,7 +343,8 @@ def check_go_modules(tree, cwd, attempt, execute, env, seconds):
 def go_evidence(stream, locations):
     nodes = {sel.split("::")[1]: sel for sel in locations}
     items = {}
-    failed_parents = set()
+    running = set()
+    failed_children = set()
     assertions = []
     problems = []
     completed = False
@@ -364,15 +365,20 @@ def go_evidence(stream, locations):
                 if action in ("run", "fail", "skip"):
                     problems.append([name, action, "subtest outside selected observations"])
                 continue
-            # Only top-level events open and close a selected observation. A
-            # parallel child or a passing sibling cannot reset an earlier failure.
-            if nested and action == "fail":
-                failed_parents.add(selector)
-            if not nested and action == "run":
-                items[selector] = "running"
-            elif not nested and action in ("fail", "pass", "skip"):
-                if items.get(selector) != "running":
+            if action == "run":
+                if name in running or (nested and parent not in running):
+                    problems.append([name, action, "unexpected test start"])
+                running.add(name)
+            elif action in ("fail", "pass", "skip"):
+                if name not in running:
                     problems.append([name, action, "missing test start"])
+                running.discard(name)
+                if nested:
+                    if action == "fail":
+                        failed_children.add(selector)
+                    continue
+                if selector in failed_children and action != "fail":
+                    problems.append([name, action, "subtest failed but parent did not"])
                 items[selector] = {"pass": "passed", "fail": "failed", "skip": "skipped"}[action]
             elif action == "output":
                 match = re.match(r"^\s+(.+?):(\d+): (.*)", output)
@@ -380,9 +386,10 @@ def go_evidence(stream, locations):
                     where, line, msg = match.groups()
                     if where == Path(selector.split("::")[0]).name and line in locations[selector]:
                         assertions.append([selector, int(line), msg[:512]])
-    if not completed or items.keys() != locations.keys() or "running" in items.values():
+    if not completed or running or items.keys() != locations.keys():
         problems.append(["go test", "selection", "selected package or test did not finish"])
-    for selector in failed_parents:
-        items[selector] = "failed"
+    # Keep contradictory or incomplete streams inconclusive, but never let a
+    # passing parent or sibling erase a failure observed under that selector.
+    items.update(dict.fromkeys(failed_children, "failed"))
     return {"items": items, "assertions": assertions, "problems": problems,
             "test_files": sorted({sel.split("::")[0] for sel in locations})}
