@@ -218,10 +218,27 @@ def test_go_shared_line_with_logging_subtest_is_ambiguous(tmp_path):
     source.write_text(
         'package price\nimport "testing"\nfunc TestDiscount(t *testing.T) {\n'
         't.Run("assert", func(c *testing.T) { c.Error("bad") }); t.Run("log", func(c *testing.T) { c.Log("ok") })\n'
-        't.Run("clear", func(c *testing.T) { c.Error("clear") })\n}\n'
+        't.Run("clear", func(c *testing.T) { c.Error("clear") })\n'
+        't.Run("a", func(c *testing.T) { c.Error("bad") }); t.Run("b", func(c *testing.T) { helper(c) })\n'
+        'if false { t.Error("bad") }; t.Run("capture", func(c *testing.T) { t.Log("ok") })\n'
+        't.Run("named", checkNamed); t.Run("again", checkNamed)\n}\n'
+        'func helper(c *testing.T) { c.Helper(); c.Log("ok") }\n'
+        'func checkNamed(c *testing.T) { c.Error("named"); if false { c.Run("loop", checkNamed) } }\n'
     )
     request = tmp_path / "selection.json"
     request.write_text(json.dumps({"Tests": [GO_POINT]}))
     script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_go_source.go"
     result = subprocess.check_output(["go", "run", str(script), str(request)], cwd=tmp_path)
-    assert json.loads(result)["Assertions"][GO_POINT] == {"5": True}
+    assert json.loads(result)["Assertions"][GO_POINT] == {"5": True, "11": True}
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_same_file_named_subtest_exercises_mutant(repo):
+    price_change(repo, "go")
+    (repo / "price_test.go").write_text(
+        'package price\nimport "testing"\n'
+        'func TestDiscount(t *testing.T) { t.Run("named", checkDiscount) }\n'
+        'func checkDiscount(c *testing.T) { if !Discount(10) { c.Fatal("discount missing") } }\n'
+    )
+    code, report = discover(repo, "go", GO_POINT)
+    assert code == 0 and outcomes(report) == ["detected"], report
