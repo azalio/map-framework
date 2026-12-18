@@ -11222,30 +11222,20 @@ def _review_round_has_verdict(row: dict[str, Any]) -> bool:
 
 
 def _review_round_consumes_attempt(row: dict[str, Any]) -> bool:
-    """A round spends budget only once it reached a computed verdict.
-
-    The verdict and its completeness receipt are stored together, so a row without
-    ``completeness`` never produced a verdict (this also classifies rounds abandoned by older versions).
-    """
+    """Count completed rounds and rounds abandoned after a recorded verdict."""
     return "completed_at" in row or ("aborted_at" in row and _review_round_has_verdict(row))
-
-
-def _review_unsuccessful_attempts(rounds: list[dict[str, Any]]) -> int:
-    return sum(_review_round_consumes_attempt(row) and row.get("verdict") != "PROCEED" for row in rounds)
 
 
 def _update_review_convergence(convergence: dict[str, Any], *, passed: bool = False) -> None:
     rounds = convergence["rounds"]
     attempted = sum(_review_round_consumes_attempt(row) for row in rounds)
-    unsuccessful = _review_unsuccessful_attempts(rounds)
-    capped = not passed and unsuccessful >= 3
     convergence.update({
         "completed_rounds": sum("completed_at" in row for row in rounds),
         "attempted_rounds": attempted,
         "duration_seconds": time.time() - convergence["started_at"],
         "rounds_to_pass": attempted if passed else None,
-        "outcome": "passed" if passed else ("capped" if capped else "incomplete"),
-        "stop_reason": "passed" if passed else ("reconsider_approach" if capped else "findings_or_incomplete"),
+        "outcome": "passed" if passed else "incomplete",
+        "stop_reason": "passed" if passed else "findings_or_incomplete",
     })
 
 
@@ -11273,8 +11263,7 @@ def _review_purge_context_files(directory: Path, session_id: str | None) -> None
 def abandon_review_round(round_id: str, reason: str, *, branch: str | None = None) -> dict[str, Any]:
     """Explicitly close an unusable admission without clearing findings or erasing a recorded verdict.
 
-    A round whose ledger write already recorded a verdict keeps spending its attempt; a round abandoned
-    before any verdict was recorded spends none (``abandoned_without_verdict``).
+    The attempt count excludes rounds abandoned before a verdict (``abandoned_without_verdict``).
     """
     if not reason.strip():
         raise ValueError("Abandonment requires an explicit operator reason")
@@ -11693,7 +11682,7 @@ def begin_review_run(
             return consent
     if existing:
         if "aborted_at" in existing:
-            return {"status": "error", "message": "Round was abandoned; use a new round ID within the remaining budget"}
+            return {"status": "error", "message": "Round was abandoned. Use a new round ID."}
         if not resuming:
             return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
     if awaiting_human:
@@ -11726,9 +11715,6 @@ def begin_review_run(
                 **_review_shard_summary(existing)}
     if pending:
         return {"status": "error", "message": "Resume the unfinished review round or explicitly abandon_review_round first"}
-    if _review_unsuccessful_attempts(rounds) >= 3:
-        return {"status": "error", "stop_reason": "reconsider_approach",
-                "message": "Three unsuccessful review/fix rounds; reconsider the approach. No fourth automatic round."}
     if (convergence.get("outcome") == "passed" and rounds[-1]["binding"] == dict(payload)
             and _review_binding_current(rounds[-1])):
         return {"status": "error", "message": "Review already passed; retain this completed run"}
@@ -14284,7 +14270,7 @@ def write_review_verdict_ledger(
 
     prior = _read_review_ledger(branch_dir)
     if not current_run and "convergence" in prior:
-        return {"status": "error", "message": "Bounded review active; use --current-run to finalize the admitted round"}
+        return {"status": "error", "message": "Use --current-run to finalize an admitted review round."}
 
     # Parse failures are RECORDED, not swallowed: a truncated Monitor envelope
     # must surface as an integrity finding rather than as an absence of findings.
@@ -15036,7 +15022,7 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
                        | set(ledger.get("execution_check_approval", {}).get("check_ids", [])))):
             return {"status": "error", "message": "Review receipts are incomplete or blocked; no code approval"}
     if verdict == "ready" and convergence and convergence.get("outcome") != "passed":
-        return {"status": "error", "message": "Incomplete/capped review rounds cannot approve the review gate"}
+        return {"status": "error", "message": "Only a passed review can approve the review gate"}
     computed = normalize_gate_verdict(str(ledger.get("computed_verdict") or ""))
     if computed is None:
         return {
@@ -29568,6 +29554,16 @@ def _review_diff_header_paths(line: str) -> tuple[str, str] | None:
     return (rest[2:positions[0]], rest[positions[0] + 3:]) if positions else None
 
 
+def _review_base_batch(base: str, names: list[str], mode: str) -> bytes:
+    # Feed Git a rewound file so a large response cannot block the writer of the next request.
+    with tempfile.TemporaryFile() as requests:
+        for name in names:
+            requests.write(f"{base}:".encode() + os.fsencode(name) + b"\n")
+        requests.seek(0)
+        return subprocess.run(["git", "cat-file", mode], stdin=requests, capture_output=True,
+                              timeout=60, check=False).stdout
+
+
 def _review_base_missing(base: str, names: list[str]) -> set[str]:
     """Paths that do not exist at the review base (an existing empty blob is NOT missing).
 
@@ -29579,10 +29575,7 @@ def _review_base_missing(base: str, names: list[str]) -> set[str]:
     missing: set[str] = set()
     batchable = [name for name in names if "\n" not in name]
     if batchable:
-        result = subprocess.run(["git", "cat-file", "--batch-check"],
-                                input=b"".join(f"{base}:".encode() + os.fsencode(name) + b"\n" for name in batchable),
-                                capture_output=True, timeout=60, check=False)
-        lines = result.stdout.split(b"\n")
+        lines = _review_base_batch(base, batchable, "--batch-check").split(b"\n")
         for index, name in enumerate(batchable):
             if index >= len(lines) or lines[index].endswith(b" missing"):
                 missing.add(name)
@@ -29599,10 +29592,7 @@ def _review_base_contents(base: str, names: list[str]) -> dict[str, bytes]:
     if not base:
         return contents
     batchable = [name for name in names if "\n" not in name]
-    result = subprocess.run(["git", "cat-file", "--batch"],
-                            input=b"".join(f"{base}:".encode() + os.fsencode(name) + b"\n" for name in batchable),
-                            capture_output=True, timeout=60, check=False)
-    data, position = result.stdout, 0
+    data, position = _review_base_batch(base, batchable, "--batch"), 0
     for name in batchable:
         end = data.find(b"\n", position)
         if end == -1:

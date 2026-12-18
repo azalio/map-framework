@@ -239,8 +239,9 @@ def test_security_findings_consume_complete_rounds_but_missing_coverage_stays_pe
             assert ledger["convergence"]["completed_rounds"] == number
             assert runner.capture_review_output("security", "{}", str(number), branch="feature")["status"] == "error"
     if gap is None:
-        assert ledger["convergence"]["outcome"] == "capped"
-        assert runner.begin_review_run(branch="feature", provider="claude", round_id="4")["stop_reason"] == "reconsider_approach"
+        assert ledger["convergence"]["outcome"] == "incomplete"
+        assert runner.begin_review_run(branch="feature", provider="claude", round_id="4")["status"] == "success"
+        assert runner.write_stage_gate("review", "ready", branch="feature")["status"] == "error"
 
 
 @pytest.mark.parametrize("receipt", [None, [], "invalid", {"covered_files": [{}]}, {"covered_files": [[]]}])

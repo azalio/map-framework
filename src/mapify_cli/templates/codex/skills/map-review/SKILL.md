@@ -266,13 +266,13 @@ PY
 python3 .map/scripts/map_step_runner.py run_review_mutation_precheck >/dev/null || exit 1
 ```
 
-Start before any capture or fan-out. Stdout is a compact summary (full rows stay in the ledger); for `human_consent` `enforcement` see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates). Abort on a start error; in particular
-`reconsider_approach` means STOP and request reconsideration, never approval or a
-fourth automatic round. A round is a review/fix iteration, not a reviewer/tool
-retry or an ordering collection. Pending admission restores its identity and inferred mode; all other inputs must still match.
+Start before any capture or fan-out. Stdout is a compact summary (full rows stay in the ledger); for `human_consent` `enforcement` see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates). Stop if admission fails.
+Each review/fix iteration is one round. Reviewer retries and comparison orderings stay in that round.
+The number of rounds is unlimited. Starting a review admits or resumes one round.
+Pending admission restores its identity and inferred mode; all other inputs must still match.
 Completed rounds are immutable. Use `--round-id <stored-id>` for an explicit retry. Do not dispatch reviewers when admission reports `completed: true`. For a stale pending round or one whose reviewers could not run,
 run `abandon_review_round <round-id> --reason "<why>"` before starting a new round. The runner keeps the audit trail and findings.
-An abandoned round counts toward the three-attempt cap only if the ledger already contains a verdict for that round. For reviews outside the harness, see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates).
+The attempt count includes an abandoned round only if the ledger recorded a verdict for it. For reviews outside the harness, see [review-reference.md](review-reference.md#sensitive-and-unknown-review-gates).
 After the initial full review, verified baseline/static impact enables incremental
 prioritization of delta + affected dependencies + unresolved findings, not exemption
 from admitted required_files coverage. Unknown impact retains full-scope fallback.
@@ -540,7 +540,7 @@ python3 .map/scripts/map_step_runner.py review_publication \
 
 Present only `publishable` revisions; keep `suppressed` unresolved rows visible in the ledger/verdict, not as duplicate external comments.
 Acknowledge each delivered revision only after external success. Changed evidence/disposition or another destination is a separate publication revision. Uncertain delivery may retry; this is not external exactly-once delivery.
-Report convergence duration, rounds-to-pass or capped/incomplete stop reason alongside the verdict. Incomplete collection remains pending without consuming another round; resume rather than reset.
+Report the verdict and duration. Include the number of attempts on success or the stop reason otherwise. Resume pending collection in the same round.
 
 Full usage, decision table, and adversarial-mode flags → review-reference.md § Verdict Ledger.
 
