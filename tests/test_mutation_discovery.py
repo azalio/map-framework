@@ -173,3 +173,114 @@ def test_missing_go_reports_unavailable_execution(repo, tmp_path_factory, monkey
     assert all(row["outcome"] in {"not_run", "inconclusive"} for row in report.get("mutations", [])), report
     diagnostic = json.dumps(report).lower()
     assert "go" in diagnostic and any(term in diagnostic for term in ("unavailable", "not found", "missing", "no such file")), report
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_nested_subtests_report_assertions_on_selected_parent(repo, tmp_path_factory):
+    price_change(repo, "go")
+    proof, point = price_test(repo, "go", tmp_path_factory.mktemp("observed") / "trials")
+    proof.write_text(proof.read_text().replace('  if !Discount(11) { t.Fatalf("discount missing") }', """
+    setup(t)
+    t.Run("group", (func(t *testing.T) {
+        t.Run("exact", func(child *testing.T) {
+            if !Discount(10) { child.Fatalf("discount missing") }
+        })
+    }))
+    t.Run("sibling", func(t *testing.T) {})
+""") + "func setup(t *testing.T) { t.Helper() }\n")
+    code, report = discover(repo, "go", point)
+    assert code == 0 and outcomes(report) == ["detected"], report
+    trial = report["mutations"][0]["runs"][0]
+    assert any(obs[0] == point and "discount missing" in obs[2] for obs in trial["assertions"])
+
+
+def test_go_subtest_cannot_complete_another_parent_or_mask_a_failure(tmp_path):
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_discovery.py"
+    spec = importlib.util.spec_from_file_location("mutation_discovery", script)
+    assert spec and spec.loader
+    discovery = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(discovery)
+    stream = tmp_path / "events.json"
+    events = [("TestDiscount", "run"), ("TestDiscount/group/child", "run"),
+              ("TestDiscount/group/child", "fail"), ("TestDiscount/other", "run"),
+              ("TestDiscount/other", "pass"),
+              ("TestDiscount", "pass"), ("TestDiscountExtra/child", "run"), ("", "fail")]
+    stream.write_text("".join(json.dumps({"Test": name, "Action": action}) + "\n" for name, action in events))
+    evidence = discovery.go_evidence(stream, {GO_POINT: {}})
+    assert evidence["items"] == {GO_POINT: "failed"}
+    assert evidence["problems"] == [
+        ["TestDiscount", "pass", "subtest failed but parent did not"],
+        ["TestDiscountExtra/child", "run", "subtest outside selected observations"],
+    ]
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_shared_line_with_logging_subtest_is_ambiguous(tmp_path):
+    source = tmp_path / "price_test.go"
+    source.write_text(
+        'package price\nimport "testing"\nfunc TestDiscount(t *testing.T) {\n'
+        't.Run("assert", func(c *testing.T) { c.Error("bad") }); t.Run("log", func(c *testing.T) { c.Log("ok") })\n'
+        't.Run("clear", func(c *testing.T) { c.Error("clear") })\n'
+        't.Run("a", func(c *testing.T) { c.Error("bad") }); t.Run("b", func(c *testing.T) { helper(c) })\n'
+        'if false { t.Error("bad") }; t.Run("capture", func(c *testing.T) { t.Log("ok") })\n'
+        't.Run("named", checkNamed); t.Run("again", checkNamed)\n}\n'
+        'func helper(c *testing.T) { c.Helper(); c.Log("ok") }\n'
+        'func checkNamed(c *testing.T) { c.Error("named"); if false { c.Run("loop", checkNamed) } }\n'
+    )
+    request = tmp_path / "selection.json"
+    request.write_text(json.dumps({"Tests": [GO_POINT]}))
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_go_source.go"
+    result = subprocess.check_output(["go", "run", str(script), str(request)], cwd=tmp_path)
+    assert json.loads(result)["Assertions"][GO_POINT] == {"5": True, "11": True}
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_same_file_named_subtest_exercises_mutant(repo):
+    price_change(repo, "go")
+    (repo / "price_test.go").write_text(
+        'package price\nimport "testing"\n'
+        'func TestDiscount(t *testing.T) { t.Run("named", checkDiscount) }\n'
+        'func checkDiscount(c *testing.T) { if !Discount(10) { c.Fatal("discount missing") } }\n'
+    )
+    code, report = discover(repo, "go", GO_POINT)
+    assert code == 0 and outcomes(report) == ["detected"], report
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_callback_evidence_tracks_parent_receiver_aliases_and_helper_calls(tmp_path):
+    source = tmp_path / "price_test.go"
+    source.write_text("""package price
+import "testing"
+type SubT = testing.T
+func TestDiscount(t *testing.T) {
+    fail := func() { t.Helper(); t.Error("from closure") }
+    var logOnly = func() { t.Log("note") }
+    note := func() { t.Helper(); t.Log("note") }
+    changed := func() {}
+    changed = func() { t.Helper(); t.Error("replacement") }
+    cb := func(c *SubT) { c.Error("unused") }; cb = func(c *SubT) { c.Log("ok") }
+    t.Run("reassigned", cb)
+    stable := func(c *SubT) { c.Error("stable") } // witness
+    t.Run("stable", stable)
+    t.Run("group", func(c *SubT) {
+        t.Error("parent") // witness
+        t.Run("sibling", func(s *SubT) {
+            s.
+                Error("split") // witness
+        })
+        if false { c.Error("never") }; fail()
+        if false { c.Error("unused") }; note()
+        if false { c.Error("stale") }; changed()
+        if false { c.Error("direct") }; logOnly() // witness
+    })
+    t.Run("one", func(c *testing.T) { c.Error("bad") }); t.Run("two", func(c *SubT) { c.Log("ok") })
+}
+""")
+    request = tmp_path / "selection.json"
+    request.write_text(json.dumps({"Tests": [GO_POINT]}))
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_go_source.go"
+    result = subprocess.check_output(["go", "run", str(script), str(request)], cwd=tmp_path)
+    expected = {str(i): True for i, line in enumerate(source.read_text().splitlines(), 1) if "// witness" in line}
+    assert json.loads(result)["Assertions"][GO_POINT] == expected

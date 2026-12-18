@@ -388,5 +388,8 @@ def go_evidence(stream, locations):
                         assertions.append([selector, int(line), msg[:512]])
     if not completed or running or items.keys() != locations.keys():
         problems.append(["go test", "selection", "selected package or test did not finish"])
+    # Keep contradictory or incomplete streams inconclusive, but never let a
+    # passing parent or sibling erase a failure observed under that selector.
+    items.update(dict.fromkeys(failed_children, "failed"))
     return {"items": items, "assertions": assertions, "problems": problems,
             "test_files": sorted({sel.split("::")[0] for sel in locations})}

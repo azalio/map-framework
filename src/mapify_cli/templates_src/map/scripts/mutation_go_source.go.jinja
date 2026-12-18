@@ -104,15 +104,149 @@ func isTestingTFunc(fn *ast.FuncDecl, file *ast.File) bool {
 	return ok
 }
 
+// A Go test log identifies only a source line. Count possible output sites
+// across the entire selected test, even when a sibling has no assertions.
+type testEvidence struct {
+	lines         map[int]bool
+	outputs       map[int]int
+	visited       map[*ast.BlockStmt]bool
+	testingParams map[*ast.Object]bool
+	reassigned    map[*ast.Object]bool
+}
+
 func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bool {
-	lines := map[int]bool{}
-	paramIdent, ok := testingParamIdent(fn, file)
-	if !ok {
-		return lines
+	evidence := testEvidence{
+		lines: map[int]bool{}, outputs: map[int]int{},
+		visited: map[*ast.BlockStmt]bool{}, testingParams: map[*ast.Object]bool{},
+		reassigned: map[*ast.Object]bool{},
 	}
-	logCalls := map[int]int{}
+	if isTestingTFunc(fn, file) {
+		evidence.inspectBody(fn, fs)
+	}
+	for line := range evidence.lines {
+		if evidence.outputs[line] != 1 {
+			delete(evidence.lines, line)
+		}
+	}
+	return evidence.lines
+}
+
+// Recognize local function literals bound by := or var in the same file.
+func (e *testEvidence) callbackExpr(arg ast.Expr) ast.Expr {
+	expr := unwrapParen(arg)
+	if name, ok := expr.(*ast.Ident); ok && name.Obj != nil {
+		// A mutable binding does not establish which function ran.
+		if e.reassigned[name.Obj] {
+			return nil
+		}
+		switch decl := name.Obj.Decl.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range decl.Lhs {
+				if i >= len(decl.Rhs) {
+					continue
+				}
+				if id, ok := lhs.(*ast.Ident); ok && id.Obj == name.Obj {
+					return unwrapParen(decl.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range decl.Names {
+				if id.Obj == name.Obj && i < len(decl.Values) {
+					return unwrapParen(decl.Values[i])
+				}
+			}
+		}
+	}
+	return expr
+}
+
+// Resolve only literal callbacks and functions declared in this parsed file.
+// Named callbacks in another file have a different source location.
+func (e *testEvidence) runCallback(arg ast.Expr) *ast.FuncDecl {
+	switch child := e.callbackExpr(arg).(type) {
+	case *ast.FuncLit:
+		return &ast.FuncDecl{Type: child.Type, Body: child.Body}
+	case *ast.Ident:
+		if child.Obj != nil {
+			fn, _ := child.Obj.Decl.(*ast.FuncDecl)
+			return fn
+		}
+	}
+	return nil
+}
+
+// A locally bound helper can use the enclosing test's receiver without
+// passing it at the call site. A failure from that helper is not direct.
+func (e *testEvidence) closureMayReport(call *ast.CallExpr) bool {
+	expr := e.callbackExpr(call.Fun)
+	if expr == nil {
+		return true
+	}
+	fn, ok := expr.(*ast.FuncLit)
+	if !ok {
+		return false
+	}
+	fails, logs, helper := false, false, false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return !fails
+		}
+		if recv, ok := unwrapParen(sel.X).(*ast.Ident); ok && e.testingParams[recv.Obj] {
+			switch sel.Sel.Name {
+			case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
+				fails = true
+			case "Log", "Logf", "Skip", "Skipf":
+				logs = true
+			case "Helper":
+				helper = true
+			}
+		}
+		return !fails
+	})
+	return fails || (helper && logs)
+}
+
+func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
+	if fn.Body == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || e.visited[fn.Body] {
+		return
+	}
+	// A repeated or recursive callback has the same physical output sites.
+	e.visited[fn.Body] = true
+	// The root signature was checked above. For Run, the Go compiler
+	// requires func(*testing.T), including aliases and unnamed parameters.
+	names := fn.Type.Params.List[0].Names
+	if len(names) == 1 && names[0].Obj != nil {
+		e.testingParams[names[0].Obj] = true
+	}
+	// Obj.Decl points at the initializer even when a later assignment
+	// changes the callback. Collect writes before following any callbacks.
+	markWrite := func(expr ast.Expr, decl ast.Node) {
+		if id, ok := unwrapParen(expr).(*ast.Ident); ok && id.Obj != nil && id.Obj.Decl != decl {
+			e.reassigned[id.Obj] = true
+		}
+	}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range v.Lhs {
+				markWrite(lhs, v)
+			}
+		case *ast.RangeStmt:
+			if v.Tok == token.ASSIGN {
+				markWrite(v.Key, v)
+				markWrite(v.Value, v)
+			}
+		case *ast.UnaryExpr:
+			if v.Op == token.AND {
+				markWrite(v.X, v)
+			}
+		}
+		return true
+	})
 	receivers := map[*ast.Ident]bool{}
-	subtests := map[int]bool{}
+	direct := map[*ast.CallExpr]bool{}
+	children := map[*ast.BlockStmt]bool{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if _, closure := n.(*ast.FuncLit); closure {
 			return false
@@ -121,63 +255,62 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		if !ok {
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
+		sel, ok := unwrapParen(call.Fun).(*ast.SelectorExpr)
 		if !ok {
 			return true
 		}
-		recv, ok := sel.X.(*ast.Ident)
-		if !ok || recv.Obj != paramIdent.Obj {
+		recv, ok := unwrapParen(sel.X).(*ast.Ident)
+		if !ok || !e.testingParams[recv.Obj] {
 			return true
 		}
 		receivers[recv] = true
-		line := fs.PositionFor(sel.Pos(), false).Line
+		direct[call] = true
+		line := fs.PositionFor(sel.Sel.Pos(), false).Line
 		switch sel.Sel.Name {
 		case "Run":
 			if len(call.Args) == 2 {
-				if child, ok := unwrapParen(call.Args[1]).(*ast.FuncLit); ok {
-					callback := &ast.FuncDecl{Type: child.Type, Body: child.Body}
-					for line := range inspectTest(callback, file, fs) {
-						subtests[line] = true
-					}
+				if child := e.runCallback(call.Args[1]); child != nil {
+					children[child.Body] = true
+					e.inspectBody(child, fs)
 				}
 			}
 		case "Error", "Errorf", "Fatal", "Fatalf":
-			lines[line] = true
-			logCalls[line]++
-		case "Log", "Logf", "Fail", "FailNow", "Skip", "Skipf":
-			logCalls[line]++
+			// Both a callback and its captured parent map to this selector.
+			e.lines[line] = true
+			e.outputs[line]++
+		case "Log", "Logf", "Fail", "FailNow", "Skip", "Skipf", "SkipNow":
+			e.outputs[line]++
 		}
 		return true
 	})
-	// A helper can report its caller's line. Once the test passes or captures
-	// t, a line shared with another call no longer identifies the error method.
+	// A helper can report its caller's line. Keep each receiver's escape
+	// analysis local but propagate ambiguous lines to all sibling callbacks.
 	escapes := false
-	calls := map[int]int{}
+	var calls []*ast.CallExpr
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch v := n.(type) {
+		case *ast.FuncLit:
+			return !children[v.Body]
 		case *ast.Ident:
-			if v.Obj == paramIdent.Obj && !receivers[v] {
+			if e.testingParams[v.Obj] && !receivers[v] {
 				escapes = true
 			}
 		case *ast.CallExpr:
-			first, last := fs.PositionFor(v.Pos(), false).Line, fs.PositionFor(v.End(), false).Line
-			for line := first; line <= last; line++ {
-				if lines[line] {
-					calls[line]++
-				}
+			if !direct[v] {
+				calls = append(calls, v)
 			}
 		}
 		return true
 	})
-	for line := range lines {
-		if logCalls[line] != 1 || (escapes && calls[line] != 1) {
-			delete(lines, line)
+	for _, call := range calls {
+		if !escapes && !e.closureMayReport(call) {
+			continue
+		}
+		first, last := fs.PositionFor(call.Pos(), false).Line, fs.PositionFor(call.End(), false).Line
+		for line := first; line <= last; line++ {
+			e.outputs[line]++
 		}
 	}
-	for line := range subtests {
-		lines[line] = true
-	}
-	return lines
 }
 
 func inspect(req request) (inspection, error) {
