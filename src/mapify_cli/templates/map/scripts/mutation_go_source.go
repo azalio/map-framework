@@ -105,12 +105,25 @@ func isTestingTFunc(fn *ast.FuncDecl, file *ast.File) bool {
 }
 
 func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bool {
+	logCalls := map[int]int{}
+	lines := inspectTestBody(fn, file, fs, logCalls)
+	// Logs in any sibling callback can share an assertion's physical line.
+	for line := range lines {
+		if logCalls[line] != 1 {
+			delete(lines, line)
+		}
+	}
+	return lines
+}
+
+func inspectTestBody(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet, logCalls map[int]int) map[int]bool {
 	lines := map[int]bool{}
 	paramIdent, ok := testingParamIdent(fn, file)
 	if !ok {
 		return lines
 	}
-	logCalls := map[int]int{}
+	children := map[int]bool{}
+	runs := map[ast.Node]bool{}
 	receivers := map[*ast.Ident]bool{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if _, closure := n.(*ast.FuncLit); closure {
@@ -135,11 +148,11 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 			// Inspect only a direct t.Run callback with its own *testing.T.
 			// Keep arbitrary closures and shadowed receivers out of the evidence.
 			if len(call.Args) == 2 {
-				if child, ok := call.Args[1].(*ast.FuncLit); ok {
+				if child, ok := unwrapParen(call.Args[1]).(*ast.FuncLit); ok {
+					runs[call], runs[child] = true, true
 					callback := &ast.FuncDecl{Type: child.Type, Body: child.Body}
-					for n := range inspectTest(callback, file, fs) {
-						lines[n] = true
-						logCalls[n]++
+					for n := range inspectTestBody(callback, file, fs, logCalls) {
+						children[n] = true
 					}
 				}
 			}
@@ -157,14 +170,22 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 	calls := map[int]int{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch v := n.(type) {
+		case *ast.FuncLit:
+			// A subtest checks its own helpers and receiver escapes.
+			return !runs[v]
 		case *ast.Ident:
 			if v.Obj == paramIdent.Obj && !receivers[v] {
 				escapes = true
 			}
 		case *ast.CallExpr:
+			// The Run wrapper spans the callback, but cannot itself emit
+			// assertion evidence on each line of the callback.
+			if runs[v] {
+				return true
+			}
 			first, last := fs.PositionFor(v.Pos(), false).Line, fs.PositionFor(v.End(), false).Line
 			for line := first; line <= last; line++ {
-				if lines[line] {
+				if lines[line] || children[line] {
 					calls[line]++
 				}
 			}
@@ -172,8 +193,14 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		return true
 	})
 	for line := range lines {
-		if logCalls[line] != 1 || (escapes && calls[line] != 1) {
+		if escapes && calls[line] != 1 {
 			delete(lines, line)
+		}
+	}
+	// Validate helpers in each callback independently of parent escapes.
+	for line := range children {
+		if !escapes || calls[line] == 0 {
+			lines[line] = true
 		}
 	}
 	return lines

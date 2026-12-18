@@ -180,13 +180,14 @@ def test_go_nested_subtests_report_assertions_on_selected_parent(repo, tmp_path_
     price_change(repo, "go")
     proof, point = price_test(repo, "go", tmp_path_factory.mktemp("observed") / "trials")
     proof.write_text(proof.read_text().replace('  if !Discount(11) { t.Fatalf("discount missing") }', """
-    t.Run("group", func(t *testing.T) {
+    setup(t)
+    t.Run("group", (func(t *testing.T) {
         t.Run("exact", func(child *testing.T) {
             if !Discount(10) { child.Fatalf("discount missing") }
         })
-    })
+    }))
     t.Run("sibling", func(t *testing.T) {})
-"""))
+""") + "func setup(t *testing.T) { t.Helper() }\n")
     code, report = discover(repo, "go", point)
     assert code == 0 and outcomes(report) == ["detected"], report
     trial = report["mutations"][0]["runs"][0]
@@ -209,3 +210,18 @@ def test_go_subtest_cannot_complete_another_parent_or_mask_a_failure(tmp_path):
     evidence = discovery.go_evidence(stream, {GO_POINT: {}})
     assert evidence["items"] == {GO_POINT: "failed"}
     assert evidence["problems"] == [["TestDiscountExtra/child", "run", "subtest outside selected observations"]]
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_shared_line_with_logging_subtest_is_ambiguous(tmp_path):
+    source = tmp_path / "price_test.go"
+    source.write_text(
+        'package price\nimport "testing"\nfunc TestDiscount(t *testing.T) {\n'
+        't.Run("assert", func(c *testing.T) { c.Error("bad") }); t.Run("log", func(c *testing.T) { c.Log("ok") })\n'
+        't.Run("clear", func(c *testing.T) { c.Error("clear") })\n}\n'
+    )
+    request = tmp_path / "selection.json"
+    request.write_text(json.dumps({"Tests": [GO_POINT]}))
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_go_source.go"
+    result = subprocess.check_output(["go", "run", str(script), str(request)], cwd=tmp_path)
+    assert json.loads(result)["Assertions"][GO_POINT] == {"5": True}
