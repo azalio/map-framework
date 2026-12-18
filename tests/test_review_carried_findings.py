@@ -308,17 +308,25 @@ def test_vc5_a_re_reported_finding_keeps_its_identity_from_the_inline_section():
     assert runner._review_finding_key(report_incomplete) == runner._review_finding_key(incomplete)
 
 
-def test_vc6_a_blind_co_reporter_cannot_fetch_evidence_authored_by_others(carried_shards):
-    _, ledger_row, _rows = carried_shards
-    shard = ledger_row["shards"][0]
+def test_vc6_a_blind_co_reporter_cannot_fetch_evidence_authored_by_others(repo, monkeypatch):
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", shard_budget(300_000))
+    write_changes()
+    write_many(6)
+    seed_carried()
     directory = Path(".map/feature")
     ledger = runner._read_review_ledger(directory)
     merged = {"id": "RVF-900", "status": "active", "severity": "important", "source_agent": "adversarial",
               "reported_by": ["acceptance", "blind"], "originating_reviewer": "acceptance",
-              "claim": "merged", "affected_files": [shard["files"][0]],
+              "claim": "merged", "affected_files": [FILES[0]],
               "evidence": [{"source": "spec", "quote": "SPEC-ONLY-EVIDENCE"}]}
     ledger["findings_registry"] = [*ledger["findings_registry"], merged]
     runner._write_json_file(directory / "review-verdict-ledger.json", ledger)
+    admitted = runner.begin_review_run(branch="feature", provider="claude", arguments="--adversarial",
+                                      round_id="carry", base_ref="main")
+    assert admitted["status"] == "success"
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    shards = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]["shards"]
+    shard = next(item for item in shards if FILES[0] in item["files"])
     built = build_shard(shard["id"])
     with pytest.raises(AssertionError):
         fetch_review_resource(runner, built["prompts"]["blind"], "blind", "finding:RVF-900", branch="feature")
@@ -388,3 +396,25 @@ def test_vc8_the_estimate_covers_the_published_view_of_a_one_megabyte_resource(s
     published = len(view.encode())
     assert shape == "json" or published > len(raw), "the diff view must add headers for this test to mean anything"
     assert len(raw) + runner._review_view_overhead(len(raw)) >= published, (len(raw), published)
+
+
+def test_pending_round_reuses_admitted_findings_after_ledger_updates(repo):
+    write_changes("a.py", "b.py")
+    rows = seed_carried(3, files=["a.py"])
+    directory = Path(".map/feature")
+    admitted = runner.begin_review_run(branch="feature", provider="codex", round_id="pending", base_ref="main")
+    assert admitted["status"] == "success"
+    before = runner._scoped_review_diff("feature", None)
+    ledger = runner._read_review_ledger(directory)
+    ledger["findings_registry"][0]["status"] = "tombstoned"
+    ledger["findings_registry"].append({**rows[1], "id": "RVF-123"})
+    runner._write_json_file(directory / "review-verdict-ledger.json", ledger)
+    after = runner._scoped_review_diff("feature", None)
+    assert after == before
+    assert after[1]["unresolved_findings"] == rows
+    row = ledger["convergence"]["rounds"][-1]
+    meta, _ = runner._review_lazy_finding_resource(directory, row, {}, "maintainer", "finding:RVF-000")
+    assert json.loads(runner._review_context_read(directory, meta)) == rows[0]
+    assert runner.abandon_review_round("pending", "new snapshot", branch="feature")["status"] == "success"
+    assert runner.begin_review_run(branch="feature", provider="codex", round_id="next", base_ref="main")["status"] == "success"
+    assert runner._scoped_review_diff("feature", None)[1]["unresolved_findings"] == ledger["findings_registry"][1:]

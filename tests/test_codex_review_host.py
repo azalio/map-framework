@@ -1226,7 +1226,8 @@ def test_pending_candidate_recheck_recaptures_all_clear_readers(repo, monkeypatc
             payload = json.loads(super().turn(message))
             payload["discarded_candidates"] = [candidate] if not self.rechecking and self.role in {"monitor", "blind"} else []
             if self.role == "monitor":
-                payload["issues"] = [issue] if self.rechecking else []
+                payload["issues"] = [issue] if self.rechecking else [
+                    {**issue, "bug_class": "different", "cause": "another issue recorded before recheck"}]
             else:
                 payload.update(all_clear=not self.rechecking, findings=[issue] if self.rechecking else [],
                                checks_performed=["source and baseline"], reviewer=self.role)

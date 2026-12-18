@@ -479,6 +479,23 @@ Frozen base SHA: {BASE_SHA}
 [% if PROVIDER == "claude" %]`--tdd` inserts TEST_WRITER and TEST_FAIL_GATE before ACTOR. Tests must fail for the right reason before implementation starts. For clean-session TDD handoff, prefer `<% cmd %>map-tdd ST-001` then `<% cmd %>map-task ST-001`.
 [% else %]On a repeated concrete rejection, follow the Monitor retry instructions in `SKILL.md`. A clean retry tests the assumption against the current contract and quarantine. For example, a moved target ref can leave the diff and policy unchanged or change them. Compare those inputs before deciding whether the review remains reusable. Follow the orchestrator's retry limit and circuit-breaker response.
 [% endif %]
+## Impact review
+
+After the last Monitor or wave, read `get_next_step`. For each pending review pass
+the complete returned `impact` object, commit diffs and blueprint to the indicated
+independent reader. Keep the delivery read-only. The parent saves the returned JSON
+verbatim in the branch directory and submits it with the commands below.
+
+1. For `PREDICTOR`, dispatch `predictor` to check external callers, status and
+   reason consumers, public contracts, CRDs, RBAC and charts. Include the snapshot
+   in its JSON. Run `python3 .map/scripts/map_orchestrator.py record_impact_verdict PREDICTOR --branch "$BRANCH" --verdict-file ".map/$BRANCH/predictor.json"`.
+2. For `FINAL_VERIFICATION`, run the proof commands below and dispatch Step 3's
+   `final-verifier` once. Require evidence for each junction, including unchanged
+   readers. For a supplied impact snapshot run `python3 .map/scripts/map_orchestrator.py record_impact_verdict FINAL_VERIFICATION --branch "$BRANCH" --verdict-file ".map/$BRANCH/final_verification.json"` before `mark_workflow_complete`.
+3. On `reopened`, read review_feedback.md and repeat Actor and Monitor for the
+   selected subtask. On stale input fetch the new step and review again. Never
+   treat an error, missing agent or a blocked change as success.
+
 ## Acceptance proof completion (MANDATORY)
 
 For single, batch and wave execution, freeze owned AC proofs after independent TEST_WRITER/RED and before Actor. Use the exact spec IDs and the contract/revision protocol in `../map-plan/plan-reference.md#runner-witnessed-acceptance-proofs`. Never silently re-freeze Actor edits. `implementation_complete` is not accepted completion: when the orchestrator returns `FINAL_VERIFICATION`, finish intended code changes/commit, run `run_acceptance_proofs`, consume `evaluate_acceptance`, generate `write_verification_summary`, then call `mark_workflow_complete`. Existing gates still apply. Do not skip the proof attempt just because explicit completion can allow warn-first `unproven`; list those ACs honestly. Failed/stale or integrity/unresolved-execution errors block; new commits/local changes require fresh proofs.

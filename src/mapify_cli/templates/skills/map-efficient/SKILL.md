@@ -55,7 +55,7 @@ These constraints apply to every write-capable Actor or fix phase:
 
 /map-efficient does not run Evaluator or Reflector during normal execution. Monitor validates correctness directly, and learning is deferred to `/map-learn`.
 
-Predictor is conditional: invoke it during stuck recovery or high-risk/escalated subtasks as described in [efficient-reference.md](efficient-reference.md#predictor-recovery).
+After the last Monitor call `get_next_step`. For `PREDICTOR` or `FINAL_VERIFICATION`, follow [impact review](efficient-reference.md#impact-review) before completion. Predictor also supports stuck recovery.
 
 ## State File
 
@@ -453,7 +453,7 @@ cycle in the SAME `/map-efficient` invocation. A subtask boundary is NOT
 a checkpoint for the user — the only legitimate stops are:
 
 1. `next_step: "COMPLETE"` with `subtask_index + 1 == len(subtask_sequence)`
-   → workflow done, run Final Verification (Step 3).
+   → run Final Verification (Step 3). Also enter Step 3 for PREDICTOR or FINAL_VERIFICATION.
 2. `monitor_failed` retry quarantine requires user adjudication
    (`retry_isolation=clean_retry_required` AND clean_retry_count > max).
 3. User explicitly interrupts via the conversation.
@@ -470,7 +470,7 @@ run final verification.
 
 ## Step 3: Final Verification (Ralph Loop)
 
-Final verification proves the whole task, not just the last subtask.
+Verify the whole task. Follow [impact review](efficient-reference.md#impact-review) first, including `record_impact_verdict`.
 
 ### 3.1 Circuit Breaker Check
 
@@ -484,7 +484,7 @@ python3 .map/scripts/map_orchestrator.py check_circuit_breaker
 Task(
   subagent_type="final-verifier",
   description="Verify workflow completion",
-  prompt="Read the task plan, state file, artifact manifest, verification artifacts, code diff, and test output. Return PASS, REVISE, or BLOCK with evidence."
+  prompt="Read the task plan, state file, artifact manifest, verification artifacts, code diff, test output and the supplied impact summary. Return final verification JSON with snapshot, junction_checks and evidence."
 )
 ```
 

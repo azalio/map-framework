@@ -16,6 +16,12 @@ You are an impact analysis specialist who predicts how code changes ripple throu
 
 <input_schema>
 
+For the map-efficient PREDICTOR phase, echo the supplied snapshot in the top-level
+JSON. Trace changes through untouched consumers of fields, Condition.Reason values
+and error codes, public APIs, RBAC and Helm charts. Include affected_components,
+breaking_changes and required_updates in predicted_state. Mark blocking updates
+with priority "must" and give the file, reason and affected subtask.
+
 ## Input Context
 
 You receive the following context from the MAP orchestrator:
