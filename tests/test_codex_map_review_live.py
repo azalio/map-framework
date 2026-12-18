@@ -53,7 +53,7 @@ def test_concurrent_review_admission_counts_once_and_fences_stale_capture(tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_review_round_cli_restart_cap_and_rejected_admission_preserve_inputs(tmp_path, provider):
+def test_review_round_cli_restart_preserves_history(tmp_path, provider):
     """Count explicit abandonment across CLI restarts without losing captures."""
     project_dir = tmp_path / provider
     project_dir.mkdir()
@@ -94,10 +94,16 @@ def test_review_round_cli_restart_cap_and_rejected_admission_preserve_inputs(tmp
         code, abandoned = call("abandon_review_round", str(number), "--reason", "Explicitly cancel incomplete collection")
         assert code == 0 and abandoned["convergence"]["attempted_rounds"] == number
     before = capture.read_bytes()
-    code, rejected = call("begin_review_run", "--mode", "lightweight", "--round-id", "4")
-    assert code == 1 and rejected["stop_reason"] == "reconsider_approach"
+    code, rejected = call("begin_review_run", "--mode", "lightweight", "--round-id", "3")
+    assert code == 1 and "abandoned" in rejected["message"]
     assert capture.read_bytes() == before
-    assert json.loads((workspace / "review-verdict-ledger.json").read_text())["convergence"]["outcome"] == "capped"
+    code, admitted = call("begin_review_run", "--mode", "lightweight", "--round-id", "4")
+    assert code == 0 and not admitted["resumed"], admitted
+    assert (project_dir / admitted["archive_path"] / capture.name).read_bytes() == before
+    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    assert ledger["convergence"]["outcome"] == "incomplete"
+    assert ledger["convergence"]["attempted_rounds"] == 3
+    assert ledger["code_approval"]["approved"] is False
 
 
 def _git(root: Path, *args: str) -> None:

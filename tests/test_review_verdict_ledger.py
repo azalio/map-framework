@@ -2144,21 +2144,21 @@ def test_publication_suppresses_only_acknowledged_unchanged_revision(branch_work
     assert len(runner.review_publication(destination="github:pr/1")["publishable"]) == 2
 
 
-def test_explicit_rereview_resolution_allows_third_round_pass(review_git_workspace):
-    """Count earlier abandoned attempts when a verified third round passes."""
+def test_explicit_rereview_resolution_allows_later_pass(review_git_workspace):
+    """Count earlier abandoned attempts when a verified fifth round passes."""
     branch_workspace = review_git_workspace
     runner = cast(Any, map_step_runner)
-    for number in (1, 2):
+    for number in range(1, 5):
         runner.begin_review_run(scheduled_reviewers=["monitor"], round_id=str(number))
         _publish_report(branch_workspace, "monitor", _monitor_with_critical())
         runner.write_review_verdict_ledger(current_run=True)
         assert runner.abandon_review_round(str(number), reason="Continue findings review in a new attempt")["status"] == "success"
-    admission = _admit_receipt_review(runner, round_id="3")
-    _capture_monitor_resolution(runner, admission, "3", evidence="Reproducer now passes on corrected rollback path")
+    admission = _admit_receipt_review(runner, round_id="5")
+    _capture_monitor_resolution(runner, admission, "5", evidence="Reproducer now passes on corrected rollback path")
     result = runner.write_review_verdict_ledger(current_run=True)
     assert result.get("findings_verdict", result["computed_verdict"]) == "PROCEED"
     assert result["convergence"]["outcome"] == "passed"
-    assert result["convergence"]["rounds_to_pass"] == 3
+    assert result["convergence"]["rounds_to_pass"] == 5
     assert result["convergence"]["duration_seconds"] >= 0
 
 
@@ -2231,14 +2231,14 @@ def test_reviewer_schemas_expose_checked_finding_and_resolution_fields():
     assert set(runner.REVIEW_FINDING_EVIDENCE_SCHEMA).issubset(predictor)
 
 
-def test_review_round_retry_and_cap_are_durable(review_git_workspace):
-    """Seal complete unsuccessful rounds once and enforce the three-attempt cap."""
+def test_review_round_retries_keep_blocking_findings(review_git_workspace):
+    """Count retries once and keep unresolved findings blocking across rounds."""
     branch_workspace = review_git_workspace
     runner = cast(Any, map_step_runner)
-    for number in range(1, 4):
+    for number in range(1, 6):
         round_id = f"iteration-{number}"
         admitted = _admit_receipt_review(runner, round_id=round_id)
-        assert admitted["status"] == "success"
+        assert admitted["status"] == "success", admitted
         capture = branch_workspace / "review-agent-monitor.json"
         _capture_complete_monitor(runner, admitted, round_id)
         assert _admit_receipt_review(runner, round_id=round_id)["resumed"]
@@ -2246,14 +2246,12 @@ def test_review_round_retry_and_cap_are_durable(review_git_workspace):
         result = runner.write_review_verdict_ledger(current_run=True)
         assert result["convergence"]["completed_rounds"] == number
         assert runner.write_review_verdict_ledger(current_run=True)["convergence"] == result["convergence"]
-    before = {p.name: p.read_bytes() for p in branch_workspace.glob("review-*.json")}
-    rejected = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="iteration-4")
-    assert rejected["status"] == "error"
-    assert rejected["stop_reason"] == "reconsider_approach"
-    assert {p.name: p.read_bytes() for p in branch_workspace.glob("review-*.json")} == before
+        assert result["convergence"]["attempted_rounds"] == number
+        assert result["convergence"]["stop_reason"] == "findings_or_incomplete"
+        assert result["code_approval"]["approved"] is False
     ledger = json.loads((branch_workspace / "review-verdict-ledger.json").read_text())
     assert ledger["computed_verdict"] == "BLOCK"
-    assert ledger["convergence"]["outcome"] == "capped"
+    assert ledger["convergence"]["outcome"] == "incomplete"
     assert ledger["convergence"]["rounds_to_pass"] is None
 
 
@@ -3247,8 +3245,8 @@ def test_explicit_abandonment_recovers_changed_target_without_reset(review_git_w
     assert runner.abandon_review_round("recovery", reason="cannot abandon completed")["status"] == "error"
 
 
-def test_abandon_cli_preserves_three_attempt_cap_across_processes(review_git_workspace):
-    """Combine completed and abandoned attempts in the durable CLI cap."""
+def test_abandon_cli_preserves_attempts_across_processes(review_git_workspace):
+    """Keep completed and abandoned rounds when the next CLI process starts a review."""
     workspace = review_git_workspace
     runner = cast(Any, map_step_runner)
     for round_id in ("1", "2"):
@@ -3264,14 +3262,18 @@ def test_abandon_cli_preserves_three_attempt_cap_across_processes(review_git_wor
     Path("untracked.py").write_text("VALUE = 3\n")
     proc, result = _review_cli("abandon_review_round", "3", "--reason", "Changed target; explicit operator cancellation")
     assert proc.returncode == 0, result
-    assert result["convergence"]["outcome"] == "capped"
+    assert result["convergence"]["outcome"] == "incomplete"
     path = workspace / "review-verdict-ledger.json"
-    snapshot = path.read_bytes()
+    before = json.loads(path.read_text())
     proc, result = _review_cli("begin_review_run", "--mode", "lightweight", "--round-id", "4")
-    assert proc.returncode == 1
-    assert result["stop_reason"] == "reconsider_approach"
-    assert path.read_bytes() == snapshot
-    assert json.loads(snapshot)["convergence"]["rounds_to_pass"] is None
+    assert proc.returncode == 0, result
+    after = json.loads(path.read_text())
+    assert after["findings_registry"] == before["findings_registry"]
+    assert after["convergence"]["attempted_rounds"] == 3
+    assert after["convergence"]["completed_rounds"] == 2
+    assert after["convergence"]["rounds_to_pass"] is None
+    assert after["convergence"]["stop_reason"] == "review_pending"
+    assert after["convergence"]["rounds"][-1]["round_id"] == "4"
 
 
 @pytest.mark.parametrize("adversarial", [False, True])

@@ -1191,29 +1191,25 @@ Current delta captured:
   including missing files, so new rounds do not inherit previous reviewers.
   Each ledger write updates the `review_verdict_ledger` manifest stage.
 
-- Bounded review convergence (#521, PR 1a): the same ledger owns durable
-  review/fix round identities, completion history, unresolved findings,
-  publication history, timestamps and stop reason. Reviewer/tool retries and
-  comparison orderings belong to one round. Admission and finalization serialize
-  canonical mutations; repeated submissions do not consume another iteration.
-  Three unsuccessful attempts (rounds that reached a computed non-PROCEED verdict:
-  completed, or abandoned after a verdict; a round abandoned with no verdict is
-  `abandoned_without_verdict` and spends none) stop automatic admission for reconsideration, never approval.
-  `abandon_review_round` records a terminal audit event without reusable coverage;
-  retries preserve the budget and findings, and stale captures/finalizers fail.
-  Legacy direct writes are rejected once bounded admission is active.
-  `attempted_rounds` counts completed and abandoned rounds; `completed_rounds`
-  excludes abandonment. Missing reviewers, scope gaps, denied access, unverified
-  capabilities and missing check evidence leave collection pending: no completion
-  timestamp, sealed submission digest or reusable coverage is recorded. Captures
-  and required checks may be retried under the same admission. Strict security
-  findings block approval separately from receipt completeness; a fully collected
-  unsuccessful security review is terminal and consumes an attempt. The workflow
-  restores the pending admission mode via `--resume-admitted-mode`, retaining
-  exact binding checks for all other inputs;
-  success alone records rounds-to-pass, including consumed abandoned attempts. Corrupt convergence state cannot reset
-  the budget. The JSON ledger is authoritative; Markdown and manifest entries
-  are derived artifacts, not independent counters.
+- Review rounds (#521, PR 1a). The ledger stores each round ID, completion
+  history, unresolved findings, publication history, timestamps and stop reason.
+  Admission and finalization serialize writes. Reviewer retries, repeated
+  submissions and comparison orderings stay in the same round.
+  `completed_rounds` counts completed rounds. `attempted_rounds` also counts
+  rounds abandoned after a verdict. Neither counter limits admission.
+  A new round replaces a legacy `capped` outcome with `incomplete` and the
+  stop reason `review_pending`. Only a passing review sets `rounds_to_pass`.
+  `abandon_review_round` preserves findings and records a terminal event
+  without reusable coverage. The runner rejects stale captures and finalizers,
+  corrupt convergence state and direct legacy writes after admission.
+  Missing reviewers, scope gaps, denied access, unverified capabilities and
+  missing check evidence leave collection pending. The runner records no
+  completion timestamp, sealed submission digest or reusable coverage.
+  The parent can retry captures and execution checks within the same round.
+  Strict security findings block approval even when collection is complete.
+  The workflow restores the pending mode via `--resume-admitted-mode` and
+  checks all other inputs against the original admission.
+  The JSON ledger is the source of truth for round counts.
   Publication identity separates the defect from its evidence/disposition
   revision. Acknowledging a delivered revision suppresses repeat presentation,
   not its registry row or verdict contribution; omitted unresolved findings

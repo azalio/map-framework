@@ -364,8 +364,7 @@ def _saved_review(branch: str, row: dict[str, Any], context_id: str, role: str, 
         if registered.get("runner_schema") == runner.REVIEW_CONTEXT_RUNNER_SCHEMA:
             raise HostError("Reviewer context changed; resume with the original preferences and admitted context")
         # Intent: the pending round was admitted by an older runner generation whose manifests differ by
-        # construction. Replace its reader with a fresh thread on the current context instead of forcing
-        # an abandon that would count against the three-round cap.
+        # construction. Start a fresh reader thread on the current context to preserve the pending round.
         old, old_id = {}, ""
     # A shard resumes from its own capture; the merged canonical capture exists only once every shard is done.
     witness = _capture_witness(row, key, shard)

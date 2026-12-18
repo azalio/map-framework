@@ -1,4 +1,4 @@
-"""Resolution identity, individual rejection and the verdict-gated attempt cap (#659)."""
+"""Resolution identity, individual rejection and attempt accounting (#659)."""
 
 import json
 from pathlib import Path
@@ -118,14 +118,26 @@ def test_vc3_stuck_ledger_from_issue_admits_a_new_round(review_git_workspace):
     assert after[2]["verdict"] == "ABANDONED"
 
 
-def test_vc3_block_verdicts_still_cap_the_budget(review_git_workspace):
+def test_legacy_capped_ledger_admits_next_round(review_git_workspace):
     for number in ("1", "2", "3"):
         admission = ledger_tests._admit_receipt_review(runner, round_id=number)
         envelope = {"issues": [_issue()], "receipt": _receipt(admission)}
         assert runner.capture_review_output("monitor", json.dumps(with_paraphrase(envelope)), number)["status"] == "success"
         assert runner.write_review_verdict_ledger(current_run=True)["status"] == "success"
-    capped = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="4")
-    assert capped["stop_reason"] == "reconsider_approach"
+    path = review_git_workspace / "review-verdict-ledger.json"
+    before = json.loads(path.read_text())
+    before["convergence"].update(outcome="capped", stop_reason="reconsider_approach")
+    path.write_text(json.dumps(before))
+    admitted = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="4")
+    assert admitted["status"] == "success", admitted
+    after = json.loads(path.read_text())
+    assert after["convergence"]["outcome"] == "incomplete"
+    assert after["convergence"]["stop_reason"] == "review_pending"
+    assert after["convergence"]["attempted_rounds"] == 3
+    assert [row["round_id"] for row in after["convergence"]["rounds"]] == ["1", "2", "3", "4"]
+    assert after["findings_registry"] == before["findings_registry"]
+    assert after["computed_verdict"] == "BLOCK"
+    assert runner.write_stage_gate("review", "ready")["status"] == "error"
 
 
 def _resolve_many(admission: dict, resolutions: list[dict], round_id: str = "second") -> dict:
@@ -147,17 +159,19 @@ def test_vc5_duplicate_resolutions_do_not_claim_a_closed_finding_stays_open(revi
     assert "stays open" not in markdown and "another resolution for this finding in this round was accepted" in markdown
 
 
-def test_vc1_input_error_rounds_still_consume_the_attempt_cap(review_git_workspace):
-    """A verdict written on the input-error path is a recorded verdict, so abandoning it spends an attempt."""
+def test_vc1_input_error_rounds_still_count(review_git_workspace):
+    """Count abandoned rounds when the ledger recorded an input error verdict."""
     del review_git_workspace
     for number in ("1", "2", "3"):
         assert ledger_tests._admit_receipt_review(runner, round_id=number)["status"] == "success"
         assert runner.capture_review_output("monitor", json.dumps(with_paraphrase({"issues": "not-a-list"})), number)["status"] == "success"
         written = runner.write_review_verdict_ledger(current_run=True)
         assert written["input_errors"], written
-        assert runner.abandon_review_round(number, reason="Continue findings review")["status"] == "success"
-    capped = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="4")
-    assert capped.get("stop_reason") == "reconsider_approach", capped
+        abandoned = runner.abandon_review_round(number, reason="Continue findings review")
+        assert abandoned["status"] == "success"
+        assert abandoned["convergence"]["attempted_rounds"] == int(number)
+    admitted = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="4")
+    assert admitted["status"] == "success", admitted
 
 
 def _adversarial_finding(mode: str) -> dict:

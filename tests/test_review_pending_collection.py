@@ -1,4 +1,4 @@
-"""Incomplete evidence stays resumable without consuming the bounded review budget."""
+"""Incomplete evidence stays resumable until the round ends."""
 
 import copy
 import json
@@ -27,7 +27,7 @@ def _record_computed_verdict(workspace: Path, round_id: str) -> None:
 @pytest.mark.parametrize("flags", ["", "--compare-orderings", "--adversarial", "--adversarial --compare-orderings"])
 @pytest.mark.parametrize("gap", ["scope", "denied", "check", "codex"])
 def test_pending_third_round_resumes_across_restart(review_git_workspace, flags, gap):
-    """Keep incomplete third attempts resumable and cap only terminal attempts."""
+    """Keep incomplete third attempts resumable and count only terminal attempts."""
     workspace = review_git_workspace
     profile = Path(".claude/agents/review-reader.md")
     profile.parent.mkdir(parents=True)
@@ -87,15 +87,15 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     if gap == "codex":
         assert after["completeness"]["status"] == "INCOMPLETE"
         assert after["convergence"]["attempted_rounds"] == 2
-        assert runner.abandon_review_round("3", reason="Capability remains unverified")["convergence"]["outcome"] == "capped"
+        assert runner.abandon_review_round("3", reason="Capability remains unverified")["convergence"]["outcome"] == "incomplete"
     else:
         assert after["completeness"]["status"] == "COMPLETE", after["completeness"]
         assert after["convergence"]["completed_rounds"] == 1
         assert after["convergence"]["attempted_rounds"] == 3
-        assert after["convergence"]["outcome"] == "capped"
+        assert after["convergence"]["outcome"] == "incomplete"
         assert runner.write_review_verdict_ledger(current_run=True)["convergence"] == after["convergence"]
         assert runner.capture_review_output("monitor", "{}", "3")["status"] == "error"
-    assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id="4")["stop_reason"] == "reconsider_approach"
+    assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id="4")["status"] == "success"
 
 
 @pytest.mark.parametrize("failed_first", [False, True])
