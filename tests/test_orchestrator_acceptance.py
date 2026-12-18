@@ -463,6 +463,9 @@ def test_impact_gate_binds_both_readers_to_the_completed_code(completion_workspa
     step = orchestrator("get_next_step")
     assert step["phase"] == "PREDICTOR" and not step["is_complete"]
     assert orchestrator("mark_workflow_complete")["status"] == "error"
+    before = state_path.read_bytes()
+    assert orchestrator("initialize", "replacement")["status"] == "error"
+    assert state_path.read_bytes() == before
     assert not json.loads(state_path.read_text())["predictor_called"]
     summary = step["impact"]
     uuid = next(item for item in summary["junctions"] if item["symbol"] == "UUID")
@@ -481,6 +484,9 @@ def test_impact_gate_binds_both_readers_to_the_completed_code(completion_workspa
     assert state["predictor_called"] and not state["predictor_skipped"] and state["final_verifier_executed"]
     assert orchestrator("peek_current_step")["is_complete"]
     Path("consumer.go").write_text("package main\n")
+    before = state_path.read_bytes()
+    assert orchestrator("initialize", "replacement")["status"] == "error"
+    assert state_path.read_bytes() == before
     assert orchestrator("get_next_step")["phase"] == "PREDICTOR"
     assert _verdict(directory, step, **verdict)["status"] == "error"
 

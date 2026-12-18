@@ -1692,8 +1692,10 @@ def _impact_gate(branch: str, state: StepState) -> dict:
                                       if sid in state.subtask_results}
     impact = build_subtask_impact(branch, current, tasks)
     required = impact["predictor_required"]
-    state.predictor_skipped = not required
-    state.predictor_skip_reason = "" if required else "Low risk: no contract changes or external callers detected"
+    state.predictor_skipped = not required and not state.predictor_called
+    state.predictor_skip_reason = (
+        "Low risk: no contract changes or external callers detected" if state.predictor_skipped else ""
+    )
     for phase in ("PREDICTOR", "FINAL_VERIFICATION"):
         if phase == "PREDICTOR" and not required:
             continue
@@ -2815,6 +2817,9 @@ def initialize_workflow(task: str, branch: str) -> dict:
     archived_prior = None
     prior = StepState.load_if_present(state_file)
     if prior is not None:
+        if prior.workflow_status in {"PREDICTOR", "FINAL_VERIFICATION"}:
+            return {"status": "error", "phase": prior.workflow_status,
+                    "message": "Finish the pending verification before initializing another workflow."}
         if not _is_workflow_complete(prior):
             return {
                 "status": "already_initialized",
@@ -2825,7 +2830,7 @@ def initialize_workflow(task: str, branch: str) -> dict:
         archive_result = archive_completed_workflow(branch)
         if archive_result.get("status") == "archived":
             archived_prior = archive_result.get("archive_file")
-        elif prior.approved_feature_contracts or archive_result.get("feature_checks"):
+        elif prior.approved_feature_contracts or archive_result.get("feature_checks") or archive_result.get("impact"):
             return archive_result
 
     # Create fresh state
