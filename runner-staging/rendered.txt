@@ -1,0 +1,20 @@
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [o for o in payload if isinstance(o, dict)] if isinstance(payload, list) else []
+
+
+def _review_reporters(finding: dict[str, Any]) -> list[str]:
+    reporters = finding.get("reported_by")
+    if isinstance(reporters, list):
+        return sorted({reviewer for reviewer in reporters if isinstance(reviewer, str) and reviewer})
+    return [str(finding.get("originating_reviewer") or finding.get("reviewer") or finding.get("source_agent") or "adversarial")]
+
+
+def _review_evidence(value: Any) -> list[dict[str, Any]]:
+    """Accept producer text and legacy object lists without splitting text into characters."""
+    if isinstance(value, str):
+        return [{"source": "evidence", "quote": value}] if value else []
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+

@@ -1,0 +1,20 @@
+        ext_gaps = ext_finding.get("contract_gaps")
+        if isinstance(ext_gaps, list) and ext_gaps:
+            _record_contract_incomplete(
+                ext_finding,
+                [str(g) for g in ext_gaps],
+                sev,
+                str(ext_finding.get("reviewer") or "role"),
+            )
+            continue
+        raw_source = str(ext_finding.get("source_agent") or "adversarial")
+        raw_source = _LEDGER_SOURCE_ALIASES.get(raw_source, raw_source)
+        findings_registry.append({
+            "id": _next_id(),
+            "source_agent": raw_source if raw_source in _LEDGER_SOURCE_AGENTS else "adversarial",
+            **_review_finding_metadata(ext_finding),
+            "category": _normalize_category(str(ext_finding.get("category") or "")),
+            "severity": sev,
+            "originating_reviewer": str(ext_finding.get("reviewer") or raw_source),
+            "reported_by": _review_reporters(ext_finding),
+            "claim": str(ext_finding.get("claim") or ext_finding.get("description") or ext_finding.get("failure_mode") or ""),
