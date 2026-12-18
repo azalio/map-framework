@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.1] - 2026-12-18
+
 ### Added
 
 - Codex `map-review` now reports progress in the terminal and saves it to `.map/<branch>/codex-review-progress.json`. Check `reason`, `cleanup`, `resumable` and `recovery` before restarting a timed-out review. (#813)
