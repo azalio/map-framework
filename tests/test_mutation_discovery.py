@@ -173,3 +173,39 @@ def test_missing_go_reports_unavailable_execution(repo, tmp_path_factory, monkey
     assert all(row["outcome"] in {"not_run", "inconclusive"} for row in report.get("mutations", [])), report
     diagnostic = json.dumps(report).lower()
     assert "go" in diagnostic and any(term in diagnostic for term in ("unavailable", "not found", "missing", "no such file")), report
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_nested_subtests_report_assertions_on_selected_parent(repo, tmp_path_factory):
+    price_change(repo, "go")
+    proof, point = price_test(repo, "go", tmp_path_factory.mktemp("observed") / "trials")
+    proof.write_text(proof.read_text().replace('  if !Discount(11) { t.Fatalf("discount missing") }', """
+    t.Run("group", func(t *testing.T) {
+        t.Run("exact", func(child *testing.T) {
+            if !Discount(10) { child.Fatalf("discount missing") }
+        })
+    })
+    t.Run("sibling", func(t *testing.T) {})
+"""))
+    code, report = discover(repo, "go", point)
+    assert code == 0 and outcomes(report) == ["detected"], report
+    trial = report["mutations"][0]["runs"][0]
+    assert any(obs[0] == point and "discount missing" in obs[2] for obs in trial["assertions"])
+
+
+def test_go_subtest_cannot_complete_another_parent_or_mask_a_failure(tmp_path):
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_discovery.py"
+    spec = importlib.util.spec_from_file_location("mutation_discovery", script)
+    assert spec and spec.loader
+    discovery = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(discovery)
+    stream = tmp_path / "events.json"
+    events = [("TestDiscount", "run"), ("TestDiscount/group/child", "run"),
+              ("TestDiscount/group/child", "fail"), ("TestDiscount/other", "pass"),
+              ("TestDiscount", "pass"), ("TestDiscountExtra/child", "run"), ("", "fail")]
+    stream.write_text("".join(json.dumps({"Test": name, "Action": action}) + "\n" for name, action in events))
+    evidence = discovery.go_evidence(stream, {GO_POINT: {}})
+    assert evidence["items"] == {GO_POINT: "failed"}
+    assert evidence["problems"] == [["TestDiscountExtra/child", "run", "subtest outside selected observations"]]

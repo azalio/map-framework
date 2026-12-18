@@ -343,6 +343,7 @@ def check_go_modules(tree, cwd, attempt, execute, env, seconds):
 def go_evidence(stream, locations):
     nodes = {sel.split("::")[1]: sel for sel in locations}
     items = {}
+    failed_parents = set()
     assertions = []
     problems = []
     completed = False
@@ -357,14 +358,19 @@ def go_evidence(stream, locations):
                 if action in ("pass", "fail"):
                     completed = True
                 continue
-            selector = nodes.get(name)
+            parent, nested, _ = name.partition("/")
+            selector = nodes.get(parent)
             if selector is None:
                 if action in ("run", "fail", "skip"):
                     problems.append([name, action, "subtest outside selected observations"])
                 continue
-            if action == "run":
+            # Only top-level events open and close a selected observation. A
+            # parallel child or a passing sibling cannot reset an earlier failure.
+            if nested and action == "fail":
+                failed_parents.add(selector)
+            if not nested and action == "run":
                 items[selector] = "running"
-            elif action in ("fail", "pass", "skip"):
+            elif not nested and action in ("fail", "pass", "skip"):
                 if items.get(selector) != "running":
                     problems.append([name, action, "missing test start"])
                 items[selector] = {"pass": "passed", "fail": "failed", "skip": "skipped"}[action]
@@ -374,7 +380,9 @@ def go_evidence(stream, locations):
                     where, line, msg = match.groups()
                     if where == Path(selector.split("::")[0]).name and line in locations[selector]:
                         assertions.append([selector, int(line), msg[:512]])
-    if not completed or items.keys() != locations.keys():
+    if not completed or items.keys() != locations.keys() or "running" in items.values():
         problems.append(["go test", "selection", "selected package or test did not finish"])
+    for selector in failed_parents:
+        items[selector] = "failed"
     return {"items": items, "assertions": assertions, "problems": problems,
             "test_files": sorted({sel.split("::")[0] for sel in locations})}

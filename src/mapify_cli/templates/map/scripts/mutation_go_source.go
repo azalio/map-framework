@@ -131,6 +131,18 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		receivers[recv] = true
 		line := fs.PositionFor(sel.Pos(), false).Line
 		switch sel.Sel.Name {
+		case "Run":
+			// Inspect only a direct t.Run callback with its own *testing.T.
+			// Keep arbitrary closures and shadowed receivers out of the evidence.
+			if len(call.Args) == 2 {
+				if child, ok := call.Args[1].(*ast.FuncLit); ok {
+					callback := &ast.FuncDecl{Type: child.Type, Body: child.Body}
+					for n := range inspectTest(callback, file, fs) {
+						lines[n] = true
+						logCalls[n]++
+					}
+				}
+			}
 		case "Error", "Errorf", "Fatal", "Fatalf":
 			lines[line] = true
 			logCalls[line]++
