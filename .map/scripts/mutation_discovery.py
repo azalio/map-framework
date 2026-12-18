@@ -245,7 +245,7 @@ def candidates(
                     t.get("Kind") or "boundary",
                     t.get("Function") or "<package>",
                 )
-                for t in go_source["Operators"].get(name, [])
+                for t in (go_source.get("Operators") or {}).get(name) or []
                 if (t.get("Kind") or "boundary") in kinds
             ]
         for line, column, op, rep, kind, function in operators:
