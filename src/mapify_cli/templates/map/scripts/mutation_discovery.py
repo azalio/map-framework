@@ -343,6 +343,8 @@ def check_go_modules(tree, cwd, attempt, execute, env, seconds):
 def go_evidence(stream, locations):
     nodes = {sel.split("::")[1]: sel for sel in locations}
     items = {}
+    running = set()
+    failed_children = set()
     assertions = []
     problems = []
     completed = False
@@ -357,16 +359,26 @@ def go_evidence(stream, locations):
                 if action in ("pass", "fail"):
                     completed = True
                 continue
-            selector = nodes.get(name)
+            parent, nested, _ = name.partition("/")
+            selector = nodes.get(parent)
             if selector is None:
                 if action in ("run", "fail", "skip"):
                     problems.append([name, action, "subtest outside selected observations"])
                 continue
             if action == "run":
-                items[selector] = "running"
+                if name in running or (nested and parent not in running):
+                    problems.append([name, action, "unexpected test start"])
+                running.add(name)
             elif action in ("fail", "pass", "skip"):
-                if items.get(selector) != "running":
+                if name not in running:
                     problems.append([name, action, "missing test start"])
+                running.discard(name)
+                if nested:
+                    if action == "fail":
+                        failed_children.add(selector)
+                    continue
+                if selector in failed_children and action != "fail":
+                    problems.append([name, action, "subtest failed but parent did not"])
                 items[selector] = {"pass": "passed", "fail": "failed", "skip": "skipped"}[action]
             elif action == "output":
                 match = re.match(r"^\s+(.+?):(\d+): (.*)", output)
@@ -374,7 +386,7 @@ def go_evidence(stream, locations):
                     where, line, msg = match.groups()
                     if where == Path(selector.split("::")[0]).name and line in locations[selector]:
                         assertions.append([selector, int(line), msg[:512]])
-    if not completed or items.keys() != locations.keys():
+    if not completed or running or items.keys() != locations.keys():
         problems.append(["go test", "selection", "selected package or test did not finish"])
     return {"items": items, "assertions": assertions, "problems": problems,
             "test_files": sorted({sel.split("::")[0] for sel in locations})}

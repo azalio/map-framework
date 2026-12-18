@@ -112,6 +112,7 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 	}
 	logCalls := map[int]int{}
 	receivers := map[*ast.Ident]bool{}
+	subtests := map[int]bool{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if _, closure := n.(*ast.FuncLit); closure {
 			return false
@@ -131,6 +132,15 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		receivers[recv] = true
 		line := fs.PositionFor(sel.Pos(), false).Line
 		switch sel.Sel.Name {
+		case "Run":
+			if len(call.Args) == 2 {
+				if child, ok := unwrapParen(call.Args[1]).(*ast.FuncLit); ok {
+					callback := &ast.FuncDecl{Type: child.Type, Body: child.Body}
+					for line := range inspectTest(callback, file, fs) {
+						subtests[line] = true
+					}
+				}
+			}
 		case "Error", "Errorf", "Fatal", "Fatalf":
 			lines[line] = true
 			logCalls[line]++
@@ -163,6 +173,9 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		if logCalls[line] != 1 || (escapes && calls[line] != 1) {
 			delete(lines, line)
 		}
+	}
+	for line := range subtests {
+		lines[line] = true
 	}
 	return lines
 }
