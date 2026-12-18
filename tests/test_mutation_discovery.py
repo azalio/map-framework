@@ -246,3 +246,32 @@ def test_go_same_file_named_subtest_exercises_mutant(repo):
     )
     code, report = discover(repo, "go", GO_POINT)
     assert code == 0 and outcomes(report) == ["detected"], report
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_callback_evidence_tracks_parent_receiver_aliases_and_helper_calls(tmp_path):
+    source = tmp_path / "price_test.go"
+    source.write_text("""package price
+import "testing"
+type SubT = testing.T
+func TestDiscount(t *testing.T) {
+    fail := func() { t.Helper(); t.Error("from closure") }
+    var logOnly = func() { t.Log("note") }
+    t.Run("group", func(c *SubT) {
+        t.Error("parent") // witness
+        t.Run("sibling", func(s *SubT) {
+            s.
+                Error("split") // witness
+        })
+        if false { c.Error("never") }; fail()
+        if false { c.Error("direct") }; logOnly() // witness
+    })
+    t.Run("one", func(c *testing.T) { c.Error("bad") }); t.Run("two", func(c *SubT) { c.Log("ok") })
+}
+""")
+    request = tmp_path / "selection.json"
+    request.write_text(json.dumps({"Tests": [GO_POINT]}))
+    script = Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts/mutation_go_source.go"
+    result = subprocess.check_output(["go", "run", str(script), str(request)], cwd=tmp_path)
+    expected = {str(i): True for i, line in enumerate(source.read_text().splitlines(), 1) if "// witness" in line}
+    assert json.loads(result)["Assertions"][GO_POINT] == expected

@@ -118,7 +118,9 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 		lines: map[int]bool{}, outputs: map[int]int{},
 		visited: map[*ast.BlockStmt]bool{}, testingParams: map[*ast.Object]bool{},
 	}
-	evidence.inspectBody(fn, file, fs)
+	if isTestingTFunc(fn, file) {
+		evidence.inspectBody(fn, fs)
+	}
 	for line := range evidence.lines {
 		if evidence.outputs[line] != 1 {
 			delete(evidence.lines, line)
@@ -127,10 +129,35 @@ func inspectTest(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) map[int]bo
 	return evidence.lines
 }
 
+// Recognize local function literals bound by := or var in the same file.
+func callbackExpr(arg ast.Expr) ast.Expr {
+	expr := unwrapParen(arg)
+	if name, ok := expr.(*ast.Ident); ok && name.Obj != nil {
+		switch decl := name.Obj.Decl.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range decl.Lhs {
+				if i >= len(decl.Rhs) {
+					continue
+				}
+				if id, ok := lhs.(*ast.Ident); ok && id.Obj == name.Obj {
+					return unwrapParen(decl.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range decl.Names {
+				if id.Obj == name.Obj && i < len(decl.Values) {
+					return unwrapParen(decl.Values[i])
+				}
+			}
+		}
+	}
+	return expr
+}
+
 // Resolve only literal callbacks and functions declared in this parsed file.
 // Named callbacks in another file have a different source location.
 func runCallback(arg ast.Expr) *ast.FuncDecl {
-	switch child := unwrapParen(arg).(type) {
+	switch child := callbackExpr(arg).(type) {
 	case *ast.FuncLit:
 		return &ast.FuncDecl{Type: child.Type, Body: child.Body}
 	case *ast.Ident:
@@ -142,14 +169,42 @@ func runCallback(arg ast.Expr) *ast.FuncDecl {
 	return nil
 }
 
-func (e *testEvidence) inspectBody(fn *ast.FuncDecl, file *ast.File, fs *token.FileSet) {
-	param, ok := testingParamIdent(fn, file)
-	if !ok || param.Obj == nil || e.visited[fn.Body] {
+// A locally bound helper can use the enclosing test's receiver without
+// passing it at the call site. A failure from that helper is not direct.
+func (e *testEvidence) closureMayFail(call *ast.CallExpr) bool {
+	fn, ok := callbackExpr(call.Fun).(*ast.FuncLit)
+	if !ok {
+		return false
+	}
+	fails := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return !fails
+		}
+		if recv, ok := unwrapParen(sel.X).(*ast.Ident); ok && e.testingParams[recv.Obj] {
+			switch sel.Sel.Name {
+			case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
+				fails = true
+			}
+		}
+		return !fails
+	})
+	return fails
+}
+
+func (e *testEvidence) inspectBody(fn *ast.FuncDecl, fs *token.FileSet) {
+	if fn.Body == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || e.visited[fn.Body] {
 		return
 	}
 	// A repeated or recursive callback has the same physical output sites.
 	e.visited[fn.Body] = true
-	e.testingParams[param.Obj] = true
+	// The root signature was checked above. For Run, the Go compiler
+	// requires func(*testing.T), including aliases and unnamed parameters.
+	names := fn.Type.Params.List[0].Names
+	if len(names) == 1 && names[0].Obj != nil {
+		e.testingParams[names[0].Obj] = true
+	}
 	receivers := map[*ast.Ident]bool{}
 	direct := map[*ast.CallExpr]bool{}
 	children := map[*ast.BlockStmt]bool{}
@@ -171,21 +226,18 @@ func (e *testEvidence) inspectBody(fn *ast.FuncDecl, file *ast.File, fs *token.F
 		}
 		receivers[recv] = true
 		direct[call] = true
-		line := fs.PositionFor(sel.Pos(), false).Line
+		line := fs.PositionFor(sel.Sel.Pos(), false).Line
 		switch sel.Sel.Name {
 		case "Run":
-			if recv.Obj == param.Obj && len(call.Args) == 2 {
+			if len(call.Args) == 2 {
 				if child := runCallback(call.Args[1]); child != nil {
 					children[child.Body] = true
-					e.inspectBody(child, file, fs)
+					e.inspectBody(child, fs)
 				}
 			}
 		case "Error", "Errorf", "Fatal", "Fatalf":
-			// A captured parent's output can obscure a child assertion but
-			// cannot establish that the child's own failure method ran.
-			if recv.Obj == param.Obj {
-				e.lines[line] = true
-			}
+			// Both a callback and its captured parent map to this selector.
+			e.lines[line] = true
 			e.outputs[line]++
 		case "Log", "Logf", "Fail", "FailNow", "Skip", "Skipf", "SkipNow":
 			e.outputs[line]++
@@ -211,12 +263,13 @@ func (e *testEvidence) inspectBody(fn *ast.FuncDecl, file *ast.File, fs *token.F
 		}
 		return true
 	})
-	if escapes {
-		for _, call := range calls {
-			first, last := fs.PositionFor(call.Pos(), false).Line, fs.PositionFor(call.End(), false).Line
-			for line := first; line <= last; line++ {
-				e.outputs[line]++
-			}
+	for _, call := range calls {
+		if !escapes && !e.closureMayFail(call) {
+			continue
+		}
+		first, last := fs.PositionFor(call.Pos(), false).Line, fs.PositionFor(call.End(), false).Line
+		for line := first; line <= last; line++ {
+			e.outputs[line]++
 		}
 	}
 }
