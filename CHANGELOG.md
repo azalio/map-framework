@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.6.0] - 2026-12-17
-
 ### Added
 
 - Codex `map-review` now reports progress in the terminal and saves it to `.map/<branch>/codex-review-progress.json`. Check `reason`, `cleanup`, `resumable` and `recovery` before restarting a timed-out review. (#813)
@@ -21,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A completed repair no longer blocks a new workflow when MAP can verify its completion record in the archived workflow state. (#813)
+
+## [4.6.0] - 2026-12-17
+
+The [release workflow](https://github.com/azalio/map-framework/actions/runs/50172353682) stopped before publication because GitHub could not assign a macOS runner. Version 4.6.0 is a Git tag only.
 
 ## [4.5.1] - 2026-12-17
 
