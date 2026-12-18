@@ -693,6 +693,10 @@ Maintainers can reproduce native full collection and same-thread interruption re
 
 **Re-review scope.** The first round is full review. With a verified baseline and coverage, `review_round_scope` prioritizes the later round's delta, affected dependencies and unresolved findings. This incremental prioritization is restricted to a clean, root-level static Python module graph, full Git SHA/base evidence and covered files reported by the completed reviewer roster. It does not exempt remaining admitted `required_files` from receipt coverage: reviewers must report unread paths as skipped. Other languages, unsupported imports, missing baseline, uncertain dependency impact or unverifiable local changes select full-scope fallback with an explicit reason. Lightweight mode reduces reviewers and sections, not the authoritative required scope. A base change, conflict resolution or expanded scope is never assumed covered.
 
+A review round keeps the unresolved findings it inherited at admission. Writing a partial verdict leaves the current round’s prompts and finding resources intact. The next round picks up the updated findings.
+
+For each required sibling location, repeat its identity exactly. Use `fixed` or `not_affected` with current evidence for that file. Set `uncertainty` to `""` and `scope_expansion` to `[]` only when the search is complete.
+
 Before the first capture of a follow-up round, each originating reviewer receives its own unresolved finding IDs; adversarial findings go to every listed reporter. Each applicable reviewer or reporter must return checked `resolved_findings` objects for any claim it can close, referencing the finding by `finding_id`; `bug_class` and `cause`, if present, must equal the carried finding's (copy them verbatim or omit them), while a restated `failure_scenario` is kept as `resolution_scenario_note`. An invalid resolution (unknown id, missing evidence, non-originating reviewer, `bug_class`/`cause` mismatch) is rejected on its own: the finding stays open, the ledger lists it under `rejected_resolutions` with the offending `fields`, and the rest of the round is still recorded. After a failed ledger write, fix or re-capture the output and re-run `write_review_verdict_ledger --current-run` for the same round. A clean verdict or a prose statement that a fix landed leaves those IDs open. New findings require the evidence fields in the reviewer contract. Once `write_review_verdict_ledger --current-run` completes a round, its captures are immutable; admit a new round for further evidence. A low-risk Predictor `breaking_changes` summary alone is advisory and does not create a blocking finding.
 
 **Review receipts and completeness.** The existing ledger binds review evidence to resolved base/head, reviewed diff/local-tree digests, effective policy, reviewer roster and required scope. Reviewer coverage and skipped-file claims remain self-reported; runner-produced source and execution evidence are tool-witnessed. Completeness is `COMPLETE`, `INCOMPLETE` or `BLOCKED`, with explicit reasons. Missing/pending reviewers, unread required files and coverage gaps cannot produce clean approval. Denied required access or an unverifiable snapshot prevents completion. Legacy records without receipts remain historical evidence, not a verified pass.
@@ -2536,10 +2540,11 @@ DECOMPOSE → TEST_WRITER (tests from spec) → TEST_FAIL_GATE (verify Red) → 
 
 **Key Optimizations:**
 
-1. **Conditional Predictor** (5-10% savings)
-   - TaskDecomposer assigns risk_level to each subtask
-   - Predictor only called if risk_level='high' or Monitor flags issues
-   - Low-risk tasks (simple CRUD, UI updates) skip impact analysis
+1. **Conditional Predictor after the last Monitor**
+
+   After the last Monitor, run `get_next_step`. A low-risk label alone does not skip Predictor. Changes to contracts, status fields, permissions or charts and references from other files can also trigger it.
+
+   When `PREDICTOR` or `FINAL_VERIFICATION` includes `impact`, pass it with the diff and blueprint to the requested reviewer. Ask the final verifier for evidence for each listed symbol. Follow the [impact review steps](../src/mapify_cli/templates/skills/map-efficient/efficient-reference.md#impact-review) to record the verdict for that snapshot. If the reviewer blocks completion, fix the affected subtask and repeat Monitor.
 
 2. **Learning Decoupled to /map-learn** (token savings during main workflow)
    - Reflector is NOT called during /map-efficient execution
@@ -2709,7 +2714,7 @@ The upgrade of Predictor and Evaluator from haiku to sonnet provides:
 
 **1. Use `/map-efficient` workflow (RECOMMENDED)**
 - Skips Evaluator per subtask (Monitor provides sufficient validation)
-- Conditional Predictor (only called for high-risk changes)
+- Conditional Predictor after the last Monitor
 - Reflector available via `/map-learn` after workflow
 - **Token savings: 30-40%**
 

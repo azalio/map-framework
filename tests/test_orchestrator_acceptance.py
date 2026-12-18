@@ -534,3 +534,56 @@ def test_low_risk_skip_and_high_risk_plan(completion_workspace):
     assert not state["predictor_called"] and state["predictor_skipped"] and state["predictor_skip_reason"]
     (completion_workspace / "blueprint.json").write_text(json.dumps({"subtasks": [{"id": "ST-001", "risk_level": "high"}]}))
     assert orchestrator("get_next_step")["phase"] == "PREDICTOR"
+
+
+@pytest.mark.parametrize("later_task", [False, True])
+@pytest.mark.parametrize("has_consumer", [False, True])
+def test_predictor_checks_consumers_after_recording_commits(completion_workspace, later_task, has_consumer):
+    source = Path("src/core.py")
+    source.parent.mkdir()
+    source.write_text("def calculate_total(item):\n    return item + 1\n")
+    if has_consumer:
+        Path("src/caller.py").write_text("from core import calculate_total\nresult = calculate_total(5)\n")
+
+    def commit():
+        subprocess.run(["git", "add", "src"], check=True)
+        subprocess.run(["git", "commit", "-qm", "change"], check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+    (completion_workspace / "blueprint.json").write_text(json.dumps({"subtasks": [
+        {"id": "ST-001", "affected_files": ["src/core.py"]},
+        {"id": "ST-002", "affected_files": ["src/other.py"]},
+    ]}))
+    path = completion_workspace / "step_state.json"
+    state = json.loads(path.read_text())
+    state.update(subtask_results={}, last_subtask_commit_sha=commit())
+    path.write_text(json.dumps(state))
+    source.write_text("def calculate_total(item):\n    return item + 2\n")
+
+    def radius():
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(SCRIPTS / "map_step_runner.py"),
+             "detect_symbol_blast_radius", "main", "ST-001"], text=True,
+        ))
+
+    before = radius()
+    assert bool(before["external_callers"]) == has_consumer
+
+    def record(sid, file):
+        state["last_subtask_commit_sha"] = commit()
+        state["subtask_results"][sid] = {"files_changed": [file], "status": "valid",
+                                         "commit_sha": state["last_subtask_commit_sha"]}
+        path.write_text(json.dumps(state))
+
+    record("ST-001", str(source))
+    if later_task:
+        state.update(subtask_sequence=["ST-001", "ST-002"], current_subtask_id="ST-002", subtask_index=1)
+        Path("src/other.py").write_text("offset = 3\n")
+        record("ST-002", "src/other.py")
+    step = orchestrator("get_next_step")
+    assert (step["phase"] == "PREDICTOR") == has_consumer, step
+    if has_consumer:
+        assert "src/caller.py" in json.dumps(step["impact"])
+    if not later_task:
+        after = radius()
+        assert after["external_callers"] == before["external_callers"]

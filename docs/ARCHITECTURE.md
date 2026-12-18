@@ -1427,7 +1427,8 @@ MAP Framework implements cognitive architecture inspired by prefrontal cortex fu
 │  /map-efficient (⭐ RECOMMENDED):                                │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │ TaskDecomposer → For each subtask:                       │   │
-│  │   Actor → Monitor → [Predictor if risky]                 │   │
+│  │   Actor → Monitor                                        │   │
+│  │ After the last Monitor → [Predictor] → FinalVerifier    │   │
 │  │ No Evaluator. Learning via /map-learn (optional)         │   │
 │  └──────────────────────────────────────────────────────────┘   │
 │                                                                  │
@@ -1435,7 +1436,8 @@ MAP Framework implements cognitive architecture inspired by prefrontal cortex fu
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │ TaskDecomposer → For each subtask:                       │   │
 │  │   TEST_WRITER (tests from spec) → TEST_FAIL_GATE (Red)  │   │
-│  │   → Actor (code_only) → Monitor → [Predictor if risky]  │   │
+│  │   → Actor (code_only) → Monitor                         │   │
+│  │ After the last Monitor → [Predictor] → FinalVerifier    │   │
 │  │ Tests written BEFORE implementation. 8 phases.          │   │
 │  │ Single-subtask: /map-tdd ST-001 (TDD for one subtask)   │   │
 │  └──────────────────────────────────────────────────────────┘   │
@@ -1805,14 +1807,13 @@ MAP Framework provides multiple workflow variants with different agent orchestra
 
 #### 1. `/map-efficient` - Optimized Pipeline (4-6 Agents) ⭐ RECOMMENDED
 
-**Agent Sequence:** TaskDecomposer → RESEARCH artifact ([conditional ResearchAgent]) → (Actor → Monitor → [conditional Predictor]) per subtask → FinalVerifier
+**Agent Sequence:** TaskDecomposer → RESEARCH artifact ([conditional ResearchAgent]) → (Actor → Monitor) per subtask → [conditional Predictor] → FinalVerifier
 
 **Optimizations:**
 
-1. **Conditional Predictor** (token savings)
-   - Only called if TaskDecomposer assigns `risk_level='high'/'medium'`
-   - OR if Monitor sets `escalation_required=true`
-   - Low-risk subtasks (simple CRUD, UI updates) skip impact analysis
+1. **Conditional Predictor after the last Monitor**
+   - External callers and contract changes can trigger Predictor even for low-risk tasks.
+   - A blocking result returns the task to Actor and Monitor.
 
 2. **Evaluator Skipped** (token savings)
    - Monitor provides sufficient validation for most tasks
@@ -1837,22 +1838,11 @@ admission corruption is returned as a structured error.
 
 **Technical Details:**
 
-```python
-# Conditional Predictor Logic (Orchestrator)
-for subtask in subtasks:
-    actor_output = call_actor_apply_with_edit_write(subtask)
-    monitor_output = call_monitor_written_files(actor_output.files_changed)
+After the last Monitor, the orchestrator checks the combined changes. It requests Predictor for high-risk or escalated work, changes to public contracts, status fields, permissions or charts, and references from outside the changed files.
 
-    if monitor_output.valid:
-        # Only call Predictor if high risk
-        if (subtask.risk_level in ['high', 'medium'] or
-            monitor_output.escalation_required):
-            predictor_output = call_predictor(actor_output)
+For Python, the file list and the symbol scan use the same subtask base. The final scan matches added lines to their enclosing symbols in each recorded commit. This keeps earlier changes visible after another subtask commits.
 
-# At end: write branch-scoped learning handoff, record repeated-rule signals, then suggest /map-learn
-write_learning_handoff(...)
-print("Run /map-learn now, or later from the generated handoff")
-```
+Predictor reports breaking changes and required updates. A blocking report reopens Actor and Monitor. The final verifier traces shared fields through writers and readers, including unchanged branches. Each verdict must match the current snapshot.
 
 **Use for:**
 - Production code where token costs matter (RECOMMENDED)

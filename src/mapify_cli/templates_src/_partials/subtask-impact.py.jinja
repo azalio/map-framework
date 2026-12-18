@@ -112,7 +112,17 @@ def build_subtask_impact(branch: str, state: dict, tasks: dict) -> dict:
                 continue
             try:
                 patch = _review_git_bytes("show", "--format=", "--no-ext-diff", "--no-renames", "-U0", sha, "--")
-                inspect_diff(sid, patch.decode("utf-8", "replace"))
+                text = patch.decode("utf-8", "replace")
+                inspect_diff(sid, text)
+                for path, lines in _changed_line_numbers_by_file(text).items():
+                    if path not in touched or not path.endswith(".py"):
+                        continue
+                    source = _review_git_bytes("show", f"{sha}:{path}").decode("utf-8")
+                    symbols = _enclosing_changed_symbols(Path(path), lines, source=source)
+                    if symbols is None:
+                        reasons.add(f"{sid}: cannot parse {path} at {sha}")
+                    for name in symbols or ():
+                        owners.setdefault(name, set()).add(sid)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 reasons.add(f"{sid}: cannot inspect {sha}")
         for path in files:

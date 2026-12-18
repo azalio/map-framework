@@ -28633,7 +28633,7 @@ def _changed_line_numbers_by_file(diff_text: str) -> dict[str, set[int]]:
 
 
 def _enclosing_changed_symbols(
-    abs_path: Path, changed_lines: set[int]
+    abs_path: Path, changed_lines: set[int], *, source: str | None = None
 ) -> set[str] | None:
     """Return top-level symbol names whose span covers any line in *changed_lines*.
 
@@ -28649,9 +28649,10 @@ def _enclosing_changed_symbols(
     a fail-safe / unknown signal).
     """
     try:
-        source = abs_path.read_text(encoding="utf-8")
+        if source is None:
+            source = abs_path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(abs_path))
-    except (SyntaxError, OSError):
+    except (SyntaxError, UnicodeError, OSError):
         return None
 
     symbols: set[str] = set()
@@ -28889,7 +28890,17 @@ def build_subtask_impact(branch: str, state: dict, tasks: dict) -> dict:
                 continue
             try:
                 patch = _review_git_bytes("show", "--format=", "--no-ext-diff", "--no-renames", "-U0", sha, "--")
-                inspect_diff(sid, patch.decode("utf-8", "replace"))
+                text = patch.decode("utf-8", "replace")
+                inspect_diff(sid, text)
+                for path, lines in _changed_line_numbers_by_file(text).items():
+                    if path not in touched or not path.endswith(".py"):
+                        continue
+                    source = _review_git_bytes("show", f"{sha}:{path}").decode("utf-8")
+                    symbols = _enclosing_changed_symbols(Path(path), lines, source=source)
+                    if symbols is None:
+                        reasons.add(f"{sid}: cannot parse {path} at {sha}")
+                    for name in symbols or ():
+                        owners.setdefault(name, set()).add(sid)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 reasons.add(f"{sid}: cannot inspect {sha}")
         for path in files:
@@ -28975,7 +28986,11 @@ def detect_symbol_blast_radius(branch: str, subtask_id: str) -> dict:
     # ------------------------------------------------------------------
     # 2. Compute changed files for this subtask
     # ------------------------------------------------------------------
-    changed = _current_subtask_changed_files(branch_name, subtask_id, project_dir)
+    try:
+        base_ref = _resolve_subtask_diff_base(branch_name, subtask_id, project_dir)
+        changed = _current_subtask_changed_files(branch_name, subtask_id, project_dir, base_ref=base_ref)
+    except ValueError:
+        base_ref, changed = None, None
     if changed is None:
         return {
             "status": "unknown",
@@ -29008,41 +29023,6 @@ def detect_symbol_blast_radius(branch: str, subtask_id: str) -> dict:
     # ------------------------------------------------------------------
     # 4. Get diff text for runtime files
     # ------------------------------------------------------------------
-    base_ref: str | None = None
-    state_file = project_dir / ".map" / branch_name / "step_state.json"
-    if state_file.exists():
-        try:
-            state_data = json.loads(state_file.read_text(encoding="utf-8"))
-            last_sha = state_data.get("last_subtask_commit_sha")
-            if isinstance(last_sha, str) and last_sha:
-                base_ref = last_sha
-        except (json.JSONDecodeError, OSError):
-            pass
-    if not base_ref:
-        try:
-            head_probe = subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD"],
-                cwd=project_dir,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if head_probe.returncode == 0:
-                base_ref = "HEAD"
-        except (OSError, subprocess.TimeoutExpired):
-            return {
-                "status": "unknown",
-                "subtask_id": subtask_id,
-                "changed_symbols": [],
-                "external_callers": [],
-                "recommended_gate": "validate_callers",
-                "reason": (
-                    "git rev-parse failed or timed out — "
-                    "defaulting to validate_callers as a fail-safe."
-                ),
-            }
-
     if not base_ref:
         return {
             "status": "unknown",
