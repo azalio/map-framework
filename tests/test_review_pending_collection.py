@@ -82,7 +82,7 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id="4")["status"] == "error"
     corrected = capture(receipt)
     assert corrected["status"] == "success", corrected
-    after = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    after = runner._read_review_ledger(workspace)
     assert [f["id"] for f in after["findings_registry"]] == [f["id"] for f in ledger["findings_registry"]]
     if gap == "codex":
         assert after["completeness"]["status"] == "INCOMPLETE"

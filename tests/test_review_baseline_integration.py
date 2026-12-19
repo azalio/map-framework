@@ -86,7 +86,7 @@ def test_real_runner_baseline_only_is_durable_and_tamper_bound(isolated_review, 
     assert result["passed"] is False, result
     assert result["observation_valid"] is True, result
     assert result["baseline_attribution"]["status"] == "baseline_only", result
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     check = ledger["execution_checks"]["lint"]
     row = ledger["convergence"]["rounds"][-1]
     if mutation.startswith("baseline_resource_"):
@@ -111,7 +111,7 @@ def test_real_runner_baseline_only_is_durable_and_tamper_bound(isolated_review, 
         else:
             rerun = runner.run_test_gate(command=command, check_id="lint")
             assert rerun["attempt_id"] != check["attempt_id"]
-            refreshed = json.loads((workspace / "review-verdict-ledger.json").read_text())
+            refreshed = runner._read_review_ledger(workspace)
             fresh_row = refreshed["convergence"]["rounds"][-1]
             assert "check:lint" not in fresh_row.get("context_lazy", {})
             assert runner._review_check_observation_valid(workspace, "lint", fresh_row) is False

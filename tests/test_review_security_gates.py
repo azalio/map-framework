@@ -143,7 +143,7 @@ def test_security_capture_passes_independently_but_consent_stays_pending(sensiti
     capture = runner.capture_review_output("security", json.dumps(payload), admitted["round_id"], branch="feature")
     assert capture["status"] == "success", capture
     directory = Path(".map/feature")
-    row = json.loads((directory / "review-verdict-ledger.json").read_text())["convergence"]["rounds"][-1]
+    row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
     assert runner._review_security_gate(row, directory)["status"] == "COMPLETE"
     holds = runner.list_approval_holds(branch="feature")["holds"]
     assert holds[0]["state"] == "pending"
@@ -385,7 +385,7 @@ def test_tracked_map_control_changes_are_bound_and_security_reviewed(policy_repo
     Path(".map/scripts").mkdir(parents=True, exist_ok=True)
     Path(".map/scripts/untracked-notes.txt").write_text("untracked notes\n")
     assert runner._review_target() == before
-    ledger = json.loads(Path(".map/feature/review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(Path(".map/feature"))
     row = ledger["convergence"]["rounds"][-1]
     assert runner._review_binding_current(row)
     Path(".map/scripts/untracked-control.py").write_text("untracked = True\n")

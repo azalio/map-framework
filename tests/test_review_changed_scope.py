@@ -99,7 +99,7 @@ def test_unchanged_context_is_frozen_optional_and_retrievable(repo):
     assert json.loads(response["content"])["current_content"] == "value = 1\n"
     ack = runner.ack_review_context(state["session_id"], "reader", json.dumps(response), "scope", branch="feature")
     assert ack["status"] == "context_pending"
-    row = json.loads(Path(".map/feature/review-verdict-ledger.json").read_text())["convergence"]["rounds"][-1]
+    row = current_row()
     assert row["context_lazy"]["repo:dependency.py"]["required"] is False
     assert row["context_sessions"][state["session_id"]]["offsets"][resource] > 0
     Path("dependency.py").write_text("value = 99\n")
@@ -1690,7 +1690,10 @@ def test_embedded_ack_survives_missing_path_and_replay(repo, delivery):
            else {**served, "type": "context_ack"})
     request = {**lazy_request(entry, "repo:dependency_guess.py"), "ack": ack}
     ledger = Path(".map/feature/review-verdict-ledger.json")
-    before = ledger.read_bytes()
+    original = ledger.read_bytes()
+    progress = (ledger.with_name(f"review-delivery-{json.loads(original)['delivery_generation']}.json")
+                if delivery == 'chunk' else ledger)
+    before = progress.read_bytes()
     durable = b""
     for attempt in range(2):
         rejected = runner.serve_review_context("monitor", json.dumps(request), "ack-miss",
@@ -1701,11 +1704,13 @@ def test_embedded_ack_survives_missing_path_and_replay(repo, delivery):
         session = current_row()["context_sessions"][state["session_id"]]
         assert session["offsets"]["manifest"] == (served["next_offset"] if delivery == "chunk" else session["available"]["manifest"]["bytes"])
         assert "repo:dependency_guess.py" not in session["offsets"]
-        assert ledger.read_bytes() != before
+        if delivery == 'chunk':
+            assert ledger.read_bytes() == original
+        assert progress.read_bytes() != before
         if attempt == 0:
-            durable = ledger.read_bytes()
+            durable = progress.read_bytes()
         else:
-            assert ledger.read_bytes() == durable
+            assert progress.read_bytes() == durable
 
 
 @pytest.mark.parametrize("fault", ["reviewer", "agent", "round", "manifest", "bundle", "snapshot", "fence"])

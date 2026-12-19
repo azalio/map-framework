@@ -152,7 +152,7 @@ at most once, in finite positive seconds. The earliest applicable limit wins.
 
 Only verified advances such as a newly acknowledged range or new final-answer
 bytes reset inactivity. Heartbeats and replays earn no time. A bounded host
-operation pauses idle charging while the phase and round clocks continue.
+operation pauses idle and delivery charging. Review and overall deadlines still apply.
 Execution checks retain their own admitted limits.
 
 Explicit `--timeout 900` selects legacy mode with a fresh ceiling per RPC and

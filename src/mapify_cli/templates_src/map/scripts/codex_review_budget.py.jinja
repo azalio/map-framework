@@ -95,7 +95,8 @@ class Budget:
         job = self.job
         if job is not None:
             if job.phase == "delivery":
-                job.delivery += elapsed
+                if self.operation is None:
+                    job.delivery += elapsed
             else:
                 job.review += elapsed
             if self.operation is None:
@@ -165,6 +166,8 @@ class Budget:
             del balances["review" if job.phase == "delivery" else "delivery"]
             if self.operation is not None:
                 del balances["inactivity"]
+                if job.phase == "delivery":
+                    del balances["delivery"]
         if legacy_deadline is not None:
             balances["legacy"] = legacy_deadline - self._last
         first = min(balances.values())
