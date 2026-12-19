@@ -96,6 +96,36 @@ If `write_review_verdict_ledger` fails, correct or recapture the reviewer output
 If the operator decides to stop pursuing a pending round, use `abandon_review_round`
 with its ID and a reason. A review outside the harness cannot supply a ledger verdict or approval.
 
+## Native collection
+
+For `MAP_REVIEW_HOST=native` the operator decides whether to trust the active
+harness. Neither a named profile nor separate read-only certification is required.
+Request read-only review; never claim enforced isolation. Unverified capability
+allows publishing findings, not approval. Never launch the Codex driver as fallback.
+
+1. For each admitted ordering and shard, run `python3 .map/scripts/map_step_runner.py`
+   with `build_review_prompts --review-preferences "<preferences>"` or, instead,
+   `build_adversarial_review_prompts --reviewers <comma-separated admitted roster>`.
+   Append `--shard <id>` for sharded rounds. Stop on errors or missing prompts.
+2. Use the harness's native subagent API once per admitted role with its exact
+   `prompts[role].prompt`, including security when admitted. Keep contexts separate;
+   blind gets no extra evidence. Run sequentially if needed. If independent agents
+   or same-agent continuation are unavailable, report INCOMPLETE; never simulate roles.
+3. Follow [Parent-served context loop](#parent-served-context-loop-step-a2a) including
+   binding, `serve_review_context`, ACKs and finalization. Translate `followup_task`
+   to the host's continuation API. Never invent receipts or accept early finals.
+4. Pipe each final JSON to `detect_truncated_agent_output --agent <kind>` (monitor:
+   `review-monitor`, otherwise the role key). Require valid schema, paraphrase and
+   context receipt. Retry a malformed response once with `build_json_retry_prompt`
+   and the original protocol; unresolved failures stay incomplete. The optional
+   complexity lens uses its own prompt and remains advisory plain text.
+5. Normal: pipe each verbatim envelope to `capture_review_output --reviewer <role>`.
+   Adversarial: save each raw JSON separately, run `aggregate_adversarial_findings`
+   with one `--<dashed-role> <path>` per admitted role, then pipe the complete tagged
+   aggregate to `capture_review_output --reviewer adversarial`. Every capture needs
+   `--round-id <id>`, plus `--ordering <label>` and `--shard <id>` when applicable.
+   Verify published receipts before presentation. Keep verification and ledger gates.
+
 ## Codex collection timeouts
 
 The normal and adversarial drivers default to progress mode. Supply each option
@@ -453,7 +483,7 @@ python3 .map/scripts/map_step_runner.py build_role_review_prompts ${SHARD:+--sha
 (`codex`, `gemini`, `claude`, `opencode`). Fresh context is not proof of vendor
 independence. All subprocess interaction, parsing, normalization, and the
 untrusted boundary live in the Python step runner (`run_cross_ai_review`); the
-skill supplies `--host-provider <% PROVIDER %>` and handles consent and presentation.
+skill supplies `--host-provider [% if PROVIDER == "codex" %]"${MAP_REVIEW_HOST:?Select active harness}"[% else %]claude[% endif %]` and handles consent and presentation.
 
 **Egress is opt-in and double-consent.** The diff/spec/preferences are sent to an
 external vendor — your code leaves the machine — so BOTH are required:

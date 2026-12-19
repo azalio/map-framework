@@ -130,7 +130,19 @@ def test_all_installed_review_dispatches_use_reader(installed_reader):
         assert (root / ".map/scripts/codex_review_host.py").is_file()
         assert (root / ".map/scripts/codex_review_runner.py").is_file()
     skill = texts[0]
-    assert f'"--provider", "{provider}", "--capability-profile", "review-reader"' in skill
+    if provider == "codex":
+        assert '"--provider", host, "--capability-profile", "review-reader"' in skill
+        assert 'if host not in ("codex", "native"):' in skill
+        for text in texts[:2]:
+            assert 'native-collection' in text
+            assert '[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1\npython3 .map/scripts/codex_review_runner.py' in text
+        native = texts[2].split("## Native collection")[1].split("## Codex collection")[0]
+        for step in ("build_review_prompts", "build_adversarial_review_prompts", "serve_review_context",
+                     "detect_truncated_agent_output", "capture_review_output", "aggregate_adversarial_findings"):
+            assert step in native
+        assert "codex_review_runner.py" not in native
+    else:
+        assert '"--provider", "claude", "--capability-profile", "review-reader"' in skill
     assert "run_test_gate" in skill
     assert "make -k test" not in skill
     assert "receipt" in skill and "self_reported" in skill

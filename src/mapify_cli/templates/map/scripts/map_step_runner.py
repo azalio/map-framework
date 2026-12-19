@@ -11342,6 +11342,9 @@ def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
     if profile != "review-reader":
         result["reason"] = "Unknown reviewer capability profile"
         return result
+    if provider == "native":
+        result["reason"] = "Active harness selected by operator; native reader isolation is unverified"
+        return result
     path = Path(".claude/agents/review-reader.md" if provider == "claude" else
                 ".codex/agents/review-reader.toml")
     if not path.is_file() or path.is_symlink():
@@ -11642,7 +11645,7 @@ def begin_review_run(
     if check_specs:
         payload["baseline_witnesses"] = {
             name: _review_baseline_witness(argv) for name, argv in check_specs.items()}
-    if provider not in {"unknown", "claude", "codex"}:
+    if provider not in {"unknown", "claude", "codex", "native"}:
         raise ValueError("Unknown review provider")
     if any(not isinstance(name, str) or not name for name in [*(policy_files or []), *(required_checks or [])]):
         raise ValueError("Policy paths and required checks must be nonempty strings")
@@ -35840,7 +35843,7 @@ if __name__ == "__main__":
             default=None,
             help="External AI CLI: claude|codex|gemini|opencode (default from config)",
         )
-        _p.add_argument("--host-provider", choices=("claude", "codex"), default=None)
+        _p.add_argument("--host-provider", choices=("claude", "codex", "native"), default=None)
         _p.add_argument("--branch", default=None)
         _p.add_argument("--review-preferences", default="")
         _args = _p.parse_args(sys.argv[2:])
@@ -37599,7 +37602,7 @@ if __name__ == "__main__":
         _p.add_argument("--sibling-hint", default="")
         _p.add_argument("--round-id", default="")
         _p.add_argument("--branch", default=None)
-        _p.add_argument("--provider", default="unknown", choices=("unknown", "claude", "codex"))
+        _p.add_argument("--provider", default="unknown", choices=("unknown", "claude", "codex", "native"))
         _p.add_argument("--capability-profile", default="review-reader")
         _p.add_argument("--policy-file", action="append", default=[])
         _p.add_argument("--required-check", action="append", default=[])

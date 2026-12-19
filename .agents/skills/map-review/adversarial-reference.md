@@ -25,11 +25,16 @@ fill all five appears in `contract_incomplete` and stays in `ledger_findings`.
 It is not counted as a proved defect; IMPORTANT/CRITICAL incompleteness still
 requires escalation and prevents PROCEED.
 
-## Steps B.adversarial.0–3: Collect through the Codex runner
+## Steps B.adversarial.0–3: Select the admitted host
+
+**Native:** follow [Native collection](review-reference.md#native-collection) with the adversarial builder and aggregate. Skip the Codex block and continue at B.adversarial.4.
+
+### Codex only
 
 After admission and immutable bundle creation, run:
 
 ```bash
+[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1
 python3 .map/scripts/codex_review_runner.py
 ```
 

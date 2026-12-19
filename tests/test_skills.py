@@ -4180,6 +4180,7 @@ class TestMapReviewSharedSourceCodexRender:
 
         monkeypatch.setattr(subprocess, "run", run)
         monkeypatch.setattr(sys, "argv", ["-", json.dumps(specs), "lightweight", "focus text", "", "{}"])
+        monkeypatch.setenv("MAP_REVIEW_HOST", provider)
         exec(compile(block, "review-check-wrapper", "exec"), {})  # noqa: S102 - trusted rendered project snippet
         admission = calls[0]
         assert admission[admission.index("--provider") + 1] == provider
@@ -4302,7 +4303,8 @@ class TestMapReviewSharedSourceCodexRender:
     def test_cross_ai_passes_explicit_provider_and_honest_provenance(self) -> None:
         for provider in ("claude", "codex"):
             skill = self._render("SKILL.md.jinja", provider)
-            assert f"--host-provider {provider}" in skill
+            host = '"${MAP_REVIEW_HOST:?Select active harness}"' if provider == "codex" else "claude"
+            assert f"--host-provider {host}" in skill
             assert "same-vendor or unknown provenance" in skill
             assert "adapter vendor fields" in skill
             assert "flag is static" not in skill
