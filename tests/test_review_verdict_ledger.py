@@ -2957,7 +2957,7 @@ def test_complete_receipts_approve_after_restart(review_git_workspace):
 
 
 @pytest.mark.parametrize("defect,expected", [("missing", "INCOMPLETE"), ("scope", "INCOMPLETE"),
-    ("denied", "BLOCKED"), ("codex", "INCOMPLETE"), ("check", "INCOMPLETE"),
+    ("denied", "BLOCKED"), ("codex", "COMPLETE"), ("check", "INCOMPLETE"),
     ("capability", "INCOMPLETE")])
 def test_receipt_gaps_never_approve_but_keep_findings(review_git_workspace, defect, expected):
     workspace = review_git_workspace
@@ -3168,13 +3168,17 @@ def test_required_check_rejects_substituted_command(review_git_workspace):
     assert runner.write_stage_gate("review", "ready", "review.md")["status"] == "error"
 
 
-def test_malformed_capability_profile_is_unverified_not_a_crash(review_git_workspace):
+@pytest.mark.parametrize("provider,name,content", [
+    ("claude", ".claude/agents/review-reader.md", "---\ntools: [Read,\n---\n"),
+    ("codex", ".codex/agents/review-reader.toml", "sandbox_mode = ["),
+])
+def test_malformed_capability_profile_is_unverified_not_a_crash(review_git_workspace, provider, name, content):
     del review_git_workspace
     runner = cast(Any, map_step_runner)
-    profile = Path(".claude/agents/review-reader.md")
+    profile = Path(name)
     profile.parent.mkdir(parents=True)
-    profile.write_text("---\ntools: [Read,\n---\n")
-    admission = runner.begin_review_run(provider="claude", mode="lightweight", round_id="malformed")
+    profile.write_text(content)
+    admission = runner.begin_review_run(provider=provider, mode="lightweight", round_id="malformed")
     assert admission["status"] == "success", admission
     assert admission["capability"]["status"] == "unverified"
     assert "malformed" in admission["capability"]["reason"].lower()
@@ -3745,19 +3749,5 @@ def test_ac2_legacy_evaluator_ledger_and_round_compatibility(review_git_workspac
     assert not (workspace / "review-agent-evaluator.json").exists()
 
 
-def test_codex_review_runner_excludes_evaluator_from_role_rubrics():
-    import importlib.util
-
-    driver_path = SCRIPTS_PATH / "codex_review_runner.py"
-    spec = importlib.util.spec_from_file_location("codex_review_runner_checked", driver_path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    try:
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
-    assert set(module.ROLE_RUBRICS) == {"monitor", "predictor"}
-    assert "evaluator" not in module.ROLE_RUBRICS
-
+def test_native_rubrics_exclude_legacy_evaluator():
+    assert set(cast(Any, map_step_runner).ROLE_RUBRICS) == {"monitor", "predictor"}

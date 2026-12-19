@@ -19,8 +19,8 @@ SUPERVISOR = (Path(__file__).resolve().parents[1]
               / "src/mapify_cli/templates/map/scripts/review_check_supervisor.py")
 
 
-@pytest.mark.parametrize("supervisor", ["review_check_supervisor.py", "codex_review_supervisor.py"])
-def test_process_inspection_requests_unlimited_command_width(tmp_path, monkeypatch, supervisor):
+def test_process_inspection_requests_unlimited_command_width(tmp_path, monkeypatch):
+    supervisor = SUPERVISOR.name
     lifecycle = ReviewProcessLifecycle(tmp_path / ("long-workspace-" * 10), supervisor=supervisor)
     command = ("/very/long/interpreter/" + "nested/" * 40
                + f"python {SUPERVISOR.with_name(supervisor)} supervise {lifecycle.root}/attempt 3 5 python -c pass")

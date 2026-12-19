@@ -374,7 +374,7 @@ def test_fresh_install_routes_intermediate_context_before_final_validation(seed,
         assert instructions.index("### Step A.2a:") < instructions.index("### Step A.2b:")
         assert "serve_review_context" in instructions
     else:
-        assert "python3 .map/scripts/codex_review_runner.py" in instructions
-        assert "rerun the same command" in instructions
+        assert 'spawn_agent(agent_type="review-reader"' in instructions
+        assert "capture_review_output" in instructions
     continuation = "Task(resume=<same agent_id>" if provider == "claude" else "followup_task(target=<same agent_id>"
     assert continuation in (skill.parent / "review-reference.md").read_text()

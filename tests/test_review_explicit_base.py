@@ -499,9 +499,9 @@ def test_native_missing_security_is_explicit_not_a_clear_review(tmp_path):
 def test_rendered_skill_admission_extracts_base_without_parsing_free_prose(provider, flag, monkeypatch):
     relative = "skills/map-review/SKILL.md" if provider == "claude" else "codex/skills/map-review/SKILL.md"
     text = (ROOT / "src/mapify_cli/templates" / relative).read_text()
-    blocks = re.findall(r"<<'PY'\n(.*?)\nPY", text, flags=re.DOTALL)
+    blocks = re.findall(r"python3 -c '\n([^']*)\n' ", text, flags=re.DOTALL)
     blocks = [block for block in blocks if '"begin_review_run"' in block]
-    assert len(blocks) == 1, "Expected one executable admission heredoc"
+    assert len(blocks) == 1, "Expected one admission command"
     prose = f"review user's path, don't change wording {flag}"
     calls = []
 

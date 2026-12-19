@@ -35,7 +35,9 @@ from mapify_cli.delivery.agent_generator import (
 )
 from mapify_cli.delivery.managed_file_copier import (
     DriftReport,
+    compute_hash,
     copy_managed_file,
+    extract_metadata,
 )
 from mapify_cli.delivery.retired_hooks import (
     copy_claude_settings,
@@ -479,6 +481,22 @@ def _preserve_legacy_review_transport(map_dir: Path) -> None:
         atomic_write_text(snapshot, json.dumps(scripts, sort_keys=True))
 
 
+def _remove_retired_review_scripts(directory: Path) -> None:
+    if directory.is_symlink() or directory.parent.is_symlink():
+        return
+    for component in ("runner", "host", "budget", "checkpoint", "progress", "supervisor"):
+        path = directory / f"codex_review_{component}.py"
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            metadata, source = extract_metadata(path.read_bytes().decode("utf-8"), ".py")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if (isinstance(metadata, dict) and metadata.get("generated_by") == "mapify-cli"
+                and metadata.get("template_hash") == compute_hash(source)):
+            path.unlink()
+
+
 def _copy_map_path(src: Path, dest: Path, version: str) -> int:
     """Install a map-tools path into .map/ fully-managed (fenced=False), +x scripts.
 
@@ -490,6 +508,7 @@ def _copy_map_path(src: Path, dest: Path, version: str) -> int:
     if src.is_dir():
         if dest.name == "scripts" and dest.parent.name == ".map" and dest.is_dir():
             _preserve_legacy_review_transport(dest.parent)
+            _remove_retired_review_scripts(dest)
         for child in sorted(src.rglob("*")):
             if not child.is_file():
                 continue

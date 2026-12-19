@@ -136,6 +136,7 @@ def _capture_roster(
     round_id: str,
     *,
     branch: str = "feature",
+    ordering: str = "",
     monitor_payload: dict[str, Any] | None = None,
     role_payloads: dict[str, dict[str, Any]] | None = None,
     adversarial_payloads: dict[str, dict[str, Any]] | None = None,
@@ -207,8 +208,9 @@ def _capture_roster(
             state = runner.bind_review_context(
                 role,
                 entry["context_transport"]["context_id"],
-                f"agent-{round_id}-{role}",
+                f"agent-{round_id}-{role}-{ordering}",
                 round_id,
+                ordering=ordering,
                 branch=branch,
             )
             assert state["status"] == "context_pending", (role, state)
@@ -248,10 +250,10 @@ def _capture_roster(
         )
         encoded = json.dumps(payload)
         captured_raw[role] = encoded
-        captured = runner.capture_review_output(role, encoded, round_id, branch=branch)
+        captured = runner.capture_review_output(role, encoded, round_id, branch=branch, ordering=ordering)
         assert captured["status"] == "success", (role, captured)
 
-    if admission.get("review_mode") == "adversarial":
+    if admission.get("review_mode") in {"adversarial", "compare_orderings"}:
         agg = runner.aggregate_adversarial_findings(
             blind_json=captured_raw.get("blind", ""),
             edge_case_json=captured_raw.get("edge_case", ""),
@@ -263,7 +265,7 @@ def _capture_roster(
             },
         )
         agg_captured = runner.capture_review_output(
-            "adversarial", json.dumps(agg), round_id, branch=branch
+            "adversarial", json.dumps(agg), round_id, branch=branch, ordering=ordering
         )
         assert agg_captured["status"] == "success", agg_captured
 

@@ -1,8 +1,6 @@
 """Every scheduled reviewer of every shard fits the per-reviewer budget the planner promised (#642)."""
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -15,21 +13,6 @@ __all__ = ["repo"]
 
 BUDGET = 260_000
 CODEX_BUDGET = 560_000
-
-
-def codex_rubrics():
-    """The bundled role rubrics the Codex runner inlines into every normal-review prompt."""
-    path = Path(runner.__file__).with_name("codex_review_runner.py")
-    spec = importlib.util.spec_from_file_location("codex_review_runner_under_test", path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    try:
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
-    return module.ROLE_RUBRICS
 
 
 def seed_near_full_shards(files=24, lines=200):
@@ -77,8 +60,7 @@ def check_round(provider, arguments, monkeypatch, label):
     built_any = 0
     for shard in admitted["shard_ids"]:
         if "monitor" in reviewers:
-            built = runner.build_review_prompts(branch="feature", shard=shard, pack_sources=codex,
-                                                role_rubrics=codex_rubrics() if codex else None)
+            built = runner.build_review_prompts(branch="feature", shard=shard, pack_sources=codex)
             assert_fits(built, budget, (label, shard, "normal"))
             assert {"monitor", "predictor", "user_experience", "maintainer"} <= set(built["prompts"])
             assert "evaluator" not in built["prompts"]
@@ -176,7 +158,7 @@ def test_late_reports_fit_admitted_codex_context_and_preserve_frozen_evidence(re
     bundle = runner._review_compact_bundle("feature")
     for shard in shards:
         built = runner.build_review_prompts(branch="feature", review_bundle_text=bundle, shard=shard["id"],
-                                            pack_sources=True, role_rubrics=codex_rubrics())
+                                            pack_sources=True)
         assert_fits(built, budget, shard["id"])
         overhead = measure([], set(shard["files"]) if sharded else None)
         estimate = overhead["total"] + sum(sizes[name] for name in shard["files"])

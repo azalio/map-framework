@@ -318,9 +318,8 @@ def test_review_skill_capture_and_quick_dispatch_follow_admitted_roster(provider
         fanout = text.split("2. Fan-out:", 1)[1].split("3. Validate:", 1)[0]
         assert "for every role in the admitted roster" in fanout
     else:
-        assert "codex_review_runner.py" in text
-        driver = (root / "map/scripts/codex_review_runner.py").read_text()
-        assert 'roles = list(binding["scheduled_reviewers"])' in driver
+        assert 'spawn_agent(agent_type="review-reader"' in text
+        assert 'Capture each validated report' in text
     assert "`user_experience`, `maintainer`, `security`; plus" not in text
     if provider == "claude":
         aggregate = text.split("4. Aggregate:", 1)[1].splitlines()[0]
@@ -328,9 +327,8 @@ def test_review_skill_capture_and_quick_dispatch_follow_admitted_roster(provider
         assert "[--security <path> when admitted]" in aggregate
     else:
         quick = text.split("### Quick reference", 1)[1].split("## Phase B:", 1)[0]
-        assert "Builds prompts, validates reports and captures the aggregate for the admitted roster" in quick
-        assert "aggregate_adversarial_findings" not in quick
-
+        assert "for every role in the admitted roster" in quick
+        assert "aggregate_adversarial_findings" in quick
 
 @pytest.mark.parametrize("document", [
     "README.md", "docs/ARCHITECTURE.md",

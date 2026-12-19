@@ -79,7 +79,7 @@ During Step A.1b `create_review_bundle`, `map_review_diff_hygiene_sensor.py` ins
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.
 
-Human consent is a separate snapshot/policy/action-bound `review_consent` hold in the existing durable store. Verified human provenance is currently unavailable: host UI answers, transcripts and caller JSON do not establish it. Never call `decide_approval_hold` to discharge review consent, or reinterpret auto mode, agent votes or successful checks as consent. Report the pending hold in both modes. In strict mode stop before review-ready; do not burn additional review rounds waiting. The strict ready gate remains blocked even when legacy ledger enforcement is disabled. Shadow holds do not add blockers and must never be reported as consent. Positive human ingress remains incomplete under #523; Legacy native Codex capability remains unverified under #526; the runner-owned app-server path requires per-reader host probes.
+Human consent is a separate snapshot/policy/action-bound `review_consent` hold in the existing durable store. Verified human provenance is currently unavailable: host UI answers, transcripts and caller JSON do not establish it. Never call `decide_approval_hold` to discharge review consent, or reinterpret auto mode, agent votes or successful checks as consent. Report the pending hold in both modes. In strict mode stop before review-ready; do not burn additional review rounds waiting. The strict ready gate remains blocked even when legacy ledger enforcement is disabled. Shadow holds do not add blockers and must never be reported as consent. Positive human ingress remains incomplete under #523.
 
 Shadow consent-store errors are reported in admission output and persisted in the review ledger when writable; they do not deny admission or ready. Never reset a corrupt hold store: existing generic hold blockers remain enforced. Strict consent-store errors still fail closed. Gate configuration is read from the pinned trusted revision independently of `REVIEW.md` content validation; invalid root/area policy cannot downgrade a strict configuration.
 
@@ -96,10 +96,7 @@ with its ID and a reason. A review outside the harness cannot supply a ledger ve
 
 ## Native collection
 
-For `MAP_REVIEW_HOST=native` the operator decides whether to trust the active
-harness. Neither a named profile nor separate read-only certification is required.
-Request read-only review; never claim enforced isolation. Unverified capability
-allows publishing findings, not approval. Never launch the Codex driver as fallback.
+Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harnesses that use this skill. Codex launches `review-reader` with `spawn_agent`. Other harnesses use their own read-only subagents. A named profile is optional for `native`. The ledger records the available profile and marks runtime isolation `unverified`. This permits `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
 
 1. For each admitted ordering and shard, run `python3 .map/scripts/map_step_runner.py`
    with `build_review_prompts --review-preferences "<preferences>"` or, instead,
@@ -128,66 +125,14 @@ allows publishing findings, not approval. Never launch the Codex driver as fallb
    `capture_review_output --reviewer <role>` for each successful admitted role.
    Require `status=success` for that role and round before including its file;
    aggregate capture alone cannot establish independent evidence. After individual
-   captures, run `aggregate_adversarial_findings` with one `--<dashed-role> <path>`
-   per successfully captured role. Omit missing, invalid, unfinalized or uncaptured
-   responses; if security was admitted but failed, pass
-   `--security-not-run` instead of `--security`. Check failed roles are `not_run`;
-   retain peer findings but report INCOMPLETE. Pipe the complete tagged
+   captures, run `aggregate_adversarial_findings --from-captures <round-id>`
+   with the same ordering and shard. In manual file mode, use `--security-not-run`
+   for a missing scheduled security report. Check that failed roles are `not_run`.
+   Keep the other findings and report INCOMPLETE. Pipe the complete tagged
    aggregate to `capture_review_output --reviewer adversarial`. Every capture needs
    `--round-id <id>`, plus `--ordering <label>` and `--shard <id>` when applicable.
    Verify published receipts before presentation. Keep verification and ledger gates.
 
-## Codex collection timeouts
-
-The normal and adversarial drivers default to progress mode. Supply each option
-at most once, in finite positive seconds. The earliest applicable limit wins.
-
-| Driver option | Default | Scope |
-|---|---:|---|
-| `--delivery-timeout` | 900 | Accumulated delivery per ordering, reviewer and shard |
-| `--review-timeout` | 900 | Analysis and corrections after acknowledged delivery and receipt of the finalization request |
-| `--inactivity-timeout` | 120 | Waiting since the last verified advance in that job |
-| `--host-timeout` | 60 | Each bounded host operation, including startup |
-| `--overall-timeout` | 7200 | Active round time including setup, reconnects and backoff |
-
-Only verified advances such as a newly acknowledged range or new final-answer
-bytes reset inactivity. Heartbeats and replays earn no time. A bounded host
-operation pauses idle and delivery charging. Review and overall deadlines still apply.
-Execution checks retain their own admitted limits.
-
-Explicit `--timeout 900` selects legacy mode with a fresh ceiling per RPC and
-turn, a 60-second host bound and a 7200-second round cap. Never combine it with
-progress options. A pre-budget session gets a finite account on its first
-compatible run. Subsequent invocations retain the saved mode, limits and usage.
-
-Read the latest output and the matching `.map/<branch>/codex-review-progress.json`.
-Compare `completed` captures with `scheduled` jobs and check required and advisory
-counts separately. Only the ledger gate decides the verdict.
-
-1. Check `cleanup` first. If pending or blocked, wait for
-   `.map/<branch>/codex-review-supervisor.json` to report `cleanup: complete`.
-   Match `round_id`, `generation` and `owner_id` to the outstanding
-   `.map/<branch>/codex-review-owner.json` marker. A restart can time out
-   before admission while checking prior cleanup, leaving those fields blank
-   in the new progress record. Reconcile the saved budget only after the match.
-   Never remove the lock or start another driver concurrently.
-2. Read `reason`, `resumable` and `recovery`. Resolve any refusal first. Verify the
-   same admission, snapshot, policy, reader access and checks. After a clean pause
-   with time left, rerun the driver with the same candidate IDs, if any.
-3. If recovery permits an extension, obtain the operator's explicit larger
-   absolute limits and reason. For example, after exhausting 900 seconds of delivery,
-   an operator can allow 1200 seconds total for delivery.
-
-```bash
-python3 .map/scripts/codex_review_runner.py --delivery-timeout 1200 --extend-reason "Allow time for remaining context"
-```
-
-The audit records old and new limits, reason and UTC time. Repeating the request
-adds no credit. If startup failed before a budget existed, restore ledger access
-and set an initial limit without `--extend-reason`. After an uncertain exit, follow
-the driver's reconciliation instructions. A legacy crash or exhausted fixed
-backstop requires explicit abandonment and fresh admission. Never edit checkpoints,
-transfer approvals or resume a terminal round.
 
 
 ## Section Rubrics
@@ -333,12 +278,6 @@ without consuming a round; the prompt builders recheck exact bytes and return no
 Split the change, exclude generated files or raise the budget.
 
 ## Compare Orderings
-
-For supported Codex reviews, `codex_review_runner.py` performs binding, delivery,
-ACK, finalization and capture, including both compare orderings. Do not perform
-these steps manually. The manual collection instructions below apply only to
-Claude and the legacy unverified native-reader path. Keep the comparison/report
-steps after the driver completes.
 
 When `--compare-orderings` is set, begin the invocation once, then collect with
 `ORDERING_LABEL=default` and `ORDERING_LABEL=reverse` set in each capture call.
@@ -609,12 +548,6 @@ decision table (`review_verdict_table.v1`) and writes:
 
 ### Parent-served context loop (Step A.2a)
 
-For supported Codex reviews, `codex_review_runner.py` performs binding, delivery,
-ACK, finalization and capture, including both compare orderings. Do not perform
-these steps manually. The manual collection instructions below apply only to
-Claude and the legacy unverified native-reader path. Keep the comparison/report
-steps after the driver completes.
-
 The role reviewers run in the SAME fan-out but with isolated context: they see
 the diff and the bundle, never the other reviewers' output. They inspect supplied
 base/current source and changed-hunk attribution — the user role checks the old
@@ -766,16 +699,14 @@ as `not_context_request`, carrying the post-delivery `context_receipt`, and
 validated against the final role schema is eligible for capture. A denied or stale context request leaves collection incomplete.
 
 Pass each scheduled reviewer's JSON envelope verbatim to `capture_review_output`
-using a quoted heredoc. The command writes the report and publishes its receipt.
+through stdin in the same shell that holds the response. The command writes the report and publishes its receipt.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
 BRANCH_DIR=".map/$BRANCH"
 REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' "$BRANCH_DIR/review-mode.json")
-python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor \
-  --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} <<'MONITOR_EOF'
-<paste the Monitor JSON envelope verbatim>
-MONITOR_EOF
+printf '%s' "$MONITOR_OUTPUT" | python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor \
+  --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
 ```
 
 Repeat for each admitted role. In normal compare mode, capture each role in
@@ -824,9 +755,7 @@ words, 2-5 sentences and at most 1200 characters each. The schema lives once in
   claims, so it must say what it read. On the native relay,
   `aggregate_adversarial_findings` turns a missing paraphrase into `parse_error`
   (no `raw`), which the capture keeps and the ledger treats as an incomplete review.
-  The Codex driver (`codex_review_runner.py`) checks every reader's final JSON,
-  hunters included, asks the same reader to correct malformed output, and retries
-  the affected portion while retaining completed reports.
+  Ask the reader to correct invalid output once. Keep the other readers’ reports.
 - Sharded rounds keep each shard's paraphrase under `paraphrases` in the merged
   envelope; the base `paraphrase` stays valid.
 - The ledger writes `reviewer_paraphrases` (keyed by reviewer, `reverse:<id>` for the
@@ -927,23 +856,7 @@ Restoration requires original source references and no unresolved role-contract 
 A source-free candidate can still be refuted with parent-supplied current/base evidence;
 otherwise leave it unresolved. A different defect gets its own finding.
 
-For Codex, a plain driver rerun reuses valid captures. To obtain revised outputs
-after an all-clear pass, use the pending round's explicit recheck path:
-
-```bash
-python3 .map/scripts/codex_review_runner.py --branch <branch> --recheck-candidate RVC-<id>
-```
-
-Repeat `--recheck-candidate` for a bounded batch (at most 16 KiB of hypothesis data).
-The driver rejects unknown/stale candidates and terminal rounds, resumes the admitted
-readers, preserves source-access/capability checks, and obtains new captures for the
-applicable scheduled reviewers. In adversarial mode these remain separate readers
-and the usual independent evidence quorum still applies. Hypotheses are supplied
-without other reviewers' conclusions. Never hand-edit captures to manufacture a
-restored finding. Retry interrupted rechecks with the same candidate IDs.
-For Claude, re-invoke the applicable existing scheduled reviewers against the same
-admitted snapshot and capture their complete revised envelopes with the usual
-round/ordering/shard identity; collect independent captures for adversarial quorum.
+Send each candidate hypothesis to the applicable scheduled readers in the pending round. Keep their judgments independent. Give each reader the same admitted snapshot and capture its complete revised envelope with the original round, ordering and shard. For adversarial reviews, capture each role before rebuilding and capturing the aggregate. Preserve the independent evidence quorum.
 After recapture, rewrite the ledger, then use its fresh finding IDs and candidate
 bindings in the parent audit. Recapture alone does not certify restoration.
 

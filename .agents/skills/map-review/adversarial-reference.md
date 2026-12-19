@@ -24,32 +24,85 @@ patch is required. Do not downgrade ownership defects to file moves. A finding t
 fill all five appears in `contract_incomplete` and stays in `ledger_findings`.
 It is not counted as a proved defect; IMPORTANT/CRITICAL incompleteness still
 requires escalation and prevents PROCEED.
+Follow [Native collection](review-reference.md#native-collection). In other harnesses, use the active harness’s equivalent of `spawn_agent` and `followup_task`.
 
-## Steps B.adversarial.0–3: Select the admitted host
-
-**Native:** follow [Native collection](review-reference.md#native-collection) with the adversarial builder and aggregate. Skip the Codex block and continue at B.adversarial.4.
-
-### Codex only
-
-After admission and immutable bundle creation, run:
+## Step B.adversarial.0: Build adversarial review prompts
 
 ```bash
-[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1
-python3 .map/scripts/codex_review_runner.py
+BRANCH=$(python3 .map/scripts/map_utils.py branch)
+BRANCH_DIR=".map/$BRANCH"
+QUICK_ARG=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("--quick" if "edge_case" not in d["scheduled_reviewers"] else "")' "$BRANCH_DIR/review-mode.json") || exit 1
+
+ADV_PROMPTS_JSON=$(python3 .map/scripts/map_step_runner.py build_adversarial_review_prompts $QUICK_ARG ${SHARD:+--shard "$SHARD"})
+
+BLIND_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("blind",{}).get("prompt",""))')
+BLIND_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("blind",{}).get("description",""))')
+
+EDGE_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("edge_case",{}).get("prompt",""))')
+EDGE_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("edge_case",{}).get("description",""))')
+
+ACCEPTANCE_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("acceptance",{}).get("prompt",""))')
+ACCEPTANCE_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("acceptance",{}).get("description",""))')
+
+USER_EXPERIENCE_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("user_experience",{}).get("prompt",""))')
+USER_EXPERIENCE_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("user_experience",{}).get("description",""))')
+
+MAINTAINER_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("prompt",""))')
+MAINTAINER_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("description",""))')
+SECURITY_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prompts",{}).get("security",{}).get("prompt",""))')
 ```
 
-The driver reads the admitted roster, creates independent environment-free threads,
-probes each host boundary, serves only each role's permitted immutable context,
-validates individual reports and captures the tagged adversarial aggregate. Blind
-remains diff-only. Compare-orderings uses separate thread/session/receipt sets.
-Poll the running command while it reconnects. Keep the same admitted round pending
-on timeout. Check `.map/<branch>/codex-review-progress.json` against the latest
-driver output and follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts).
-Resume only after confirmed cleanup with unchanged inputs and sufficient time.
-Do not spawn native readers, copy chunks through the parent, or promote an unverified
-probe. See SKILL.md Step A.2 for the capability and recovery contract. Read the
-captured `review-agent-adversarial.json` (or both review-collections in compare mode)
-for presentation, then proceed below.
+## Step B.adversarial.1: Launch the admitted reviewers
+
+```text
+# Dispatch only scheduled roles.
+# <n> increments on every dispatch in the run.
+
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_blind_<n>", message=BLIND_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_edge_case_<n>", message=EDGE_PROMPT)  # when scheduled
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_acceptance_<n>", message=ACCEPTANCE_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_user_experience_<n>", message=USER_EXPERIENCE_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_maintainer_<n>", message=MAINTAINER_PROMPT)
+If security is in admitted roster: spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_security_<n>", message=SECURITY_PROMPT)
+```
+
+Codex dispatch rules:
+
+- `<n>` increments on every dispatch in the run (including the Step A.2b truncation retry, the Step B.adversarial.2 re-invoke, and the second `--compare-orderings` collection), so every call gets a unique `task_name`.
+- Each call sends its generated prompt as `message`, plus a reminder that the reviewer is read-only and may return intermediate `context_request` JSON before its required final output.
+- Wait for all dispatched reviewers and map each final JSON back to `BLIND_OUTPUT`, `EDGE_OUTPUT`, `ACCEPTANCE_OUTPUT`, `USER_EXPERIENCE_OUTPUT`, and `MAINTAINER_OUTPUT`.
+- If concurrency is unavailable, make the same calls sequentially.
+- Never replace independent review with parent-session personas.
+- Codex uses `review-reader` for every role. Keep shell access disabled.
+
+## Step B.adversarial.2: Validate reviewer outputs
+
+First apply Step A.2a's `serve_review_context` loop to every response, using the
+original role key (`blind`, `edge_case`, `acceptance`, `user_experience` or
+`maintainer`, or `security` when scheduled) and continuing the same agent. Context requests are intermediate.
+Never aggregate them or count them as malformed final responses. This also applies
+to retries and both independent `--compare-orderings` collections.
+
+Only after `status: not_context_request`, require valid JSON matching the adversarial finding schema, opening with `paraphrase={change,existing_system}` (2-5 sentences, at most 1200 characters each). Check each one with `detect_truncated_agent_output --agent <role>` (hunters included: `--agent blind|edge_case|acceptance`). If any final reviewer output is truncated, invalid JSON or lacks a valid paraphrase:
+- Log the failure
+- Re-invoke that specific reviewer ONCE with the same prompt plus `build_json_retry_prompt --agent <role> --errors '<reasons>'`
+- If still invalid, record the reviewer as `parse_error` and continue with remaining reviewers (the aggregator also marks a reviewer without a valid paraphrase as `parse_error`)
+
+Before presenting findings, compare each reviewer's paraphrase with the PR/task intent; a misread is a `paraphrase_mismatch` objection on that reviewer's findings (review-reference.md § Reviewer paraphrase check).
+
+## Step B.adversarial.3: Aggregate findings
+
+Capture each validated report with `capture_review_output --reviewer <role>` before aggregation. Keep the same round, ordering and shard. Use `--from-captures` to read only the reports that match the roster and their recorded hashes. The aggregate marks missing scheduled roles as `not_run` and keeps the other readers’ findings.
+
+```bash
+BRANCH=$(python3 .map/scripts/map_utils.py branch) || exit 1
+REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json") || exit 1
+set -o pipefail
+python3 .map/scripts/map_step_runner.py aggregate_adversarial_findings \
+  --from-captures "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} | \
+  python3 .map/scripts/map_step_runner.py capture_review_output \
+  --reviewer adversarial --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
+```
 
 ## Step B.adversarial.4: Present unified adversarial report
 

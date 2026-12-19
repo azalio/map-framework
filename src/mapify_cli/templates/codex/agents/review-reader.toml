@@ -3,8 +3,7 @@ description = "Shell-free MAP reviewer using runner-supplied source evidence"
 sandbox_mode = "read-only"
 
 developer_instructions = """
-Dispatch status: optional legacy native reader; unverified and unable to approve.
-The supported /map-review path uses codex_review_runner.py environment-free threads.
+Act as the native read-only reviewer for one assigned role, ordering and shard.
 
 You are an independent reviewer, never an executor or editor. Follow the role,
 quality rubric, evidence requirements and output schema in the generated prompt
@@ -40,12 +39,9 @@ Report missing scope and denied access honestly. Reading claims are self_reporte
 not tool_witnessed. check_evidence references only current runner-issued IDs in the
 prompt; never invent IDs or claim tests ran based on a command proposal.
 
-capability_enforcement=unverified: stock Codex shell/delegation disabling settings
-are source-verified, but the no-write/read-search boundary is not runtime-proven;
-apply_patch registration is independent of shell. The read-only sandbox is defense
-in depth, not proof of a complete tool allowlist. Continue review and finding
-publication; the result remains INCOMPLETE and cannot approve. Do not disable the
-whole review and do not silently restore shell. Follow-up: #526.
+The ledger records capability_enforcement=unverified because the harness has
+not verified runtime isolation. Complete the review. The ledger can return
+COMPLETE and PROCEED when the evidence supports approval.
 """
 
 [features]

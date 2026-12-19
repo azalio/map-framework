@@ -30,7 +30,7 @@ ARCHITECTURE = REPO / "docs" / "ARCHITECTURE.md"
 # invocable manually via Task(subagent_type="<name>"). Each MUST carry a
 # "Dispatch status:" annotation in its template so the undispatched state is deliberate.
 DOCUMENTED_OPTIONAL_AGENTS = {"documentation-reviewer"}
-CODEX_DOCUMENTED_OPTIONAL_AGENTS = {"documentation-reviewer", "review-reader"}
+CODEX_DOCUMENTED_OPTIONAL_AGENTS = {"documentation-reviewer"}
 
 _DISPATCH_RE = re.compile(r'subagent_type=["\']([a-z0-9-]+)["\']')
 CODEX_SKILLS_RENDERED = REPO / ".agents" / "skills"
@@ -98,8 +98,7 @@ def test_every_codex_agent_is_dispatched_or_documented_optional():
     assert not silent_orphans, (
         f"Codex role(s) have no agent_type dispatch site or optional annotation: {sorted(silent_orphans)}"
     )
-    assert "review-reader" not in dispatched
-    assert "codex_review_runner.py" in (CODEX_SKILLS_RENDERED / "map-review/SKILL.md").read_text()
+    assert "review-reader" in dispatched
 
 
 def test_codex_optional_agents_exist_and_are_annotated():

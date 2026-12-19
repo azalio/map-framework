@@ -27,34 +27,8 @@ It is not counted as a proved defect; IMPORTANT/CRITICAL incompleteness still
 requires escalation and prevents PROCEED.
 
 [%- if PROVIDER == "codex" %]
-
-## Steps B.adversarial.0–3: Select the admitted host
-
-**Native:** follow [Native collection](review-reference.md#native-collection) with the adversarial builder and aggregate. Skip the Codex block and continue at B.adversarial.4.
-
-### Codex only
-
-After admission and immutable bundle creation, run:
-
-```bash
-[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1
-python3 .map/scripts/codex_review_runner.py
-```
-
-The driver reads the admitted roster, creates independent environment-free threads,
-probes each host boundary, serves only each role's permitted immutable context,
-validates individual reports and captures the tagged adversarial aggregate. Blind
-remains diff-only. Compare-orderings uses separate thread/session/receipt sets.
-Poll the running command while it reconnects. Keep the same admitted round pending
-on timeout. Check `.map/<branch>/codex-review-progress.json` against the latest
-driver output and follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts).
-Resume only after confirmed cleanup with unchanged inputs and sufficient time.
-Do not spawn native readers, copy chunks through the parent, or promote an unverified
-probe. See SKILL.md Step A.2 for the capability and recovery contract. Read the
-captured `review-agent-adversarial.json` (or both review-collections in compare mode)
-for presentation, then proceed below.
-
-[%- else %]
+Follow [Native collection](review-reference.md#native-collection). In other harnesses, use the active harness’s equivalent of `spawn_agent` and `followup_task`.
+[%- endif %]
 
 ## Step B.adversarial.0: Build adversarial review prompts
 
@@ -79,34 +53,36 @@ USER_EXPERIENCE_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json
 
 MAINTAINER_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("prompt",""))')
 MAINTAINER_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("description",""))')
+SECURITY_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prompts",{}).get("security",{}).get("prompt",""))')
 ```
 
-## Step B.adversarial.1: Launch all five in parallel (fan-out)
+## Step B.adversarial.1: Launch the admitted reviewers
 
 ```text
 [%- if PROVIDER == "claude" %]
-# Launch all five reviewers in parallel — they are fully independent
-# with no shared context. Wait for all to complete before aggregation.
+# Use a separate context for each scheduled role.
 
 Task(subagent_type="review-reader", description=BLIND_DESC, prompt=BLIND_PROMPT)
 # Save output as BLIND_OUTPUT
 Task(subagent_type="review-reader", description=EDGE_DESC, prompt=EDGE_PROMPT)
-# Save output as EDGE_OUTPUT  (skip if --quick)
+# Save output as EDGE_OUTPUT when scheduled.
 Task(subagent_type="review-reader", description=ACCEPTANCE_DESC, prompt=ACCEPTANCE_PROMPT)
 # Save output as ACCEPTANCE_OUTPUT
 Task(subagent_type="review-reader", description=USER_EXPERIENCE_DESC, prompt=USER_EXPERIENCE_PROMPT)
 # Save output as USER_EXPERIENCE_OUTPUT
 Task(subagent_type="review-reader", description=MAINTAINER_DESC, prompt=MAINTAINER_PROMPT)
 # Save output as MAINTAINER_OUTPUT
+If security is in admitted roster: Task(subagent_type="review-reader", description="Independent security review", prompt=SECURITY_PROMPT)
 [%- else %]
-# Dispatch all five reviewers together — they are fully independent.
+# Dispatch only scheduled roles.
 # <n> increments on every dispatch in the run.
 
-spawn_agent(agent_type="review-reader", task_name="map_review_blind_<n>", message=BLIND_PROMPT)
-spawn_agent(agent_type="review-reader", task_name="map_review_edge_case_<n>", message=EDGE_PROMPT)  # skip if --quick
-spawn_agent(agent_type="review-reader", task_name="map_review_acceptance_<n>", message=ACCEPTANCE_PROMPT)
-spawn_agent(agent_type="review-reader", task_name="map_review_user_experience_<n>", message=USER_EXPERIENCE_PROMPT)
-spawn_agent(agent_type="review-reader", task_name="map_review_maintainer_<n>", message=MAINTAINER_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_blind_<n>", message=BLIND_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_edge_case_<n>", message=EDGE_PROMPT)  # when scheduled
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_acceptance_<n>", message=ACCEPTANCE_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_user_experience_<n>", message=USER_EXPERIENCE_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_maintainer_<n>", message=MAINTAINER_PROMPT)
+If security is in admitted roster: spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_security_<n>", message=SECURITY_PROMPT)
 [%- endif %]
 ```
 [%- if PROVIDER != "claude" %]
@@ -118,15 +94,15 @@ Codex dispatch rules:
 - Wait for all dispatched reviewers and map each final JSON back to `BLIND_OUTPUT`, `EDGE_OUTPUT`, `ACCEPTANCE_OUTPUT`, `USER_EXPERIENCE_OUTPUT`, and `MAINTAINER_OUTPUT`.
 - If concurrency is unavailable, make the same calls sequentially.
 - Never replace independent review with parent-session personas.
-- Every role uses `review-reader`; its generated prompt supplies the role-specific protocol, quality rubric and schema. No general-purpose fallback or shell restoration. Codex capability enforcement remains unverified: findings remain publishable, but completeness is INCOMPLETE and cannot approve.
+- Codex uses `review-reader` for every role. Keep shell access disabled.
 [%- endif %]
 
 ## Step B.adversarial.2: Validate reviewer outputs
 
 First apply Step A.2a's `serve_review_context` loop to every response, using the
 original role key (`blind`, `edge_case`, `acceptance`, `user_experience` or
-`maintainer`) and continuing the same agent. Context requests are intermediate;
-never aggregate them or count them as malformed final responses. This also applies
+`maintainer`, or `security` when scheduled) and continuing the same agent. Context requests are intermediate.
+Never aggregate them or count them as malformed final responses. This also applies
 to retries and both independent `--compare-orderings` collections.
 
 Only after `status: not_context_request`, require valid JSON matching the adversarial finding schema, opening with `paraphrase={change,existing_system}` (2-5 sentences, at most 1200 characters each). Check each one with `detect_truncated_agent_output --agent <role>` (hunters included: `--agent blind|edge_case|acceptance`). If any final reviewer output is truncated, invalid JSON or lacks a valid paraphrase:
@@ -138,45 +114,17 @@ Before presenting findings, compare each reviewer's paraphrase with the PR/task 
 
 ## Step B.adversarial.3: Aggregate findings
 
-Write each reviewer's raw JSON output to a temp file, then aggregate:
+Capture each validated report with `capture_review_output --reviewer <role>` before aggregation. Keep the same round, ordering and shard. Use `--from-captures` to read only the reports that match the roster and their recorded hashes. The aggregate marks missing scheduled roles as `not_run` and keeps the other readers’ findings.
 
 ```bash
-BRANCH=$(python3 .map/scripts/map_utils.py branch)
-BRANCH_DIR=".map/$BRANCH"
-RUN_MODE="$BRANCH_DIR/review-mode.json"
-QUICK_FLAG=$(python3 -c 'import json,sys; print("true" if "edge_case" not in json.load(open(sys.argv[1]))["scheduled_reviewers"] else "false")' "$RUN_MODE") || exit 1
-# In compare-orderings set ORDERING_LABEL=default or reverse in this call.
-if [ -n "${ORDERING_LABEL:-}" ]; then BRANCH_DIR="$BRANCH_DIR/review-collections/$ORDERING_LABEL"; fi
-mkdir -p "$BRANCH_DIR"
-cat > "$BRANCH_DIR/adversarial-blind.json" <<'BLIND_EOF'
-<paste the Blind JSON envelope verbatim>
-BLIND_EOF
-cat > "$BRANCH_DIR/adversarial-acceptance.json" <<'ACCEPTANCE_EOF'
-<paste the Acceptance JSON envelope verbatim>
-ACCEPTANCE_EOF
-cat > "$BRANCH_DIR/adversarial-user-experience.json" <<'USER_EOF'
-<paste the User Experience JSON envelope verbatim>
-USER_EOF
-cat > "$BRANCH_DIR/adversarial-maintainer.json" <<'MAINTAINER_EOF'
-<paste the Maintainer JSON envelope verbatim>
-MAINTAINER_EOF
-rm -f "$BRANCH_DIR/adversarial-edge.json"
-ADV_ARGS=(--blind "$BRANCH_DIR/adversarial-blind.json" --acceptance "$BRANCH_DIR/adversarial-acceptance.json"
-  --user-experience "$BRANCH_DIR/adversarial-user-experience.json" --maintainer "$BRANCH_DIR/adversarial-maintainer.json")
-if [ "$QUICK_FLAG" != "true" ]; then
-  cat > "$BRANCH_DIR/adversarial-edge.json" <<'EDGE_EOF'
-<paste the Edge Case JSON envelope verbatim>
-EDGE_EOF
-  ADV_ARGS+=(--edge-case "$BRANCH_DIR/adversarial-edge.json")
-fi
-REVIEW_ROUND_ID="${REVIEW_ROUND_ID:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' "$RUN_MODE")}"
+BRANCH=$(python3 .map/scripts/map_utils.py branch) || exit 1
+REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json") || exit 1
 set -o pipefail
 python3 .map/scripts/map_step_runner.py aggregate_adversarial_findings \
-  "${ADV_ARGS[@]}" | python3 .map/scripts/map_step_runner.py capture_review_output \
+  --from-captures "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} | \
+  python3 .map/scripts/map_step_runner.py capture_review_output \
   --reviewer adversarial --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
 ```
-
-[%- endif %]
 
 ## Step B.adversarial.4: Present unified adversarial report
 

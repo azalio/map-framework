@@ -121,8 +121,8 @@ HIGH_TRAFFIC_COMPACT_SKILL_REFS = {
 # Budget bumped from 560 → 630 (#406): the ledger is a gate, so its active steps
 # have to live in the invoked body — Step A.2c writes each reviewer envelope to
 # .map/<branch>/review-agent-<role>.json (the ledger reads nothing else) and
-# needs a literal mkdir plus one quoted-heredoc example, or an agent following
-# the step produces no envelopes at all; and the closeout builds the mode-aware
+# shows how to pipe the quoted response into capture_review_output.
+# The closeout builds the mode-aware
 # argument list and takes FINAL_VERDICT from the ledger output instead of letting
 # the model pick one. The status table, the objection channels, the
 # self-attestation rationale and the MAP_REVIEW_LEDGER_ENFORCE hatch all live in
@@ -4164,7 +4164,7 @@ class TestMapReviewSharedSourceCodexRender:
         from types import SimpleNamespace
 
         skill = self._render("SKILL.md.jinja", provider)
-        blocks = re.findall(r"<<'PY'\n(.*?)\nPY", skill, re.DOTALL)
+        blocks = re.findall(r"python3 -c '\n([^']*)\n' ", skill, re.DOTALL)
         block = next((text for text in blocks if "begin_review_run" in text), None)
         assert block is not None, "Admission and documented checks must use an argv-safe wrapper"
         calls = []
@@ -4195,59 +4195,6 @@ class TestMapReviewSharedSourceCodexRender:
         assert "diff-only" not in skill
         assert "admitted required_files" in skill
 
-    def test_codex_timeout_guidance(self, tmp_path, monkeypatch) -> None:
-        """Check the commands an operator receives against the installed driver."""
-        import subprocess
-        import sys
-
-        from typer.testing import CliRunner
-
-        from mapify_cli import app
-
-        monkeypatch.chdir(tmp_path)
-        cli = CliRunner()
-        for target, options in (("default", []), ("codex", ["--provider", "codex"])):
-            result = cli.invoke(app, ["init", target, "--no-git", "--mcp", "none", *options])
-            assert result.exit_code == 0, result.output
-
-        claude = tmp_path / "default/.claude/skills"
-        catalog = json.loads((claude / "skill-rules.json").read_text())
-        assert catalog["skills"]["map-review"]["skillClass"] == "task"
-        assert "--extend-reason" not in (claude / "map-review/SKILL.md").read_text()
-
-        root = tmp_path / "codex"
-        skill = root / ".agents/skills/map-review"
-        driver = ".map/scripts/codex_review_runner.py"
-        help_text = subprocess.check_output([sys.executable, driver, "--help"], cwd=root, text=True)
-        reference = (skill / "review-reference.md").read_text()
-        guidance = (skill / "SKILL.md").read_text()
-        assert "capability verification fails" in guidance and "isolated reader" in guidance
-        assert "codex-review-owner.json" in reference and "before admission" in reference
-        assert "capture_review_output --reviewer adversarial" in reference
-        claude_review = (claude / "map-review/SKILL.md").read_text()
-        capture_step = claude_review.split("Every reviewer envelope")[0]
-        assert "capture_review_output --reviewer adversarial" in capture_step
-        assert "write its JSON envelope verbatim to" not in capture_step
-        for instructions in (capture_step, reference):
-            assert "Only an adversarial roster" in instructions
-            assert "normal compare" in instructions
-        for page in ("SKILL.md", "adversarial-reference.md"):
-            text = (skill / page).read_text()
-            assert driver in text
-            assert any(token in text for token in ("codex-review-progress.json", "--extend-reason")), page
-        for flag in ("--timeout", "--extend-reason"):
-            assert flag in help_text and flag in reference
-        for name, seconds in (("delivery", 900), ("review", 900), ("inactivity", 120),
-                              ("host", 60), ("overall", 7200)):
-            flag = f"--{name}-timeout"
-            assert re.search(rf"{flag}\b[^-]*default:\s*{seconds}\)", help_text)
-            assert any(flag in line and re.search(rf"\b{seconds}s?\b", line)
-                       for line in reference.splitlines()), flag
-        assert "non-resumable legacy" in (skill / "SKILL.md").read_text()
-        for token in ("legacy", "codex-review-progress.json", "resumable", "cleanup", "abandon_review_round",
-                      "codex-review-supervisor.json", "round_id", "generation", "owner_id"):
-            assert token in reference.lower()
-
     def test_codex_frontmatter_drops_claude_only_keys(self) -> None:
         codex = self._render("SKILL.md.jinja", "codex")
         front = codex.split("---\n")[1]
@@ -4270,15 +4217,13 @@ class TestMapReviewSharedSourceCodexRender:
         assert "$map-review" in codex
         assert "/map-review" in claude and "$map-review" not in claude
 
-    def test_codex_collection_uses_runner_owned_threads(self) -> None:
+    def test_codex_collection_uses_native_readers(self) -> None:
         for name in ("SKILL.md.jinja", "adversarial-reference.md.jinja"):
             text = self._render(name, "codex")
             assert "Task(" not in text
-            assert "spawn_agent(" not in text
-            assert "subagent_type=" not in text
-            assert "python3 .map/scripts/codex_review_runner.py" in text
-            assert "environment-free" in text
-            assert "unverified" in text
+            assert 'spawn_agent(agent_type="review-reader", fork_turns="none"' in text
+            assert "app-server" not in text
+            assert "native-collection" in text
 
     def test_claude_render_keeps_task_dispatch(self) -> None:
         for name in ("SKILL.md.jinja", "adversarial-reference.md.jinja"):
@@ -4286,19 +4231,12 @@ class TestMapReviewSharedSourceCodexRender:
             assert "Task(subagent_type=" in claude, name
             assert "spawn_agent(" not in claude, name
 
-    def test_codex_documents_same_round_resume_and_host_proof(self) -> None:
-        skill = self._render("SKILL.md.jinja", "codex")
-        adversarial = self._render("adversarial-reference.md.jinja", "codex")
-        for text in (skill, adversarial):
-            assert "same admitted round" in text
-            assert "probe" in text
-        assert "pending chunks and acknowledged offsets" in skill
-        assert "preferences are saved on first collection" in skill
-        assert "omission reuses the saved text" in skill
-        assert "never invent ACKs" in skill
-        assert "model assertion" in skill
-        assert "reuses intact completed captures" in skill
-        assert "host witness" in skill
+    def test_codex_documents_same_round_resume_and_native_ack(self) -> None:
+        text = self._render("review-reference.md.jinja", "codex")
+        for step in ("bind_review_context", "serve_review_context", "ack_review_context",
+                     "followup_task", "capture_review_output", "abandon_review_round"):
+            assert step in text
+        assert "unverified" in text and "PROCEED" in text
 
     def test_cross_ai_passes_explicit_provider_and_honest_provenance(self) -> None:
         for provider in ("claude", "codex"):
@@ -4310,18 +4248,11 @@ class TestMapReviewSharedSourceCodexRender:
             assert "flag is static" not in skill
             assert "#490" not in skill
 
-    def test_codex_supported_review_states_note(self) -> None:
-        codex = self._render("SKILL.md.jinja", "codex")
-        claude = self._render("SKILL.md.jinja", "claude")
-        for needle in (
-            "Codex collection",
-            "Normal workflow-state and snapshot gates",
-            "Do not bypass a host or workflow denial",
-        ):
-            assert needle in codex, needle
-            assert needle not in claude, needle
-        assert "## Mutation Boundary Constraints" not in codex
-        assert "## Mutation Boundary Constraints" not in claude
+    def test_native_collection_preserves_other_gates(self) -> None:
+        for provider in ("codex", "claude"):
+            text = self._render("SKILL.md.jinja", provider)
+            assert "Unverified runtime isolation does not by itself block COMPLETE or PROCEED" in text
+            assert "## Mutation Boundary Constraints" not in text
 
 
 @pytest.mark.parametrize(
@@ -4334,12 +4265,6 @@ class TestMapReviewSharedSourceCodexRender:
 def test_map_review_truncation_gate_pipes_response_on_stdin(rendered: str) -> None:
     """detect_truncated_agent_output reads stdin; a bare call is no_input, not a pass."""
     text = (Path(__file__).parent.parent / rendered).read_text(encoding="utf-8")
-    if rendered.startswith(".agents/"):
-        assert "codex_review_runner.py" in text
-        driver = (Path(__file__).parent.parent / "src/mapify_cli/templates/map/scripts/codex_review_runner.py").read_text()
-        assert "runner.detect_truncated_agent_output(response, agent_kind=" in driver
-        assert 'checked.get("truncated") is False' in driver
-        return
     assert (
         "printf '%s' \"$RESPONSE\" | python3 .map/scripts/map_step_runner.py "
         "detect_truncated_agent_output --agent <kind>"

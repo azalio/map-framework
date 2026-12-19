@@ -79,7 +79,7 @@ During Step A.1b `create_review_bundle`, `map_review_diff_hygiene_sensor.py` ins
 
 New gates default to shadow diagnostics: no new blockers, no reduced existing safeguards. Strict opt-in is `review: {security_gates: strict}` in `.map/config.yaml` on the pinned trusted default branch, never PR-head/local config. In strict mode admission overrides quick/lightweight or reduced explicit rosters for sensitive/unknown changes. Dispatch every admitted reviewer, including the independent `security` role, and capture its own envelope for each ordering. Normal approval and execution checks cannot replace security coverage.
 
-Human consent is a separate snapshot/policy/action-bound `review_consent` hold in the existing durable store. Verified human provenance is currently unavailable: host UI answers, transcripts and caller JSON do not establish it. Never call `decide_approval_hold` to discharge review consent, or reinterpret auto mode, agent votes or successful checks as consent. Report the pending hold in both modes. In strict mode stop before review-ready; do not burn additional review rounds waiting. The strict ready gate remains blocked even when legacy ledger enforcement is disabled. Shadow holds do not add blockers and must never be reported as consent. Positive human ingress remains incomplete under #523; Legacy native Codex capability remains unverified under #526; the runner-owned app-server path requires per-reader host probes.
+Human consent is a separate snapshot/policy/action-bound `review_consent` hold in the existing durable store. Verified human provenance is currently unavailable: host UI answers, transcripts and caller JSON do not establish it. Never call `decide_approval_hold` to discharge review consent, or reinterpret auto mode, agent votes or successful checks as consent. Report the pending hold in both modes. In strict mode stop before review-ready; do not burn additional review rounds waiting. The strict ready gate remains blocked even when legacy ledger enforcement is disabled. Shadow holds do not add blockers and must never be reported as consent. Positive human ingress remains incomplete under #523.
 
 Shadow consent-store errors are reported in admission output and persisted in the review ledger when writable; they do not deny admission or ready. Never reset a corrupt hold store: existing generic hold blockers remain enforced. Strict consent-store errors still fail closed. Gate configuration is read from the pinned trusted revision independently of `REVIEW.md` content validation; invalid root/area policy cannot downgrade a strict configuration.
 
@@ -657,16 +657,14 @@ as `not_context_request`, carrying the post-delivery `context_receipt`, and
 validated against the final role schema is eligible for capture. A denied or stale context request leaves collection incomplete.
 
 Pass each scheduled reviewer's JSON envelope verbatim to `capture_review_output`
-using a quoted heredoc. The command writes the report and publishes its receipt.
+through stdin in the same shell that holds the response. The command writes the report and publishes its receipt.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
 BRANCH_DIR=".map/$BRANCH"
 REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' "$BRANCH_DIR/review-mode.json")
-python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor \
-  --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} <<'MONITOR_EOF'
-<paste the Monitor JSON envelope verbatim>
-MONITOR_EOF
+printf '%s' "$MONITOR_OUTPUT" | python3 .map/scripts/map_step_runner.py capture_review_output --reviewer monitor \
+  --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
 ```
 
 Repeat for each admitted role. In normal compare mode, capture each role in
@@ -715,9 +713,7 @@ words, 2-5 sentences and at most 1200 characters each. The schema lives once in
   claims, so it must say what it read. On the native relay,
   `aggregate_adversarial_findings` turns a missing paraphrase into `parse_error`
   (no `raw`), which the capture keeps and the ledger treats as an incomplete review.
-  The Codex driver (`codex_review_runner.py`) checks every reader's final JSON,
-  hunters included, asks the same reader to correct malformed output, and retries
-  the affected portion while retaining completed reports.
+  Ask the reader to correct invalid output once. Keep the other readers’ reports.
 - Sharded rounds keep each shard's paraphrase under `paraphrases` in the merged
   envelope; the base `paraphrase` stays valid.
 - The ledger writes `reviewer_paraphrases` (keyed by reviewer, `reverse:<id>` for the
@@ -818,23 +814,7 @@ Restoration requires original source references and no unresolved role-contract 
 A source-free candidate can still be refuted with parent-supplied current/base evidence;
 otherwise leave it unresolved. A different defect gets its own finding.
 
-For Codex, a plain driver rerun reuses valid captures. To obtain revised outputs
-after an all-clear pass, use the pending round's explicit recheck path:
-
-```bash
-python3 .map/scripts/codex_review_runner.py --branch <branch> --recheck-candidate RVC-<id>
-```
-
-Repeat `--recheck-candidate` for a bounded batch (at most 16 KiB of hypothesis data).
-The driver rejects unknown/stale candidates and terminal rounds, resumes the admitted
-readers, preserves source-access/capability checks, and obtains new captures for the
-applicable scheduled reviewers. In adversarial mode these remain separate readers
-and the usual independent evidence quorum still applies. Hypotheses are supplied
-without other reviewers' conclusions. Never hand-edit captures to manufacture a
-restored finding. Retry interrupted rechecks with the same candidate IDs.
-For Claude, re-invoke the applicable existing scheduled reviewers against the same
-admitted snapshot and capture their complete revised envelopes with the usual
-round/ordering/shard identity; collect independent captures for adversarial quorum.
+Send each candidate hypothesis to the applicable scheduled readers in the pending round. Keep their judgments independent. Give each reader the same admitted snapshot and capture its complete revised envelope with the original round, ordering and shard. For adversarial reviews, capture each role before rebuilding and capturing the aggregate. Preserve the independent evidence quorum.
 After recapture, rewrite the ledger, then use its fresh finding IDs and candidate
 bindings in the parent audit. Recapture alone does not certify restoration.
 
