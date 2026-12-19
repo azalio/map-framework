@@ -9396,15 +9396,21 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
 class _DeliveryLedger(dict):
     # Not serialized: a normal ledger write folds the latest progress back in.
     generation: str
+    observed_tips: str
 
 
 _PROGRESS_FIELDS = ('offsets', 'pending', 'finalization_token')
 
 
 def _review_chunk_progress(directory: Path, ledger: dict[str, Any]) -> None:
-    """Publish under the ledger lock. Only the first chunk installs a pointer."""
+    """Install a new pointer on first use or when the ledger's ref history changes."""
     row = ledger['convergence']['rounds'][-1]
     active = ledger.generation if isinstance(ledger, _DeliveryLedger) else ''
+    if isinstance(ledger, _DeliveryLedger) and ledger.observed_tips != json.dumps(
+        row.get('observed_ref_tips', []), sort_keys=True
+    ):
+        # Ref observations live in the ledger, not the sidecar. Stage both together.
+        active = ''
     generation = active or os.urandom(16).hex()
     sessions = row['context_sessions']
     progress = {'generation': generation, 'round_id': row['round_id'], 'sessions': {
@@ -9451,6 +9457,7 @@ def _review_restore_progress(directory: Path, ledger: dict[str, Any]) -> dict[st
         session.update(state)
     result = _DeliveryLedger(ledger)
     result.generation = generation
+    result.observed_tips = json.dumps(rounds[-1].get('observed_ref_tips', []), sort_keys=True)
     return result
 
 

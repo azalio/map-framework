@@ -68,6 +68,26 @@ def acknowledge(state, chunk):
                                     "delivery-round", branch="feature")
 
 
+@pytest.mark.parametrize("operation", ["serve", "ack"])
+def test_chunk_progress_persists_ref_advance(repository, operation):
+    git("branch", "runtime", "main")
+    state = bind(prepare(base_ref="runtime")["monitor"])
+    chunk = serve(state, chunk_bytes=32)
+    assert chunk["status"] == "context_response", chunk
+    if operation == "serve":
+        state = acknowledge(state, chunk)
+        assert state["status"] == "context_pending", state
+    git("checkout", "runtime")
+    git("commit", "--allow-empty", "-qm", "advance runtime")
+    git("checkout", "feature")
+    result = serve(state, chunk_bytes=32) if operation == "serve" else acknowledge(state, chunk)
+    assert result["status"] == ("context_response" if operation == "serve" else "context_pending"), result
+    ledger = runner._read_review_ledger(repository / ".map/feature")
+    assert ledger["convergence"]["rounds"][-1]["observed_ref_tips"] == [
+        {"base_tip": git("rev-parse", "runtime"), "policy_revision": git("rev-parse", "main")}
+    ]
+
+
 def test_chunk_progress_has_bounded_ledger_io(repository, monkeypatch):
     state = bind(prepare()['monitor'])
     directory = repository / '.map/feature'
