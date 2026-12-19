@@ -310,7 +310,9 @@ def test_cli_output_is_compact_and_reports_both_modes(check_workspace):
     assert "x" * 100 not in process.stdout and "context_files" not in admission["target"]
     assert admission["target"]["context_files_count"] >= 2
     assert admission["required_files"] == ["writer.py"]
-    stored = json.loads(check_workspace.read_text())["convergence"]["rounds"][0]["target"]
+    summary = json.loads(check_workspace.read_text())["convergence"]["rounds"][0]["target"]
+    assert "context_files" not in summary and "trusted_policy" not in summary
+    stored = json.loads(check_workspace.with_name(f"review-snapshot-{summary['review_snapshot_sha256']}.json").read_text())
     assert "context_files" in stored and stored["trusted_policy"]["files"][0]["content"]
     gate = ReviewProcessLifecycle(Path.cwd() / ".map").run(
         [sys.executable, str(RUNNER), "run_test_gate", "--check-id", "suite"])

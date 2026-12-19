@@ -1017,8 +1017,10 @@ _review_publish_guard: ContextVar[Callable[[dict], None] | None] = ContextVar("r
 def _write_json_file(path: Path, payload: dict | list) -> None:
     """Atomically write JSON payload to disk."""
     guard = _review_publish_guard.get()
-    if guard and path.name == "review-verdict-ledger.json" and isinstance(payload, dict):
-        guard(payload)
+    if path.name == "review-verdict-ledger.json" and isinstance(payload, dict):
+        if guard:
+            guard(payload)
+        payload = _review_snapshot_storage(path.parent, payload, writing=True)
     atomic_write_text(
         path,
         json.dumps(payload, indent=2, ensure_ascii=True) + "\n",
@@ -9299,6 +9301,88 @@ def _review_json(text: str) -> dict[str, Any]:
     return value
 
 
+def _review_snapshot_bytes(path: Path, digest: str) -> bytes:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Invalid review snapshot file")
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0))) as stream:
+        raw = stream.read()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Review snapshot digest mismatch")
+    return raw
+
+
+def _review_store_snapshot(directory: Path, raw: bytes, digest: str) -> None:
+    path = directory / f"review-snapshot-{digest}.json"
+    try:
+        _review_snapshot_bytes(path, digest)
+    except FileNotFoundError:
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory) as staged:
+            staged.write(raw)
+            staged.flush()
+            os.fsync(staged.fileno())
+            try:
+                os.link(staged.name, path)
+            except FileExistsError:
+                _review_snapshot_bytes(path, digest)
+
+
+def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing: bool) -> dict[str, Any]:
+    """Transform only known target slots, never arbitrary findings or user JSON.
+
+    Inline v1 targets migrate on write. Share immutable snapshot inputs only
+    within one ledger operation; each subsequent read verifies the bytes anew.
+    """
+    fields = ('context_files', 'trusted_policy')
+    ref = 'review_snapshot_sha256'
+    objects: dict[str, dict[str, Any]] = {}
+    identities: dict[tuple[int, int], str] = {}
+
+    def convert(target: Any) -> Any:
+        if not isinstance(target, dict):
+            return target
+        if ref in target:
+            digest = target[ref]
+            if (writing or any(key in target for key in fields) or not isinstance(digest, str)
+                    or not re.fullmatch('[a-f0-9]{64}', digest)):
+                raise ValueError('Invalid review snapshot reference')
+            if digest not in objects:
+                path = directory / f'review-snapshot-{digest}.json'
+                payload = _review_json(_review_snapshot_bytes(path, digest).decode('utf-8'))
+                if (set(payload) != set(fields) or not isinstance(payload['context_files'], list)
+                        or not isinstance(payload['trusted_policy'], dict)):
+                    raise ValueError('Invalid review snapshot payload')
+                objects[digest] = payload
+            return {**{k: v for k, v in target.items() if k != ref}, **objects[digest]}
+        if not writing or not isinstance(target.get('context_files'), list) or not isinstance(target.get('trusted_policy'), dict):
+            return target
+        identity = (id(target['context_files']), id(target['trusted_policy']))
+        if identity not in identities:
+            payload = {key: target[key] for key in fields}
+            raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii')
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest not in objects:
+                _review_store_snapshot(directory, raw, digest)
+                objects[digest] = payload
+            identities[identity] = digest
+        return {**{k: v for k, v in target.items() if k not in fields}, ref: identities[identity]}
+
+    def record(row: dict[str, Any], *keys: str) -> dict[str, Any]:
+        return {**row, **{key: convert(row[key]) for key in keys if key in row}}
+
+    result = ledger.copy()
+    convergence = ledger.get('convergence')
+    if isinstance(convergence, dict) and 'rounds' in convergence:
+        result['convergence'] = {**convergence, 'rounds': [record(r, 'target') for r in convergence['rounds']]}
+    if 'code_approval' in ledger:
+        result['code_approval'] = record(ledger['code_approval'], 'target')
+    if 'execution_checks' in ledger:
+        result['execution_checks'] = {k: record(v, 'before', 'after') for k, v in ledger['execution_checks'].items()}
+    if 'execution_check_history' in ledger:
+        result['execution_check_history'] = [record(r, 'before', 'after') for r in ledger['execution_check_history']]
+    return result
+
+
 def _read_review_ledger(directory: Path) -> dict[str, Any]:
     path = directory / "review-verdict-ledger.json"
     if not path.exists():
@@ -9315,7 +9399,7 @@ def _read_review_ledger(directory: Path) -> dict[str, Any]:
             raise ValueError("Invalid round history")
         if len({row["round_id"] for row in rounds}) != len(rounds):
             raise ValueError("Duplicate round history")
-    return data
+    return _review_snapshot_storage(directory, data, writing=False)
 
 
 def _review_git(*args: str) -> str:
@@ -15068,7 +15152,7 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
         }
 
     try:
-        ledger = _review_json(ledger_path.read_text(encoding="utf-8"))
+        ledger = _read_review_ledger(branch_dir)
     except (OSError, ValueError) as exc:
         return {
             "status": "error",

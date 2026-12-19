@@ -725,7 +725,9 @@ Run the driver after admission, checks and bundle creation. These options belong
 | `--host-timeout` | 60 | Each host operation, including startup, validation and acknowledgment |
 | `--overall-timeout` | 7200 | The active round, including setup, probes, retries and backoff |
 
-Each combination of ordering, reviewer and shard has its own delivery, review and inactivity clocks. A newly acknowledged range, a new optional page or verified new answer bytes can reset inactivity. Heartbeats and repeated bytes cannot. Bounded host work pauses the idle clock while phase and round time continue. The earliest applicable deadline wins.
+Each combination of ordering, reviewer and shard has its own delivery, review and inactivity clocks. A newly acknowledged range, a new optional page or verified new answer bytes can reset inactivity. Heartbeats and repeated bytes cannot. Bounded host work pauses inactivity and delivery, not review, host, overall or legacy deadlines. The earliest applicable deadline wins.
+
+Keep `review-snapshot-<sha256>.json` files with the branch ledger when backing up review state. The runner moves inline context inventories and trusted policies to immutable, digest-verified files on the next ledger write. Missing or damaged files prevent recovery; restore the matching backup. Older readers cannot expand these references.
 
 **Choose a mode once.** Omit timeout flags to use progress defaults for a new account. To migrate a script that passes `--timeout 900`, remove that option and optionally set individual limits. For example, to allow 20 minutes for delivery on initial collection, run
 

@@ -3679,7 +3679,7 @@ def test_ac2_legacy_evaluator_ledger_and_round_compatibility(review_git_workspac
 
     ledger_path = workspace / "review-verdict-ledger.json"
     mode_path = workspace / "review-mode.json"
-    ledger_data = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger_data = runner._read_review_ledger(workspace)
     mode_data = json.loads(mode_path.read_text(encoding="utf-8"))
     row = ledger_data["convergence"]["rounds"][-1]
     row["binding"]["scheduled_reviewers"] = list(runner.LEGACY_NORMAL_REVIEWERS)

@@ -321,7 +321,7 @@ def test_advisory_inactivity_does_not_request_required_resume(repo, monkeypatch)
     assert report["reasons"] == [] and "verdict" in report["recovery"]
 
 
-@pytest.mark.parametrize("delivery, overall, extra", [(900, 70, "overall"), (70, 900, "delivery"), (900, 900, None)])
+@pytest.mark.parametrize("delivery, overall, extra", [(900, 70, "overall"), (7, 900, "delivery"), (70, 900, None)])
 def test_cleanup_exhausts_secondary_limits(repo, monkeypatch, delivery, overall, extra):
     admit()
 

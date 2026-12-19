@@ -54,7 +54,7 @@ def test_host_idle_residual_after_duplicate_or_failed_validation(fail):
         client.handle(event)
         client.stdin.flush.assert_called_once()
     assert budget.remaining()["inactivity"] == 2
-    assert (budget.job.host_time, budget.job.delivery, budget.overall) == (2, 5, 5)
+    assert (budget.job.host_time, budget.job.delivery, budget.overall) == (2, 3, 5)
     clock.return_value += 2
     with pytest.raises(timing.BudgetExpired) as expired:
         budget.check()
@@ -112,7 +112,7 @@ def test_transcript_drain_and_flush_are_bounded_host_work():
     assert (budget.remaining()["inactivity"], budget.job.host_time, budget.overall) == (120, 3, 3)
 
 
-@pytest.mark.parametrize(("phase", "overall", "reason"), [(12, 30, "delivery"), (30, 12, "overall"), (30, 30, "host")])
+@pytest.mark.parametrize(("phase", "overall", "reason"), [(12, 30, "host"), (30, 12, "overall"), (30, 30, "host")])
 def test_nested_host_work_shares_earliest_deadline(phase, overall, reason):
     clock = Mock(return_value=0.0)
     budget = timing.Budget(timing.Limits.parse(
@@ -122,7 +122,7 @@ def test_nested_host_work_shares_earliest_deadline(phase, overall, reason):
     with pytest.raises(timing.BudgetExpired) as expired, budget.host_work("validation") as outer:
         clock.return_value += 1
         with budget.host_work("write") as inner:
-            assert outer == inner == min(phase, overall, 14)
+            assert outer == inner == min(overall, 14)
             clock.return_value = inner
     assert expired.value.reasons == (reason,)
 
@@ -312,7 +312,7 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
 
 def test_finalization_refreshes_owner_and_alarm_before_checkpoint(tmp_path):
     supervisor = host.supervisor
-    budget = timing.Budget(timing.Limits.parse(delivery_timeout=10, review_timeout=50, host_timeout=20))
+    budget = timing.Budget(timing.Limits.parse(delivery_timeout=10, review_timeout=8, host_timeout=20))
     budget.select("default:monitor")
     with supervisor.supervising(budget, tmp_path, -1) as control:
         import signal
@@ -329,8 +329,8 @@ def test_finalization_refreshes_owner_and_alarm_before_checkpoint(tmp_path):
             observe()
             budget.progress(finalized=True)
         old, new = observations
-        assert old[0] == "delivery" and 0 < old[1] <= 10
-        assert new[0] == "review" and 10 < new[1] <= 20 and 10 < new[2] <= 20
+        assert old[0] == "delivery" and 10 < old[1] <= 20 and 10 < old[2] <= 20
+        assert new[0] == "review" and 0 < new[1] <= 8 and 0 < new[2] <= 8
 
 
 def test_catalog_cleanup_interruption_never_releases_reader(tmp_path):
