@@ -28,7 +28,7 @@ def _admit(workspace, program="print('diagnostic remains visible'); raise System
     assert admission["status"] == "success", admission
     assert runner.create_review_bundle()["status"] == "success"
     result = runner.run_test_gate(check_id="suite")
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     return admission, result, ledger
 
 
@@ -123,7 +123,7 @@ def test_complete_failed_check_receipt_collects_but_cannot_approve(review_git_wo
     _capture(admission)
     final = runner.write_review_verdict_ledger(current_run=True)
     assert final["status"] == "success", final
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     assert ledger["completeness"]["status"] == "COMPLETE", ledger["completeness"]
     assert ledger["code_approval"]["approved"] is False
     assert ledger["execution_checks"]["suite"]["passed"] is False
@@ -136,23 +136,23 @@ def test_rerun_after_summary_only_delivery_invalidates_observation_and_completio
     first = ledger["execution_checks"]["suite"]
     summary = runner._review_compact_bundle("test-branch")
     assert '"passed": false' in summary
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     row = ledger["convergence"]["rounds"][-1]
     assert "check:suite" not in row.get("context_lazy", {})
     _capture(admission)
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     row = ledger["convergence"]["rounds"][-1]
     assert runner._review_completeness(row, workspace)["status"] == "COMPLETE"
     rerun = runner.run_test_gate(check_id="suite")
     assert rerun["state"] == "finished" and rerun["passed"] is False, rerun
     assert rerun["attempt_id"] != first["attempt_id"]
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     row = ledger["convergence"]["rounds"][-1]
     assert "check:suite" not in row.get("context_lazy", {})
     assert runner._review_check_observation_valid(workspace, "suite", row) is False
     final = runner.write_review_verdict_ledger(current_run=True)
     assert final.get("code_approval", {}).get("approved") is not True, final
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     assert ledger["completeness"]["status"] == "INCOMPLETE"
     assert ledger["code_approval"]["approved"] is False
 
@@ -184,7 +184,7 @@ def test_rerun_after_failed_log_delivery_invalidates_frozen_resource_and_complet
     first = copy.deepcopy(ledger["execution_checks"]["suite"])
     rerun = runner.run_test_gate(check_id="suite")
     assert rerun["state"] == "finished" and rerun["passed"] is False, rerun
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     row = ledger["convergence"]["rounds"][-1]
     assert ledger["execution_checks"]["suite"]["attempt_id"] != first["attempt_id"]
     assert row["context_lazy"]["check:suite"]["check_identity"]["attempt_id"] == first["attempt_id"]
@@ -193,6 +193,6 @@ def test_rerun_after_failed_log_delivery_invalidates_frozen_resource_and_complet
     assert runner._review_check_observation_valid(workspace, "suite", row) is False
     final = runner.write_review_verdict_ledger(current_run=True)
     assert final.get("code_approval", {}).get("approved") is not True, final
-    ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
+    ledger = runner._read_review_ledger(workspace)
     assert ledger["completeness"]["status"] != "COMPLETE"
     assert ledger["code_approval"]["approved"] is False

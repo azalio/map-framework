@@ -256,7 +256,9 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 ledger = directory / "review-verdict-ledger.json"
                 before = ledger.read_bytes()
-                (session_id, session), = json.loads(before)["convergence"]["rounds"][-1]["context_sessions"].items()
+                progress = directory / f"review-delivery-{json.loads(before)['delivery_generation']}.json"
+                progress_before = progress.read_bytes()
+                (session_id, session), = json.loads(progress_before)["sessions"].items()
                 assert session["pending"]["offset"] == 0
                 assert _alive(pid) and _leased(lease)
                 if kill_parent:
@@ -291,6 +293,7 @@ def test_locked_ledger_expiry(repo, monkeypatch, kill_parent):
                         "threadId": "thread", "turnId": "turn"}
                     assert process.wait(timeout=5) != 0
                 assert ledger.read_bytes() == before
+                assert progress.read_bytes() == progress_before
             deadline = time.monotonic() + LOAD_DEADLINE
             while (_leased(lease) or _alive(pid)) and time.monotonic() < deadline:
                 time.sleep(.05)

@@ -75,7 +75,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, NotRequired, TypedDict, cast
 
@@ -1020,6 +1020,9 @@ def _write_json_file(path: Path, payload: dict | list) -> None:
     if path.name == "review-verdict-ledger.json" and isinstance(payload, dict):
         if guard:
             guard(payload)
+        if isinstance(payload, _DeliveryLedger):
+            # A file ACK and the next chunk may share a single transaction.
+            payload.generation = ''
         payload = _review_snapshot_storage(path.parent, payload, writing=True)
     atomic_write_text(
         path,
@@ -9338,12 +9341,16 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
     objects: dict[str, dict[str, Any]] = {}
     identities: dict[tuple[int, int], str] = {}
 
+    def policy_identity(policy: dict[str, Any]) -> dict[str, Any]:
+        # Older runtimes check ref and revision before rejecting a changed runtime policy.
+        return {k: policy[k] for k in ('ref', 'revision') if isinstance(policy.get(k), str)}
+
     def convert(target: Any) -> Any:
         if not isinstance(target, dict):
             return target
         if ref in target:
             digest = target[ref]
-            if (writing or any(key in target for key in fields) or not isinstance(digest, str)
+            if (writing or 'context_files' in target or not isinstance(digest, str)
                     or not re.fullmatch('[a-f0-9]{64}', digest)):
                 raise ValueError('Invalid review snapshot reference')
             if digest not in objects:
@@ -9353,6 +9360,8 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
                         or not isinstance(payload['trusted_policy'], dict)):
                     raise ValueError('Invalid review snapshot payload')
                 objects[digest] = payload
+            if 'trusted_policy' in target and target['trusted_policy'] != policy_identity(objects[digest]['trusted_policy']):
+                raise ValueError('Review snapshot policy identity mismatch')
             return {**{k: v for k, v in target.items() if k != ref}, **objects[digest]}
         if not writing or not isinstance(target.get('context_files'), list) or not isinstance(target.get('trusted_policy'), dict):
             return target
@@ -9365,7 +9374,8 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
                 _review_store_snapshot(directory, raw, digest)
                 objects[digest] = payload
             identities[identity] = digest
-        return {**{k: v for k, v in target.items() if k not in fields}, ref: identities[identity]}
+        return {**{k: v for k, v in target.items() if k not in fields}, ref: identities[identity],
+                'trusted_policy': policy_identity(target['trusted_policy'])}
 
     def record(row: dict[str, Any], *keys: str) -> dict[str, Any]:
         return {**row, **{key: convert(row[key]) for key in keys if key in row}}
@@ -9383,11 +9393,82 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
     return result
 
 
+class _DeliveryLedger(dict):
+    # Not serialized: a normal ledger write folds the latest progress back in.
+    generation: str
+
+
+_PROGRESS_FIELDS = ('offsets', 'pending', 'finalization_token')
+
+
+def _review_chunk_progress(directory: Path, ledger: dict[str, Any]) -> None:
+    """Publish under the ledger lock. Only the first chunk installs a pointer."""
+    row = ledger['convergence']['rounds'][-1]
+    active = ledger.generation if isinstance(ledger, _DeliveryLedger) else ''
+    generation = active or os.urandom(16).hex()
+    sessions = row['context_sessions']
+    progress = {'generation': generation, 'round_id': row['round_id'], 'sessions': {
+        sid: {k: session[k] for k in _PROGRESS_FIELDS if k in session}
+        for sid, session in sessions.items()}}
+    progress['checksum'] = hashlib.sha256(json.dumps(progress, sort_keys=True).encode()).hexdigest()
+    guard = _review_publish_guard.get()
+    if guard:
+        guard(ledger)
+    _write_json_file(directory / f'review-delivery-{generation}.json', progress)
+    if not active:
+        # Stage a fresh generation before atomically pointing to it. An interrupted
+        # transition leaves the previous ledger (and any prior sidecar) intact.
+        cold = {sid: {k: v for k, v in session.items() if k not in _PROGRESS_FIELDS}
+                for sid, session in sessions.items()}
+        convergence = ledger['convergence']
+        rounds = [*convergence['rounds'][:-1], {**row, 'context_sessions': cold}]
+        _write_json_file(directory / 'review-verdict-ledger.json', {
+            **ledger, 'delivery_generation': generation, 'convergence': {**convergence, 'rounds': rounds}})
+
+
+def _review_restore_progress(directory: Path, ledger: dict[str, Any]) -> dict[str, Any]:
+    generation = ledger.pop('delivery_generation')
+    if not isinstance(generation, str) or not re.fullmatch('[a-f0-9]{32}', generation):
+        raise ValueError('Invalid delivery generation')
+    path = directory / f'review-delivery-{generation}.json'
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('Invalid delivery file')
+    with open(path, 'r', encoding='utf-8', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as stream:
+        progress = _review_json(stream.read())
+    if progress.pop('checksum', None) != hashlib.sha256(json.dumps(progress, sort_keys=True).encode()).hexdigest():
+        raise ValueError('Delivery progress checksum mismatch')
+    rounds = ledger.get('convergence', {}).get('rounds', [])
+    if (not rounds or progress.get('round_id') != rounds[-1]['round_id']
+            or progress.get('generation') != generation or not isinstance(progress.get('sessions'), dict)
+            or progress['sessions'].keys() != rounds[-1].get('context_sessions', {}).keys()):
+        raise ValueError('Delivery progress does not match ledger')
+    for sid, state in progress['sessions'].items():
+        session = rounds[-1]['context_sessions'][sid]
+        if (not isinstance(state, dict) or set(state) - set(_PROGRESS_FIELDS)
+                or not isinstance(state.get('offsets'), dict) or 'pending' not in state
+                or any(k in session for k in _PROGRESS_FIELDS)):
+            raise ValueError('Invalid delivery progress')
+        session.update(state)
+    result = _DeliveryLedger(ledger)
+    result.generation = generation
+    return result
+
+
+@lru_cache(maxsize=1)
+def _review_ledger_text(path: Path, signature: tuple[int, ...]) -> str:
+    # Cache only immutable text, never mutable sessions or an authorization decision.
+    return path.read_text(encoding='utf-8')
+
+
 def _read_review_ledger(directory: Path) -> dict[str, Any]:
     path = directory / "review-verdict-ledger.json"
     if not path.exists():
         return {}
-    data = _review_json(path.read_text(encoding="utf-8"))
+    info = path.stat()
+    signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    text = (_review_ledger_text(path.absolute(), signature) if info.st_size < 16 * 1024 * 1024
+            else path.read_text(encoding='utf-8'))
+    data = _review_json(text)
     if not isinstance(data, dict) or data.get("schema_version") != "review_verdict_ledger.v1":
         raise ValueError("Invalid prior review ledger; refusing to reset history")
     convergence = data.get("convergence")
@@ -9399,7 +9480,8 @@ def _read_review_ledger(directory: Path) -> dict[str, Any]:
             raise ValueError("Invalid round history")
         if len({row["round_id"] for row in rounds}) != len(rounds):
             raise ValueError("Duplicate round history")
-    return _review_snapshot_storage(directory, data, writing=False)
+    ledger = _review_snapshot_storage(directory, data, writing=False)
+    return _review_restore_progress(directory, ledger) if 'delivery_generation' in ledger else ledger
 
 
 def _review_git(*args: str) -> str:
@@ -19088,8 +19170,10 @@ def serve_review_context(
         result["session_id"] = session_id
     if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > REVIEW_PROMPT_MAX_BYTES:
         raise ValueError("Context response exceeds the 512 KiB safety limit")
-    if session is not None or lazy_frozen:
+    if lazy_frozen:
         _write_json_file(directory / "review-verdict-ledger.json", ledger)
+    elif session is not None:
+        _review_chunk_progress(directory, ledger)
     return result
 
 
@@ -19503,7 +19587,7 @@ def _review_apply_ack(
     if all(session["offsets"].get(name, 0) == item["bytes"] for name, item in session["required"].items()):
         session.setdefault("finalization_token", os.urandom(24).hex())
     _require_review_delivery_current(row, directory.name)
-    _write_json_file(directory / "review-verdict-ledger.json", ledger)
+    _review_chunk_progress(directory, ledger)
     return _review_delivery_state(session_id, session)
 
 

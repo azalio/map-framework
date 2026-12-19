@@ -82,7 +82,7 @@ def ledger_path() -> Path:
 
 
 def row() -> dict[str, Any]:
-    return json.loads(ledger_path().read_text())["convergence"]["rounds"][-1]
+    return runner._read_review_ledger(ledger_path().parent)["convergence"]["rounds"][-1]
 
 
 def admit(**kwargs: Any) -> dict[str, Any]:

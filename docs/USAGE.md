@@ -727,7 +727,7 @@ Run the driver after admission, checks and bundle creation. These options belong
 
 Each combination of ordering, reviewer and shard has its own delivery, review and inactivity clocks. A newly acknowledged range, a new optional page or verified new answer bytes can reset inactivity. Heartbeats and repeated bytes cannot. Bounded host work pauses inactivity and delivery, not review, host, overall or legacy deadlines. The earliest applicable deadline wins.
 
-Keep `review-snapshot-<sha256>.json` files with the branch ledger when backing up review state. The runner moves inline context inventories and trusted policies to immutable, digest-verified files on the next ledger write. Missing or damaged files prevent recovery; restore the matching backup. Older readers cannot expand these references.
+Back up the branch ledger together with `review-snapshot-<sha256>.json` and `review-delivery-<generation>.json` while the runner is stopped. The next ledger write moves inline inventories and policies to immutable, digest-verified snapshots. During chunk delivery the ledger points to a small mutable file for pending ranges, offsets and completion tokens. A normal ledger write folds that progress back in. Missing referenced files prevent recovery; restore the matching backup. Older readers cannot expand these references.
 
 **Choose a mode once.** Omit timeout flags to use progress defaults for a new account. To migrate a script that passes `--timeout 900`, remove that option and optionally set individual limits. For example, to allow 20 minutes for delivery on initial collection, run
 

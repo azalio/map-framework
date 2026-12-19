@@ -68,6 +68,43 @@ def acknowledge(state, chunk):
                                     "delivery-round", branch="feature")
 
 
+def test_chunk_progress_has_bounded_ledger_io(repository, monkeypatch):
+    state = bind(prepare()['monitor'])
+    directory = repository / '.map/feature'
+    ledger = directory / 'review-verdict-ledger.json'
+    reads, writes = [], []
+    read, write = Path.read_text, runner.atomic_write_text
+
+    def count_read(path, *args, **kwargs):
+        if path.resolve() == ledger:
+            reads.append(path)
+        return read(path, *args, **kwargs)
+
+    def count_write(path, *args, **kwargs):
+        if path.resolve() == ledger:
+            writes.append(path)
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', count_read)
+    monkeypatch.setattr(runner, 'atomic_write_text', count_write)
+    for _ in range(6):
+        chunk = serve(state, chunk_bytes=32)
+        assert chunk['status'] == 'context_response', chunk
+        state = acknowledge(state, chunk)
+        assert state['status'] == 'context_pending', state
+    assert 1 <= len(reads) <= 2 and len(writes) == 1, (len(reads), len(writes))
+    progress, = directory.glob('review-delivery-*.json')
+    assert progress.stat().st_size < ledger.stat().st_size
+    damaged = json.loads(progress.read_text())
+    damaged['sessions'][state['session_id']]['offsets'] = {}
+    progress.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError, match='checksum'):
+        runner._read_review_ledger(directory)
+    progress.unlink()
+    with pytest.raises((ValueError, OSError)):
+        runner._read_review_ledger(directory)
+
+
 def deliver_all(state):
     """Drain required resources through separate serve and host-acceptance acknowledgments."""
     while state["status"] == "context_pending":
