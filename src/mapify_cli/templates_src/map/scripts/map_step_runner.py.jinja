@@ -11645,6 +11645,23 @@ def begin_review_run(
         return {"status": "error", "message": error}
     open_rounds = [row for row in prior.get("convergence", {}).get("rounds", []) if not _review_round_terminal(row)]
     last_round = (prior.get("convergence", {}).get("rounds") or [None])[-1]
+    budget = _review_context_budget(review_config, provider)
+    # Previous limits are diagnostic only. Never let a ledger value override trusted policy.
+    budget_info = {"context_budget_bytes": budget}
+    resumed_row = None
+    if round_id:
+        resumed_row = next((row for row in rounds_prior if row["round_id"] == round_id), None)
+    elif open_rounds:
+        resumed_row = open_rounds[0]
+    elif prior.get("convergence", {}).get("outcome") == "awaiting_human":
+        resumed_row = last_round
+    budget_row = resumed_row or last_round or {}
+    previous_budget = budget_row.get("last_context_budget_bytes")
+    # On a new admission also flag a different original cap, even after a resume at today's limit.
+    if type(previous_budget) is not int or previous_budget <= 0 or (not resumed_row and previous_budget == budget):
+        previous_budget = budget_row.get("context_budget_bytes")
+    if type(previous_budget) is int and previous_budget > 0 and previous_budget != budget:
+        budget_info["previous_context_budget_bytes"] = previous_budget
     shard_plan: list[dict[str, Any]] = []
     existing_ids = {row["round_id"] for row in prior.get("convergence", {}).get("rounds", [])}
     # Intent: budget and shard planning apply to every NEW round. Only a genuine resume of an existing
@@ -11657,7 +11674,6 @@ def begin_review_run(
         skipped_paths = {item["path"] for item in coverage_skips}
         admitted_paths = [name for name in target["required_files"] if name not in skipped_paths]
         sizes = _review_required_bytes(target, admitted_paths, review_config)
-        budget = _review_context_budget(review_config)
         # Intent: plan against the measured per-shard, per-role non-source bytes, never below the default floor.
         measure = _review_overhead_model(
             target, provider, scheduled_reviewers, branch_dir.name, admitted_paths,
@@ -11672,7 +11688,7 @@ def begin_review_run(
             _review_carried_findings(prior),
             scheduled_reviewers, review_mode)
         if planned_error:
-            return planned_error
+            return {**planned_error, **budget_info}
         shard_plan = [{"id": f"s{index:02d}", "files": files, "bytes": sum(sizes[name] for name in files)}
                       for index, files in enumerate(planned, 1)]
     policy_hash = _review_policy(dict(payload), trusted_policy=target["trusted_policy"])
@@ -11704,12 +11720,14 @@ def begin_review_run(
             return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
     if awaiting_human:
         return {"status": "success", "resumed": True, "completed": True, "round_id": round_id,
-                **dict(payload), "human_consent": consent, "stop_reason": "human_consent_pending",
+                **dict(payload), **budget_info, "human_consent": consent, "stop_reason": "human_consent_pending",
                 **({"hot_scope": existing["hot_scope"]} if existing and existing.get("hot_scope") else {}),
                 **({"escalation_reason": existing["hot_scope"]["reason"]}
                    if existing and isinstance(existing.get("hot_scope"), dict)
                    and existing["hot_scope"].get("escalated") else {})}
     if existing:
+        if existing.get("last_context_budget_bytes", existing.get("context_budget_bytes")) != budget:
+            existing["last_context_budget_bytes"] = budget
         prior["human_consent"] = consent
         try:
             _write_json_file(branch_dir / "review-verdict-ledger.json", prior)
@@ -11719,7 +11737,7 @@ def begin_review_run(
                 return {"status": "error", "human_consent": consent}
         if not existing.get("prepared"):
             _prepare_review_inputs(branch_dir, prior, existing)
-        return {"status": "success", "resumed": True, "round_id": round_id,
+        return {"status": "success", "resumed": True, "round_id": round_id, **budget_info,
                 "completed": "completed_at" in existing, "human_consent": consent, **dict(payload),
                 "reusable_checks": [name for name in payload["required_checks"]
                                     if _review_check_observation_valid(branch_dir, name, existing)],
@@ -11745,6 +11763,7 @@ def begin_review_run(
                "archive_inputs": [path.name for path in previous], "prepared": False, "policy_inputs_version": 2,
                "target": target, "policy_hash": policy_hash,
                "capability": _review_capability(dict(payload)), "receipts": {}}
+        row["context_budget_bytes"] = budget
         # Store once outside the mutable ledger. A recheck can follow several partial writes.
         row["carried_snapshot"] = _review_context_store(
             branch_dir, _review_json_text({"findings": _review_carried_findings(prior)}, sort_keys=True))
@@ -11777,7 +11796,7 @@ def begin_review_run(
                if key in row},
             **({"escalation_reason": row["hot_scope"]["reason"]}
                if isinstance(row.get("hot_scope"), dict) and row["hot_scope"].get("escalated") else {}),
-            **_review_shard_summary(row)}
+            **budget_info, **_review_shard_summary(row)}
 
 
 def _adversarial_reviewer_error(parsed: Any) -> str | None:
@@ -18678,7 +18697,8 @@ def _prepare_review_context(
             "prompt_inline": inline, "runner_schema": REVIEW_CONTEXT_RUNNER_SCHEMA, "file_delivery": file_delivery,
             **({"shard": shard} if shard else {}),
         }
-    budget = _review_context_budget(_review_trusted_config(row.get("target", {})))
+    budget = _review_context_budget(_review_trusted_config(row.get("target", {})),
+                                    row.get("binding", {}).get("provider", "unknown"))
     required_bytes = {}
     for reviewer, entry in prepared.items():
         manifest_meta = row["context_manifests"][entry["context_transport"]["context_id"]]
@@ -29456,7 +29476,7 @@ def _review_trusted_config(target: dict[str, Any], *, strict: bool = False) -> d
     return review if isinstance(review, dict) else {}
 
 
-def _review_context_budget(review_config: dict[str, Any]) -> int:
+def _review_context_budget(review_config: dict[str, Any], provider: str = "unknown") -> int:
     """Total required bytes one reviewer may consume: env, trusted config, then the default."""
     def positive(value: Any) -> int:
         if isinstance(value, str) and _review_plain_digits(value.strip()):
@@ -29464,7 +29484,7 @@ def _review_context_budget(review_config: dict[str, Any]) -> int:
         return value if type(value) is int and value > 0 else 0
 
     return (positive(os.environ.get(REVIEW_CONTEXT_BUDGET_ENV)) or positive(review_config.get("context_budget_bytes"))
-            or REVIEW_CONTEXT_BUDGET_BYTES)
+            or REVIEW_CONTEXT_BUDGET_BYTES + (REVIEW_ROLE_RUBRIC_RESERVE_BYTES if provider == "codex" else 0))
 
 
 def _review_window_config(review_config: dict[str, Any]) -> tuple[int, int]:
