@@ -18645,8 +18645,8 @@ def _prepare_review_context(
         metadata = _review_context_store(directory, _review_json_text(manifest, sort_keys=True))
         context_id = metadata["sha256"]
         inline = len(original.encode("utf-8")) <= REVIEW_CONTEXT_INLINE_BYTES
-        # Codex readers have no file Read and take chunks; the rest fetch all required context at once.
-        batch = row["binding"].get("provider") != "codex"
+        # Both shared-skill hosts use chunk delivery, never a batch file request.
+        batch = row["binding"].get("provider") not in {"codex", "native"}
         request = {"type": "context_request", "context_id": context_id,
                    "resource_id": REVIEW_CONTEXT_BATCH_RESOURCE if batch else "manifest", "offset": 0}
         ack = {"type": "context_ack", "session_id": "<session_id>", "context_id": context_id,
@@ -20378,6 +20378,7 @@ def aggregate_adversarial_findings(
     edge_case_json: str | None = None,
     acceptance_json: str | None = None,
     role_json: Mapping[str, str | None] | None = None,
+    *, include_security: bool = False,
 ) -> dict:
     """Aggregate, deduplicate, and classify findings from all review reviewers.
 
@@ -20386,6 +20387,7 @@ def aggregate_adversarial_findings(
         edge_case_json: Raw JSON output from Edge Case Hunter reviewer.
         acceptance_json: Raw JSON output from Acceptance Auditor reviewer.
         role_json: Raw JSON output of each role reviewer, keyed by role id.
+        include_security: Retain a scheduled security reviewer even without output.
 
     Returns dict with unified report.
     """
@@ -20398,7 +20400,8 @@ def aggregate_adversarial_findings(
         ("edge_case", edge_case_json),
         ("acceptance", acceptance_json),
         *((role_id, (role_json or {}).get(role_id)) for role_id in ROLE_REVIEWER_IDS
-          if role_id in BASE_ROLE_REVIEWERS or (role_json or {}).get(role_id) is not None),
+          if role_id in BASE_ROLE_REVIEWERS or (role_id == "security" and include_security)
+          or (role_json or {}).get(role_id) is not None),
     ]
 
     parse_errors: list[str] = []
@@ -35806,6 +35809,8 @@ if __name__ == "__main__":
         _p.add_argument("--blind", default=None, help="Path to blind reviewer JSON output")
         _p.add_argument("--edge-case", default=None, help="Path to edge_case reviewer JSON output")
         _p.add_argument("--acceptance", default=None, help="Path to acceptance reviewer JSON output")
+        _p.add_argument("--security-not-run", action="store_true",
+                        help="Scheduled security reviewer produced no usable output")
         for _role_id in ROLE_REVIEWER_IDS:
             _p.add_argument(
                 f"--{_role_id.replace('_', '-')}",
@@ -35815,6 +35820,8 @@ if __name__ == "__main__":
             )
         _args = _p.parse_args(sys.argv[2:])
 
+        if _args.security_not_run and _args.security is not None:
+            _p.error("--security-not-run conflicts with --security")
         reviewer_payloads: dict[str, str | None] = {}
         for key in ("blind", "edge_case", "acceptance", *ROLE_REVIEWER_IDS):
             arg_path = getattr(_args, key, None)
@@ -35831,6 +35838,7 @@ if __name__ == "__main__":
             edge_case_json=reviewer_payloads["edge_case"],
             acceptance_json=reviewer_payloads["acceptance"],
             role_json={r: reviewer_payloads[r] for r in ROLE_REVIEWER_IDS},
+            include_security=_args.security_not_run,
         )
         print(json.dumps(result, indent=2, ensure_ascii=True))
 

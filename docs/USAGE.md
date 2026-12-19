@@ -588,6 +588,14 @@ not a remedy for split decision authority. Normal and adversarial review preserv
 complete design findings in the ledger; missing fields remain explicitly
 unverified rather than becoming a clean review.
 
+**Active review host.** Before admission through `.agents/skills/map-review`,
+run `export MAP_REVIEW_HOST=codex` inside Codex or `export MAP_REVIEW_HOST=native`
+in another harness with independent subagents and same-agent continuation.
+Repeat the export in each fresh shell and resume with the same host. Choose by
+the active harness, not the installation layout. Native runs do not fall back to
+Codex. You decide whether to trust the harness: MAP requests read-only review
+but cannot verify isolation. Native findings can be published, not used to approve code.
+
 **Stacked review base.** `/map-review --base-ref runtime` (Codex: `$map-review --base-ref runtime`) selects the merge-base with the local `runtime` ref for code review; `--base-ref=runtime` is equivalent. Direct runner admission accepts `begin_review_run --base-ref runtime`. The requested ref, resolved tip and merge-base belong to the admitted round, so later snapshots, bundles, prompts and checks reload the same scope without restating the flag. Committed and staged/unstaged changes remain in scope. Required coverage, change attribution and diffs all use the changed paths against the selected base. Trusted `REVIEW.md` authority remains on the default branch, never the selected feature branch.
 
 Omitting the flag preserves default selection; it does not inherit an earlier explicit round. Explicit admission retries must repeat the flag and original inputs. Missing/empty/repeated slash flags, unresolved refs and unavailable ancestry fail rather than falling back. After a fetch, the current round can continue if the target moved forward and the PR revision, merge base, reviewed files and applicable rules still match. Completed checks and reviewer reports remain available, and readers resume where they stopped. If the ref was deleted, its history was rewritten, or MAP cannot verify the same inputs, abandon the pending round and start a new one. Malformed or mismatched ledger/mode publication fails closed; retry interrupted admission with the original round ID and flag to recover.

@@ -476,7 +476,21 @@ def test_native_review_uses_no_installed_codex_proof(stack):
     assert capability["provider"] == row()["binding"]["provider"] == "native"
     assert capability["status"] == "unverified" and not capability["profile_hash"]
     assert runner.create_review_bundle(branch="product")["status"] == "success"
-    assert runner.build_review_prompts(branch="product")["prompts"]["monitor"]["prompt"]
+    prompt = runner.build_review_prompts(branch="product")["prompts"]["monitor"]["prompt"]
+    assert '"resource_id": "manifest"' in prompt and '*required' not in prompt
+
+
+def test_native_missing_security_is_explicit_not_a_clear_review(tmp_path):
+    result = cli("aggregate_adversarial_findings", "--security-not-run")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    entry = report["reviewer_status"]["security"]
+    assert entry["status"] == "not_run" and "raw" not in entry
+    assert report["summary"]["all_clear_by_reviewer"]["security"] is None
+    assert report["summary"]["per_reviewer_counts"]["security"] == 0
+    response = tmp_path / "response.json"
+    response.write_text("{}")
+    assert cli("aggregate_adversarial_findings", "--security-not-run", "--security", str(response)).returncode != 0
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex", "native"])

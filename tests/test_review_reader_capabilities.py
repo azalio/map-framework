@@ -141,6 +141,9 @@ def test_all_installed_review_dispatches_use_reader(installed_reader):
                      "detect_truncated_agent_output", "capture_review_output", "aggregate_adversarial_findings"):
             assert step in native
         assert "codex_review_runner.py" not in native
+        for token in ("shuffle-sections default", "shuffle-sections reverse-sections",
+                      "Review sections in this order:", "--security-not-run", "--delivery chunk"):
+            assert token in native
     else:
         assert '"--provider", "claude", "--capability-profile", "review-reader"' in skill
     assert "run_test_gate" in skill
