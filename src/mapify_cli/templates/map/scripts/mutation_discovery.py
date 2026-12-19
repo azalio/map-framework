@@ -325,19 +325,19 @@ def inspect_go(seed, files, tests, attempt, execute, env, seconds, *, test_files
     return json.loads((attempt / "stdout").read_bytes())
 
 
-def _cached_go(tree, cwd, attempt, execute, env, budget, required):
+def _cached_go(tree, attempt, execute, env, budget, required):
     directory = attempt / "go-env"
     directory.mkdir()
-    command = ["go", "env", "-json", "GOMODCACHE", "GOHOSTOS", "GOHOSTARCH"]
-    run = execute(directory, cwd, command, env, budget())
+    command = ["go", "env", "-json", "GOMODCACHE", "GOHOSTOS", "GOHOSTARCH", "GOVERSION"]
+    run = execute(directory, directory, command, {**env, "GOWORK": "off", "PWD": str(directory)}, budget())
     if run["status"] != "success" or run["exit_code"] != 0:
-        return None
+        return None, None
     info = json.loads((directory / "stdout").read_bytes())
     if not isinstance(info, dict) or any(not isinstance(info.get(key), str) or not info[key] for key in command[3:]):
-        return None
+        return None, None
     cache = Path(info["GOMODCACHE"])
     if not cache.is_absolute() or cache.resolve().is_relative_to(tree):
-        return None
+        return None, info["GOVERSION"]
     platform = f'{info["GOHOSTOS"]}-{info["GOHOSTARCH"]}'
     minimum = tuple(map(int, required.split(".")))
     matches = []
@@ -350,7 +350,7 @@ def _cached_go(tree, cwd, attempt, execute, env, budget, required):
         binary = root / "bin/go"
         if parts >= minimum and binary.is_file() and os.access(binary, os.X_OK) and not binary.resolve().is_relative_to(tree):
             matches.append((parts, binary))
-    return min(matches)[1] if matches else None
+    return (min(matches)[1] if matches else None), info["GOVERSION"]
 
 
 def check_go_modules(tree, cwd, attempt, execute, env, budget):
@@ -362,10 +362,20 @@ def check_go_modules(tree, cwd, attempt, execute, env, budget):
     if run["status"] == "success" and run["exit_code"] != 0 and (directory / "stderr").exists():
         message = (directory / "stderr").read_text(errors="replace")[-512:]
         requirement = re.search(r"requires go >= (\d+\.\d+(?:\.\d+)?) \(running go ", message)
-        if requirement:
-            binary = _cached_go(tree, cwd, attempt, execute, env, budget, requirement[1])
+        legacy = re.search(
+            r"invalid go version '([1-9]\d*\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))': must match format 1\.23$",
+            message, re.MULTILINE,
+        )
+        required = requirement[1] if requirement else None
+        if legacy:
+            required = legacy[1] if tuple(map(int, legacy[1].split("."))) >= (1, 21, 0) else "1.21.0"
+        if required:
+            binary, version = _cached_go(tree, attempt, execute, env, budget, required)
             if binary is None:
-                raise ValueError(f"{message.strip()}. Put Go {requirement[1]} or newer first on PATH. Downloads are disabled.")
+                detail = message.strip()
+                if version and legacy:
+                    detail += f" (running {version})"
+                raise ValueError(f"{detail}. Put Go {required} or newer first on PATH. Downloads are disabled.")
             env.update(GOROOT=str(binary.parent.parent), PATH=str(binary.parent) + os.pathsep + env.get("PATH", ""))
             command[0] = str(binary)
             directory = attempt / "go-list-cached"

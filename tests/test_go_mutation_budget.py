@@ -105,20 +105,36 @@ def test_missing_toolchain_reports_requirement_local_version_and_remedy(
         assert value in group["reason"]
 
 
-def test_cached_go_selects_a_matching_host_for_list_and_test(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "go: go.mod requires go >= 1.27.3 (running go 1.24.2; GOTOOLCHAIN=local)",
+        "go: errors parsing go.mod:\ngo.mod:3: invalid go version '1.27.3': must match format 1.23\n",
+        "go.work:1: invalid go version '1.27.3': must match format 1.23\n",
+        "go.mod:3: invalid go version '1.20.14': must match format 1.23\n",
+    ],
+)
+def test_cached_go_selects_a_matching_host_for_list_and_test(
+    tmp_path, monkeypatch, diagnostic
+):
     seed = tmp_path / "seed"
     seed.mkdir()
     cache = tmp_path / "cache"
-    for name in (
+    old_module = "'1.20.14'" in diagnostic
+    names = (
         "go1.27.3.linux-arm64",
         "go1.27.4.linux-amd64",
         "go1.27.3.linux-amd64",
         "go1.26.7.linux-amd64",
-    ):
+    )
+    if old_module:
+        names = ("go1.20.14.linux-amd64", "go1.21.9.linux-amd64")
+    for name in names:
         go = cache / "golang.org" / ("toolchain@v0.0.1-" + name) / "bin/go"
         go.parent.mkdir(parents=True)
         go.touch(mode=0o755)
-    wanted = cache / "golang.org/toolchain@v0.0.1-go1.27.3.linux-amd64"
+    selected = "1.21.9" if old_module else "1.27.3"
+    wanted = cache / f"golang.org/toolchain@v0.0.1-go{selected}.linux-amd64"
     calls = []
 
     def execute(attempt, cwd, argv, env, seconds):
@@ -133,12 +149,15 @@ def test_cached_go_selects_a_matching_host_for_list_and_test(tmp_path, monkeypat
         output = ""
         if argv[1] == "env":
             output = json.dumps(
-                {"GOHOSTOS": "linux", "GOHOSTARCH": "amd64", "GOMODCACHE": str(cache)}
+                {
+                    "GOHOSTOS": "linux",
+                    "GOHOSTARCH": "amd64",
+                    "GOMODCACHE": str(cache),
+                    "GOVERSION": "go1.20.14" if "invalid" in diagnostic else "go1.24.2",
+                }
             )
         elif argv[1] == "list" and argv[0] == "go":
-            (attempt / "stderr").write_text(
-                "go: go.mod requires go >= 1.27.3 (running go 1.24.2; GOTOOLCHAIN=local)"
-            )
+            (attempt / "stderr").write_text(diagnostic)
             return {"status": "success", "exit_code": 1}
         else:
             assert argv[0] == str(wanted / "bin/go") and env["GOROOT"] == str(wanted)
@@ -160,6 +179,24 @@ def test_cached_go_selects_a_matching_host_for_list_and_test(tmp_path, monkeypat
     )
     assert run["items"] == {"f_test.go::TestF": "passed"}
     assert calls == ["list", "env", "list", "test"]
+    if "invalid" in diagnostic:
+        wanted.joinpath("bin/go").unlink()
+        if not old_module:
+            cache.joinpath(
+                "golang.org/toolchain@v0.0.1-go1.27.4.linux-amd64/bin/go"
+            ).unlink()
+        minimum = "1.21.0" if old_module else "1.27.3"
+        with pytest.raises(
+            ValueError, match=rf"(?s)running go1\.20\.14.*{minimum}.*PATH"
+        ):
+            mod.trial(
+                seed,
+                tmp_path,
+                ["f_test.go::TestF"],
+                {"f_test.go::TestF": {}},
+                10,
+                mod.time.monotonic() + 10,
+            )
 
 
 @needs_go
