@@ -489,6 +489,30 @@ def test_codex_and_claude_share_one_compact_bundle_text(repo):
     assert codex_runner.compact_bundle("feature") == runner._review_compact_bundle("feature")
 
 
+def test_codex_budget_default_and_explicit_limits(monkeypatch):
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV, raising=False)
+    assert runner._review_context_budget({}, "claude") == 384 * 1024
+    assert runner._review_context_budget({}, "codex") == 512 * 1024
+    assert runner._review_context_budget({"context_budget_bytes": 350000}, "codex") == 350000
+
+
+def test_codex_budget_change_visible_on_resume_and_readmission(repo, monkeypatch):
+    big_change()
+    args = {"branch": "feature", "provider": "codex", "base_ref": "main"}
+    monkeypatch.setenv(runner.REVIEW_CONTEXT_BUDGET_ENV, "4194304")
+    first = runner.begin_review_run(round_id="one", **args)
+    assert first["status"] == "success"
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV)
+    resumed = runner.begin_review_run(round_id="one", **args)
+    assert resumed["resumed"]
+    assert runner.abandon_review_round("one", reason="retry", branch="feature")["status"] == "success"
+    second = runner.begin_review_run(round_id="two", **args)
+    assert second["status"] == "success"
+    for result in (resumed, second):
+        assert result["previous_context_budget_bytes"] == 4194304
+        assert result["context_budget_bytes"] == 512 * 1024
+
+
 def test_default_budget_constants():
     assert runner.REVIEW_CONTEXT_BUDGET_BYTES == 384 * 1024
     assert runner.REVIEW_CONTEXT_RESERVE_BYTES == 64 * 1024

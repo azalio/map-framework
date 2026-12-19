@@ -228,7 +228,9 @@ with its real base and current content (`status: changed_generated_skipped`).
 
 Each reviewer's required context (manifest, prompt, `diff`, inventory, sources, artifacts) must
 fit `review.context_budget_bytes` (trusted config; env `MAP_REVIEW_CONTEXT_BUDGET_BYTES`; default
-384 KiB). `begin_review_run` estimates it before consent and returns
+512 KiB for Codex including its rubric reserve, 384 KiB otherwise). Explicit limits are total caps.
+`begin_review_run` reports `context_budget_bytes` and, when changed, `previous_context_budget_bytes`.
+Re-export an override in a new shell to retain it. Admission estimates bytes before consent and returns
 `stop_reason: review_context_budget_exceeded` with `total`, `budget`, `top_paths` and `hints`
 without consuming a round; the prompt builders recheck exact bytes and return no partial prompts.
 Split the change, exclude generated files or raise the budget.
