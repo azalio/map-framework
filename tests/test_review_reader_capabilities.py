@@ -141,6 +141,12 @@ def test_all_installed_review_dispatches_use_reader(installed_reader):
                      "detect_truncated_agent_output", "capture_review_output", "aggregate_adversarial_findings"):
             assert step in native
         assert "codex_review_runner.py" not in native
+        adversarial = native.split("Adversarial:", 1)[1]
+        role_capture = adversarial.index("capture_review_output --reviewer <role>")
+        aggregate = adversarial.index("aggregate_adversarial_findings")
+        assert role_capture < aggregate < adversarial.index("capture_review_output --reviewer adversarial")
+        for flag in ("--round-id", "--ordering", "--shard"):
+            assert flag in adversarial
         for token in ("shuffle-sections default", "shuffle-sections reverse-sections",
                       "Review sections in this order:", "--security-not-run", "--delivery chunk"):
             assert token in native

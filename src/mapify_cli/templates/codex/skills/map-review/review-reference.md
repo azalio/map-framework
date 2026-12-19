@@ -124,9 +124,13 @@ allows publishing findings, not approval. Never launch the Codex driver as fallb
    and the original protocol; unresolved failures stay incomplete. The optional
    complexity lens uses its own prompt and remains advisory plain text.
 5. Normal: pipe each verbatim envelope to `capture_review_output --reviewer <role>`.
-   Adversarial: save each validated raw JSON separately, run `aggregate_adversarial_findings`
-   with one `--<dashed-role> <path>` per successful admitted role. For missing, invalid
-   or unfinalized responses omit the path; if security was admitted but failed, pass
+   Adversarial: save each validated raw JSON separately and pipe it unchanged to
+   `capture_review_output --reviewer <role>` for each successful admitted role.
+   Require `status=success` for that role and round before including its file;
+   aggregate capture alone cannot establish independent evidence. After individual
+   captures, run `aggregate_adversarial_findings` with one `--<dashed-role> <path>`
+   per successfully captured role. Omit missing, invalid, unfinalized or uncaptured
+   responses; if security was admitted but failed, pass
    `--security-not-run` instead of `--security`. Check failed roles are `not_run`;
    retain peer findings but report INCOMPLETE. Pipe the complete tagged
    aggregate to `capture_review_output --reviewer adversarial`. Every capture needs
