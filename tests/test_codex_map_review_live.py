@@ -401,7 +401,7 @@ def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> N
         "lint": ["python3", "-c", "print('fixture lint check')"],
     })
     check_timeouts = json.dumps({"tests": LOAD_DEADLINE, "lint": LOAD_DEADLINE})
-    _run_block(root, f"ARGUMENTS={shlex.quote(arguments)}\n"
+    _run_block(root, f"export MAP_REVIEW_HOST=codex\nARGUMENTS={shlex.quote(arguments)}\n"
                f"CHECK_SPECS_JSON={shlex.quote(check_specs)}\n"
                f"CHECK_TIMEOUTS_JSON={shlex.quote(check_timeouts)}\n" + "\n".join(blocks))
 
@@ -428,7 +428,7 @@ def test_rendered_resume_keeps_lightweight_mode_after_bundle_creation(project):
     captured = (directory / "review-agent-monitor.json").read_bytes()
     _run_block(project, _bash_blocks(_skill_text(project), "## Write Review Verdict Ledger")[0])
     detect = _bash_blocks(_skill_text(project), "### Step A.0b")[0]
-    _run_block(project, "ARGUMENTS=''\n"
+    _run_block(project, "export MAP_REVIEW_HOST=codex\nARGUMENTS=''\n"
                f"CHECK_SPECS_JSON={shlex.quote(json.dumps(before['check_specs']))}\n"
                f"CHECK_TIMEOUTS_JSON={shlex.quote(json.dumps(before['check_timeouts']))}\n" + detect)
     assert json.loads((directory / "review-mode.json").read_text()) == before

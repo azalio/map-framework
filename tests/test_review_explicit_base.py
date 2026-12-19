@@ -466,7 +466,34 @@ def test_explicit_preparation_replays_after_process_restart(stack, monkeypatch, 
     assert fresh("snapshot_code_state")["diff_base"] == stack["runtime"][:12]
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_native_review_uses_no_installed_codex_proof(stack):
+    profile = Path(".codex/agents/review-reader.toml")
+    profile.parent.mkdir(parents=True)
+    profile.write_text('name = "review-reader"\n')
+    result = cli("begin_review_run", "--provider", "native", "--base-ref", "runtime", "--branch", "product")
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    capability = json.loads(result.stdout)["capability"]
+    assert capability["provider"] == row()["binding"]["provider"] == "native"
+    assert capability["status"] == "unverified" and not capability["profile_hash"]
+    assert runner.create_review_bundle(branch="product")["status"] == "success"
+    prompt = runner.build_review_prompts(branch="product")["prompts"]["monitor"]["prompt"]
+    assert '"resource_id": "manifest"' in prompt and '*required' not in prompt
+
+
+def test_native_missing_security_is_explicit_not_a_clear_review(tmp_path):
+    result = cli("aggregate_adversarial_findings", "--security-not-run")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    entry = report["reviewer_status"]["security"]
+    assert entry["status"] == "not_run" and "raw" not in entry
+    assert report["summary"]["all_clear_by_reviewer"]["security"] is None
+    assert report["summary"]["per_reviewer_counts"]["security"] == 0
+    response = tmp_path / "response.json"
+    response.write_text("{}")
+    assert cli("aggregate_adversarial_findings", "--security-not-run", "--security", str(response)).returncode != 0
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "native"])
 @pytest.mark.parametrize("flag", ["--base-ref runtime", "--base-ref=runtime", "--base-ref", "--base-ref=",
                                   "--base-ref runtime --base-ref main", "--base-ref runtime --base-ref runtime"])
 def test_rendered_skill_admission_extracts_base_without_parsing_free_prose(provider, flag, monkeypatch):
@@ -484,6 +511,7 @@ def test_rendered_skill_admission_extracts_base_without_parsing_free_prose(provi
         return subprocess.CompletedProcess(argv, 0, '{"status":"success"}', "")
 
     monkeypatch.setattr(sys, "argv", ["-", "{}", "full", prose, "", "{}"])
+    monkeypatch.setenv("MAP_REVIEW_HOST", provider)
     monkeypatch.setattr(subprocess, "run", capture)
     invalid = flag not in {"--base-ref runtime", "--base-ref=runtime"}
     try:
@@ -494,6 +522,7 @@ def test_rendered_skill_admission_extracts_base_without_parsing_free_prose(provi
     assert not invalid, "Malformed/repeated base flags were not rejected"
     assert len(calls) == 1
     argv = calls[0]
+    assert argv[argv.index("--provider") + 1] == provider
     assert "--base-ref" in argv or "--base-ref=runtime" in argv, argv
     if "--base-ref" in argv:
         assert argv[argv.index("--base-ref") + 1] == "runtime"

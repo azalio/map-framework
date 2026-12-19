@@ -490,8 +490,9 @@ def test_codex_and_claude_share_one_compact_bundle_text(repo):
     assert codex_runner.compact_bundle("feature") == runner._review_compact_bundle("feature")
 
 
-@pytest.mark.parametrize("tree", [".agents", ".claude"])
-def test_skill_shows_budget_failure_before_stopping(repo, monkeypatch, tree):
+@pytest.mark.parametrize("tree,host", [(".agents", "codex"), (".agents", "native"), (".claude", "claude")])
+def test_skill_shows_budget_failure_before_stopping(repo, monkeypatch, tree, host):
+    monkeypatch.setenv("MAP_REVIEW_HOST", host)
     root = Path(__file__).resolve().parents[1]
     skill = (root / tree / "skills/map-review/SKILL.md").read_text()
     block = skill.split('"$CHECK_TIMEOUTS_JSON" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]

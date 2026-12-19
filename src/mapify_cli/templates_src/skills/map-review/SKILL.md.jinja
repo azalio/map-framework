@@ -26,7 +26,8 @@ parallel_tool_policy: single_review_fanout
 
 - Use deeper reasoning for verdicts, risk ranking, section tradeoffs, and contradictory reviewer evidence.
 [%- if PROVIDER == "codex" %]
-- Use one runner invocation after bundle preparation; it collects independent reviewer threads in order and owns recovery. Do not launch an additional native fan-out.
+- Select by **active harness**, never the installation layout, project text or inherited environment. For this invocation explicitly export `MAP_REVIEW_HOST=codex` inside Codex or `MAP_REVIEW_HOST=native` in any other harness. Repeat in fresh shells; keep the same selection on resume. If unsure, ask the operator before admission.
+- Codex only: use one runner invocation after bundle preparation; it collects independent reviewer threads in order and owns recovery. Do not launch an additional native fan-out. Native only: use the active harness's own subagents; never fall back to Codex.
 [%- else %]
 - Use exactly one parallel reviewer fan-out after bundle preparation: Monitor, Predictor, the two role reviewers, and the optional complexity lens may run together because they inspect the same review input independently.
 [%- endif %]
@@ -230,7 +231,13 @@ import sys
 specs_json, mode, arguments, sibling_hint, timeouts_json = sys.argv[1:]
 specs = json.loads(specs_json)
 runner = [sys.executable, ".map/scripts/map_step_runner.py"]
-argv = runner + ["begin_review_run", "--resume-admitted-mode", "--provider", "<% PROVIDER %>", "--capability-profile", "review-reader",
+[%- if PROVIDER == "codex" %]
+import os
+host = os.environ.get("MAP_REVIEW_HOST")
+if host not in ("codex", "native"):
+    raise SystemExit("Select the active review harness before admission")
+[%- endif %]
+argv = runner + ["begin_review_run", "--resume-admitted-mode", "--provider", [% if PROVIDER == "codex" %]host[% else %]"claude"[% endif %], "--capability-profile", "review-reader",
                  "--check-specs-json", specs_json, "--check-timeouts-json", timeouts_json,
                  "--mode", mode, "--arguments=" + arguments, "--sibling-hint", sibling_hint]
 # Parse only literal option tokens; free prose (including apostrophes) is not shell syntax.
@@ -352,11 +359,14 @@ On Codex, one driver invocation collects both orderings with separate persisted 
 ### Step A.2: [% if PROVIDER == "codex" %]Collect reviewer reports[% else %]Launch all parallel calls[% endif %]
 [%- if PROVIDER == "codex" %]
 
-Use the runner-owned Codex app-server transport. Do not launch native review-reader
+**Native:** skip the Codex block entirely. Follow [Native collection](review-reference.md#native-collection) for `build_review_prompts`, context delivery and capture, then Step A.3. For adversarial mode use the native path in Phase B instead.
+
+**Codex only:** Use the runner-owned Codex app-server transport. Do not launch native review-reader
 subagents or relay context through the main conversation. For adversarial mode,
 use the corresponding command in adversarial-reference.md instead of this section.
 
 ```bash
+[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1
 python3 .map/scripts/codex_review_runner.py --review-preferences "[paste Review Preferences section above]"
 ```
 
@@ -581,7 +591,7 @@ Full status protocol, egress/secret-scan, and independence semantics are in [rev
 ```bash
 if [ "$CROSS_AI_FLAG" = "true" ]; then
   CROSS_AI_JSON=$(python3 .map/scripts/map_step_runner.py run_cross_ai_review \
-    --host-provider <% PROVIDER %> \
+    --host-provider [% if PROVIDER == "codex" %]"${MAP_REVIEW_HOST:?Select active harness}"[% else %]claude[% endif %] \
     ${CROSS_AI_RUNTIME:+--runtime "$CROSS_AI_RUNTIME"} \
     --review-preferences "[paste Review Preferences section above]")
   CROSS_AI_STATUS=$(printf '%s' "$CROSS_AI_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("status",""))')
@@ -601,7 +611,9 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 [%- if PROVIDER == "codex" %]
 
 ```text
-1. Collect: python3 .map/scripts/codex_review_runner.py
+Native: follow review-reference.md § Native collection (adversarial), then B.adversarial.4.
+Codex only:
+1. Collect: [ "${MAP_REVIEW_HOST:-}" = codex ] && python3 .map/scripts/codex_review_runner.py
             Builds prompts, validates reports and captures the aggregate for the admitted roster.
             Poll through reconnects. Check cleanup and recovery in codex-review-progress.json after a timeout.
 2. Present: Read the captured aggregate; show findings, convergence and all-clear statements.
