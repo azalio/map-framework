@@ -62,6 +62,10 @@ After Step A.0b execution checks complete, `map_step_runner.py run_review_mutati
 - **Isolated snapshot and frozen resource**: executes clean baseline and paired mutant trials inside a disposable temporary copy outside the repository so the working tree and Git index stay untouched. The JSON report is frozen as round resource `mutation_report` (delivered to non-blind reviewers and recorded in `review-verdict-ledger.{json,md}`).
 - **Evidence semantics and non-blocking fallbacks**: a `survived` mutant provides concrete `reach_evidence` (exact replacement and `file:line`) of a test gap, while `detected` records the test/assertion catching both mutant replays. Missing tests, no eligible mutations, missing `pytest`/`go` toolchain, build/syntax errors, timeouts, or snapshot drift record `not_applicable` or `inconclusive` — never `detected` and never a blocker — so the review continues using the remaining checks.
 
+The Python test group and each Go package take turns. Each eligible group gets one turn before any group gets a second. A failed baseline leaves its mutations marked `not_run` and frees the slot for the next group. The group status `budget_exhausted` means the round limit prevented further trials. A group with no eligible changes reports `not_applicable`. All groups share one deadline.
+
+If the Go version on PATH is too old, MAP looks for the lowest compatible stable Go toolchain in the local module cache for this host. To choose another compiler, put its `bin` directory first on PATH. MAP does not download toolchains or dependencies.
+
 ## Deterministic Diff-Hygiene Sensor
 
 During Step A.1b `create_review_bundle`, `map_review_diff_hygiene_sensor.py` inspects the admitted `attribution.files` (`attribution.base` vs current admitted snapshot including uncommitted and untracked working-tree work) with zero LLM calls and freezes the result as snapshot-bound round resource `sensor:diff-hygiene` (delivered to `Monitor` and `maintainer` when signals exist, lazily fetchable for all non-`diff_only` roles, and recorded in `review-verdict-ledger.{json,md}`).

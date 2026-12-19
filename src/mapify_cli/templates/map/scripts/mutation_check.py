@@ -224,7 +224,7 @@ def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None, 
         env.update(PWD=str(cwd), PYTHONDONTWRITEBYTECODE="1")
         trial_deadline = min(deadline, time.monotonic() + timeout)
         if go_locations is not None:
-            check_go_modules(tree, cwd, attempt, execute, env, remaining(trial_deadline))
+            argv[0] = check_go_modules(tree, cwd, attempt, execute, env, lambda: remaining(trial_deadline))
         execution = execute(attempt, cwd, argv, env, remaining(trial_deadline))
         result = {"argv": argv, "execution": execution["status"], "exit_code": execution.get("exit_code"),
                   "duration_seconds": round(time.monotonic() - start, 3)}

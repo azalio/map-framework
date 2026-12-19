@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -268,13 +269,14 @@ def _go_available(env: dict[str, str]) -> tuple[bool, str | None]:
 def _short_diagnostic(run: dict[str, Any], default: str) -> str:
     if isinstance(run.get("message"), str) and run["message"].strip():
         return run["message"].strip()[:240]
-    problems = run.get("problems")
-    if isinstance(problems, list) and problems:
-        first = problems[0]
-        if isinstance(first, list) and len(first) >= 3:
-            detail = ": ".join(str(part) for part in first if part)
-            if detail:
-                return detail[:240]
+    for key in ("problems", "assertions"):
+        records = run.get(key)
+        if isinstance(records, list) and records:
+            first = records[0]
+            if isinstance(first, list) and len(first) >= 3:
+                detail = ": ".join(str(part) for part in first if part)
+                if detail:
+                    return detail[:240]
     for key in ("stderr", "stdout"):
         val = run.get(key)
         if isinstance(val, str) and val.strip():
@@ -301,10 +303,7 @@ def _execute_group_trials(
     *,
     seed: Path,
     root: Path,
-    runner_name: str,
-    package: str,
-    prod_files: list[str],
-    tests: list[str],
+    group: dict[str, Any],
     candidates: list[dict[str, Any]],
     go_locations: dict[str, Any] | None,
     py_exe: str | None,
@@ -312,19 +311,13 @@ def _execute_group_trials(
     deadline: float,
     next_id_fn: Any,
     trunc_stats: dict[str, int],
-) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
-    """Run baseline + bounded mutant trials for one language/package group."""
-    group: dict[str, Any] = {
-        "runner": runner_name,
-        "package": package,
-        "prod_files": list(prod_files),
-        "tests": list(tests),
-        "status": "complete",
-        "reason": "",
-        "baseline": None,
-    }
+) -> Iterator[list[dict[str, Any]]]:
+    """Yield one mutation per turn and keep the baseline for the next turn.
+
+    A failed baseline returns the remaining untested candidates together.
+    """
+    tests = group["tests"]
     entries: list[dict[str, Any]] = []
-    time_exhausted = False
 
     def run_trial(replacement: tuple[Path, bytes] | None = None) -> dict[str, Any]:
         return mutation_check.trial(
@@ -341,8 +334,8 @@ def _execute_group_trials(
     def make_entry(case: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": next_id_fn(),
-            "runner": runner_name,
-            "package": package,
+            "runner": group["runner"],
+            "package": group["package"],
             "path": case["path"],
             "line": case["line"],
             "column": case.get("column"),
@@ -365,7 +358,7 @@ def _execute_group_trials(
         budget_exhausted: bool = True,
         current: dict[str, Any] | None = None,
         current_outcome: str = "inconclusive",
-    ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    ) -> list[dict[str, Any]]:
         if budget_exhausted:
             trunc_stats["by_time_budget"] += 1
         if current is not None:
@@ -378,22 +371,24 @@ def _execute_group_trials(
             entries.append(rem_entry)
         group["status"] = "inconclusive"
         group["reason"] = reason
-        return group, entries, budget_exhausted
+        return entries
 
     try:
         mutation_check.remaining(deadline)
         baseline = run_trial()
     except TimeoutError:
-        return abort_tail(
+        yield abort_tail(
             candidates,
             "Round mutation precheck time budget exhausted during baseline",
         )
+        return
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return abort_tail(
+        yield abort_tail(
             candidates,
             f"Baseline execution failed: {exc}",
             budget_exhausted=False,
         )
+        return
 
     group["baseline"] = _baseline_summary(baseline)
     nodes = set(baseline.get("items", {}).keys())
@@ -401,31 +396,37 @@ def _execute_group_trials(
         try:
             mutation_check.remaining(deadline)
         except TimeoutError:
-            return abort_tail(
+            yield abort_tail(
                 candidates,
                 "Round mutation precheck time budget exhausted during baseline",
             )
+            return
         detail = _short_diagnostic(baseline, "Baseline test run failed or timed out")
-        return abort_tail(
+        yield abort_tail(
             candidates,
             f"Baseline tests did not pass cleanly: {detail}",
             budget_exhausted=False,
         )
+        return
 
     test_files = list(baseline.get("test_files", []))
     for idx, case in enumerate(candidates):
+        if idx:
+            yield entries
+            entries = []
         entry = make_entry(case)
         entries.append(entry)
         tail = candidates[idx + 1 :]
         try:
             mutation_check.remaining(deadline)
         except TimeoutError:
-            return abort_tail(
+            yield abort_tail(
                 tail,
                 "Round mutation precheck time budget exhausted",
                 current=entry,
                 current_outcome="not_run",
             )
+            return
 
         case_copy = dict(case)
         try:
@@ -442,11 +443,12 @@ def _execute_group_trials(
             mutation_check.remaining(deadline)
             first = run_trial((name, changed))
         except TimeoutError:
-            return abort_tail(
+            yield abort_tail(
                 tail,
                 "Round mutation precheck time budget exhausted",
                 current=entry,
             )
+            return
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             entry["outcome"] = "inconclusive"
             entry["reason"] = str(exc)
@@ -472,11 +474,12 @@ def _execute_group_trials(
                 mutation_check.remaining(deadline)
                 again = run_trial((name, changed))
             except TimeoutError:
-                return abort_tail(
+                yield abort_tail(
                     tail,
                     "Round mutation precheck time budget exhausted during confirmation",
                     current=entry,
                 )
+                return
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 entry["outcome"] = "inconclusive"
                 entry["reason"] = f"Confirmation replay failed: {exc}"
@@ -502,15 +505,16 @@ def _execute_group_trials(
         try:
             mutation_check.remaining(deadline)
         except TimeoutError:
-            return abort_tail(
+            yield abort_tail(
                 tail,
                 "Round mutation precheck time budget exhausted",
                 current=entry,
             )
+            return
         entry["outcome"] = "inconclusive"
         entry["reason"] = _short_diagnostic(first, "Mutant trial ended inconclusively")
 
-    return group, entries, time_exhausted
+    yield entries
 
 
 def _finalize_counts_and_status(
@@ -684,6 +688,40 @@ def run_mutation_precheck(
         remaining_budget = max_mutations
         time_exhausted = False
 
+        pending: deque[tuple[dict[str, Any], Iterator[list[dict[str, Any]]], int]] = deque()
+
+        def run_one(group: dict[str, Any], trials: Iterator[list[dict[str, Any]]], count: int) -> None:
+            nonlocal remaining_budget, time_exhausted
+            if time_exhausted:
+                group.update(status="inconclusive", reason="Round mutation precheck time budget exhausted")
+                trunc_stats["by_time_budget"] += count
+                return
+            if not remaining_budget:
+                group.update(status="budget_exhausted", reason="Round mutation candidate limit reached")
+                trunc_stats["by_round_limit"] += count
+                return
+            entries = next(trials)
+            report["mutations"].extend(entries)
+            time_exhausted = bool(trunc_stats["by_time_budget"])
+            remaining_budget -= sum(item["outcome"] not in ("not_run", "invalid") for item in entries)
+            if count > len(entries):
+                pending.append((group, trials, count - len(entries)))
+
+        def schedule(
+            runner_name: str, package: str, prod_files: list[str], tests: list[str],
+            candidates: list[dict[str, Any]], go_locations: dict[str, Any] | None = None,
+            py_exe: str | None = None,
+        ) -> None:
+            group: dict[str, Any] = {"runner": runner_name, "package": package, "prod_files": prod_files, "tests": tests,
+                     "status": "complete", "reason": "", "baseline": None}
+            report["groups"].append(group)
+            trials = _execute_group_trials(
+                seed=seed, root=resolved_root, group=group, candidates=candidates,
+                go_locations=go_locations, py_exe=py_exe, trial_timeout=trial_timeout,
+                deadline=deadline, next_id_fn=next_mut_id, trunc_stats=trunc_stats,
+            )
+            run_one(group, trials, len(candidates))
+
         # --- Python group ---
         if py_prod:
             tests = pair_python_tests(seed, py_prod, required_files, context_files)
@@ -729,7 +767,7 @@ def run_mutation_precheck(
                                 None,
                                 budget_fn,
                                 per_function_limit=per_function_limit,
-                                max_candidates=remaining_budget,
+                                max_candidates=max(1, remaining_budget),
                                 stats=trunc_stats,
                             )
                             if ranges
@@ -767,30 +805,11 @@ def run_mutation_precheck(
                                 "prod_files": py_prod,
                                 "tests": tests,
                                 "status": "not_applicable",
-                                "reason": "Round mutation candidate limit reached"
-                                if remaining_budget == 0
-                                else "No eligible mutations in changed Python lines",
+                                "reason": "No eligible mutations in changed Python lines",
                                 "baseline": None,
                             })
                         else:
-                            grp, grp_muts, time_exhausted = _execute_group_trials(
-                                seed=seed,
-                                root=resolved_root,
-                                runner_name="pytest",
-                                package=".",
-                                prod_files=py_prod,
-                                tests=tests,
-                                candidates=cands,
-                                go_locations=None,
-                                py_exe=py_exe,
-                                trial_timeout=trial_timeout,
-                                deadline=deadline,
-                                next_id_fn=next_mut_id,
-                                trunc_stats=trunc_stats,
-                            )
-                            report["groups"].append(grp)
-                            report["mutations"].extend(grp_muts)
-                            remaining_budget = max(0, remaining_budget - len(cands))
+                            schedule("pytest", ".", py_prod, tests, cands, py_exe=py_exe)
 
         # --- Go package groups ---
         if go_prod and not time_exhausted:
@@ -927,7 +946,7 @@ def run_mutation_precheck(
                         source,
                         budget_fn,
                         per_function_limit=per_function_limit,
-                        max_candidates=remaining_budget,
+                        max_candidates=max(1, remaining_budget),
                         stats=trunc_stats,
                     )
                 except TimeoutError:
@@ -962,31 +981,15 @@ def run_mutation_precheck(
                         "prod_files": pkg_prods,
                         "tests": tests,
                         "status": "not_applicable",
-                        "reason": "Round mutation candidate limit reached"
-                        if remaining_budget == 0
-                        else "No eligible mutations in changed Go lines",
+                        "reason": "No eligible mutations in changed Go lines",
                         "baseline": None,
                     })
                     continue
 
-                grp, grp_muts, time_exhausted = _execute_group_trials(
-                    seed=seed,
-                    root=resolved_root,
-                    runner_name="go",
-                    package=pkg_dir,
-                    prod_files=pkg_prods,
-                    tests=tests,
-                    candidates=cands,
-                    go_locations=go_locations,
-                    py_exe=None,
-                    trial_timeout=trial_timeout,
-                    deadline=deadline,
-                    next_id_fn=next_mut_id,
-                    trunc_stats=trunc_stats,
-                )
-                report["groups"].append(grp)
-                report["mutations"].extend(grp_muts)
-                remaining_budget = max(0, remaining_budget - len(cands))
+                schedule("go", pkg_dir, pkg_prods, tests, cands, go_locations=go_locations)
+
+        while pending:
+            run_one(*pending.popleft())
 
         # Verify checkout stayed completely unchanged throughout the run.
         try:
