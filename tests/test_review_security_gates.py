@@ -678,7 +678,7 @@ def test_hold_restart_and_changed_snapshot_preserve_pending_history(sensitive_re
 
 
 @pytest.mark.parametrize("rationale", ["Read all required paths and checked security boundaries", "missing", None, "", "  ", [], 42])
-def test_complete_review_waits_without_spending_rounds(sensitive_repo, rationale):
+def test_complete_review_waits_without_spending_rounds(sensitive_repo, rationale, monkeypatch):
     """Require a clear security explanation before sealing and waiting for consent."""
     del sensitive_repo
     profile = Path(".claude/agents/review-reader.md")
@@ -714,9 +714,12 @@ def test_complete_review_waits_without_spending_rounds(sensitive_repo, rationale
     assert final["convergence"]["outcome"] == "awaiting_human"
     ledger_path = Path(".map/feature/review-verdict-ledger.json")
     before = ledger_path.read_bytes()
+    monkeypatch.setenv(runner.REVIEW_CONTEXT_BUDGET_ENV, "4194304")
     for _ in range(4):
         resumed = runner.begin_review_run(branch="feature", provider="claude")
         assert resumed["stop_reason"] == "human_consent_pending"
+        assert resumed["context_budget_bytes"] == 4194304
+        assert resumed["previous_context_budget_bytes"] == admitted["context_budget_bytes"]
         assert resumed["round_id"] == admitted["round_id"]
     assert ledger_path.read_bytes() == before
 

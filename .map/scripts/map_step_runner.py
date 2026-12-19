@@ -11670,7 +11670,18 @@ def begin_review_run(
     budget = _review_context_budget(review_config, provider)
     # Previous limits are diagnostic only. Never let a ledger value override trusted policy.
     budget_info = {"context_budget_bytes": budget}
-    previous_budget = (last_round or {}).get("context_budget_bytes")
+    resumed_row = None
+    if round_id:
+        resumed_row = next((row for row in rounds_prior if row["round_id"] == round_id), None)
+    elif open_rounds:
+        resumed_row = open_rounds[0]
+    elif prior.get("convergence", {}).get("outcome") == "awaiting_human":
+        resumed_row = last_round
+    budget_row = resumed_row or last_round or {}
+    previous_budget = budget_row.get("last_context_budget_bytes")
+    # On a new admission also flag a different original cap, even after a resume at today's limit.
+    if type(previous_budget) is not int or previous_budget <= 0 or (not resumed_row and previous_budget == budget):
+        previous_budget = budget_row.get("context_budget_bytes")
     if type(previous_budget) is int and previous_budget > 0 and previous_budget != budget:
         budget_info["previous_context_budget_bytes"] = previous_budget
     shard_plan: list[dict[str, Any]] = []
@@ -11731,12 +11742,13 @@ def begin_review_run(
             return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
     if awaiting_human:
         return {"status": "success", "resumed": True, "completed": True, "round_id": round_id,
-                **dict(payload), "human_consent": consent, "stop_reason": "human_consent_pending",
+                **dict(payload), **budget_info, "human_consent": consent, "stop_reason": "human_consent_pending",
                 **({"hot_scope": existing["hot_scope"]} if existing and existing.get("hot_scope") else {}),
                 **({"escalation_reason": existing["hot_scope"]["reason"]}
                    if existing and isinstance(existing.get("hot_scope"), dict)
                    and existing["hot_scope"].get("escalated") else {})}
     if existing:
+        existing["last_context_budget_bytes"] = budget
         prior["human_consent"] = consent
         try:
             _write_json_file(branch_dir / "review-verdict-ledger.json", prior)
