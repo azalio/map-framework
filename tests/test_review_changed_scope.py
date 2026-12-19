@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -487,6 +488,58 @@ def test_codex_and_claude_share_one_compact_bundle_text(repo):
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     codex_runner = importlib.import_module("codex_review_runner")
     assert codex_runner.compact_bundle("feature") == runner._review_compact_bundle("feature")
+
+
+@pytest.mark.parametrize("tree", [".agents", ".claude"])
+def test_skill_shows_budget_failure_before_stopping(repo, monkeypatch, tree):
+    root = Path(__file__).resolve().parents[1]
+    skill = (root / tree / "skills/map-review/SKILL.md").read_text()
+    block = skill.split('"$CHECK_TIMEOUTS_JSON" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
+    Path(".map").mkdir(exist_ok=True)
+    Path(".map/scripts").symlink_to(root / ".map/scripts", target_is_directory=True)
+    big_change()
+    monkeypatch.setenv(runner.REVIEW_CONTEXT_BUDGET_ENV, "1")
+    result = subprocess.run([sys.executable, "-c", block, "{}", "full", "--base-ref main", "", "{}"],
+                            check=False, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "review_context_budget_exceeded" in result.stdout, result
+    assert json.loads(result.stdout)["context_budget_bytes"] == 1
+
+
+def test_resume_reports_dropped_intermediate_budget(repo, monkeypatch):
+    big_change()
+    args = {"branch": "feature", "provider": "codex", "base_ref": "main"}
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV, raising=False)
+    first = runner.begin_review_run(**args)
+    monkeypatch.setenv(runner.REVIEW_CONTEXT_BUDGET_ENV, "4194304")
+    assert runner.begin_review_run(**args)["previous_context_budget_bytes"] == first["context_budget_bytes"]
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV)
+    assert runner.begin_review_run(**args)["previous_context_budget_bytes"] == 4194304
+    assert "previous_context_budget_bytes" not in runner.begin_review_run(**args)
+
+
+def test_codex_budget_default_and_explicit_limits(monkeypatch):
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV, raising=False)
+    assert runner._review_context_budget({}, "claude") == 384 * 1024
+    assert runner._review_context_budget({}, "codex") == 512 * 1024
+    assert runner._review_context_budget({"context_budget_bytes": 350000}, "codex") == 350000
+
+
+def test_codex_budget_change_visible_on_resume_and_readmission(repo, monkeypatch):
+    big_change()
+    args = {"branch": "feature", "provider": "codex", "base_ref": "main"}
+    monkeypatch.setenv(runner.REVIEW_CONTEXT_BUDGET_ENV, "4194304")
+    first = runner.begin_review_run(round_id="one", **args)
+    assert first["status"] == "success"
+    monkeypatch.delenv(runner.REVIEW_CONTEXT_BUDGET_ENV)
+    resumed = runner.begin_review_run(round_id="one", **args)
+    assert resumed["resumed"]
+    assert runner.abandon_review_round("one", reason="retry", branch="feature")["status"] == "success"
+    second = runner.begin_review_run(round_id="two", **args)
+    assert second["status"] == "success"
+    for result in (resumed, second):
+        assert result["previous_context_budget_bytes"] == 4194304
+        assert result["context_budget_bytes"] == 512 * 1024
 
 
 def test_default_budget_constants():
