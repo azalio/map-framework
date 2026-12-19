@@ -873,7 +873,7 @@ def interrupted_round(monkeypatch):
     with pytest.raises(host.HostError, match="interrupted"):
         driver.run("feature")
     path = Path(".map/feature/review-verdict-ledger.json")
-    ledger = json.loads(path.read_text())
+    ledger = runner._read_review_ledger(path.parent)
     return path, ledger, ledger["convergence"]["rounds"][-1]
 
 
@@ -1082,7 +1082,7 @@ def test_pending_round_reuses_report_check_and_session(repo, monkeypatch, change
         old.setattr(driver, "_collect_role", interrupt_second)
         with pytest.raises(host.HostError, match="interrupted"):
             driver.run("feature")
-    before = json.loads(ledger_path.read_text())
+    before = runner._read_review_ledger(ledger_path.parent)
     row = before["convergence"]["rounds"][-1]
     first, second = admitted["shard_ids"][:2]
     witness = row["shard_receipts"]["default:monitor"][first]
@@ -1111,14 +1111,14 @@ def test_pending_round_reuses_report_check_and_session(repo, monkeypatch, change
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     session = runner.review_context_status(pending, "transport", branch="feature")
     assert session["session_id"] == pending
-    persisted = json.loads(ledger_path.read_text())["convergence"]["rounds"][-1]
+    persisted = runner._read_review_ledger(ledger_path.parent)["convergence"]["rounds"][-1]
     assert persisted["context_sessions"][pending]["offsets"] == row["context_sessions"][pending]["offsets"]
     monkeypatch.setattr(driver, "CodexReviewHost", ShardHost)
     ShardHost.resumed = []
     result = driver.run("feature")
     assert ShardHost.resumed[0] == row["context_sessions"][pending]["agent_id"] == "thread-2"
     assert result["status"] == "success" and result["reviewers"][0]["reused"], result
-    after = json.loads(ledger_path.read_text())
+    after = runner._read_review_ledger(ledger_path.parent)
     current, = after["convergence"]["rounds"]
     assert current["context_active"][f"default:monitor#{second}"] == pending
     assert current["shard_receipts"]["default:monitor"][first] == witness

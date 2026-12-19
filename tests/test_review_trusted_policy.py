@@ -129,7 +129,7 @@ def test_trusted_policy_admission_survives_fresh_process_and_rejects_changed_def
     assert rejected["status"] == "error"
     assert "different review inputs" in rejected["message"]
     assert ledger_path.read_bytes() == admitted_bytes
-    rounds = json.loads(ledger_path.read_text())["convergence"]["rounds"]
+    rounds = runner._read_review_ledger(ledger_path.parent)["convergence"]["rounds"]
     assert len(rounds) == 1
     assert rounds[0]["policy_hash"] == first["policy_hash"]
     assert rounds[0]["target"]["trusted_policy"] == first["target"]["trusted_policy"]

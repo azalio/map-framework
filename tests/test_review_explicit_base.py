@@ -82,7 +82,7 @@ def ledger_path() -> Path:
 
 
 def row() -> dict[str, Any]:
-    return json.loads(ledger_path().read_text())["convergence"]["rounds"][-1]
+    return runner._read_review_ledger(ledger_path().parent)["convergence"]["rounds"][-1]
 
 
 def admit(**kwargs: Any) -> dict[str, Any]:
@@ -535,3 +535,28 @@ def test_explicit_target_diff_digest_is_runtime_not_policy_base(stack):
         check=True, capture_output=True, timeout=15,
     ).stdout
     assert admitted["target"]["diff_digest"] == hashlib.sha256(expected).hexdigest()
+
+
+def test_default_ref_lookup_batches_candidates_and_rechecks_priority(stack, monkeypatch):
+    git("tag", "origin/main", stack["runtime"])
+    git("update-ref", "refs/remotes/origin/HEAD-shadow", stack["runtime"])
+    calls = []
+
+    def query(args):
+        calls.append(args)
+        return runner._review_git_optional(args)
+
+    assert runner._resolve_review_scope(query) == (stack["main"], "refs/heads/main", stack["main"])
+    assert len(calls) == 2, calls
+    git("update-ref", "refs/remotes/origin/main", stack["runtime"])
+    git("update-ref", "refs/remotes/origin/other", stack["main"])
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/other")
+    assert runner._resolve_review_scope(query) == (stack["main"], "refs/remotes/origin/HEAD", stack["main"])
+    assert runner._review_trusted_policy()["ref"] == "refs/remotes/origin/HEAD"
+    git("update-ref", "refs/remotes/origin/other", stack["runtime"])
+    assert runner._resolve_review_scope(query) == (stack["runtime"], "refs/remotes/origin/HEAD", stack["runtime"])
+    assert runner._review_target_observation({})["resolved"]["policy_tip"] == stack["runtime"]
+    git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    assert runner._resolve_review_scope(query) == (stack["runtime"], "refs/remotes/origin/main", stack["runtime"])
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    assert runner._resolve_review_scope(query) == (stack["main"], "refs/heads/main", stack["main"])
