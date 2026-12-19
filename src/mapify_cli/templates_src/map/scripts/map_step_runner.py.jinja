@@ -9355,10 +9355,18 @@ def _review_snapshot_storage(directory: Path, ledger: dict[str, Any], *, writing
     def record(row: dict[str, Any], *keys: str) -> dict[str, Any]:
         return {**row, **{key: convert(row[key]) for key in keys if key in row}}
 
+    def round_record(row: dict[str, Any]) -> dict[str, Any]:
+        stored = record(row, 'target')
+        receipts = row.get('receipts')
+        if isinstance(receipts, dict):
+            stored['receipts'] = {key: record(value, 'target') if isinstance(value, dict) else value
+                                  for key, value in receipts.items()}
+        return stored
+
     result = ledger.copy()
     convergence = ledger.get('convergence')
     if isinstance(convergence, dict) and 'rounds' in convergence:
-        result['convergence'] = {**convergence, 'rounds': [record(r, 'target') for r in convergence['rounds']]}
+        result['convergence'] = {**convergence, 'rounds': [round_record(r) for r in convergence['rounds']]}
     if 'code_approval' in ledger:
         result['code_approval'] = record(ledger['code_approval'], 'target')
     if 'execution_checks' in ledger:
@@ -9609,20 +9617,7 @@ def _review_trusted_policy(*, inputs: _ReviewTargetInputs | None = None) -> dict
     result: dict[str, Any] = {"status": "unverified", "revision": "", "ref": "", "files": []}
     skipped: list[dict[str, Any]] = []
     try:
-        def resolve(args: list[str]) -> str:
-            try:
-                return _review_git(*args)
-            except ValueError:
-                return ""
-
-        # Fully qualified refs prevent a PR-created tag named main/origin/main
-        # from substituting an arbitrary commit for the operator's default branch.
-        ref, revision = "", ""
-        for name in _REVIEW_BASE_CANDIDATE_REFS:
-            revision = resolve(["rev-parse", "--verify", f"{name}^{{commit}}"])
-            if revision:
-                ref = name
-                break
+        ref, revision = _review_default_revision(_review_git_optional)
         if not ref:
             raise ValueError("Trusted default policy revision is unavailable")
         # Authority survives failures in HEAD ancestry or policy discovery.
@@ -10423,11 +10418,9 @@ def _review_target_observation(
             "--git-path", "info/exclude", "--git-path", "info/attributes").splitlines()
         # Intent: the trusted policy always comes from the default ref, in default and explicit-base mode alike.
         default: list[str] = []
-        for name in _REVIEW_BASE_CANDIDATE_REFS:
-            revision = _review_git_optional(["rev-parse", "--verify", f"{name}^{{commit}}"])
-            if revision:
-                default = [name, revision, _review_git("merge-base", revision, head)]
-                break
+        name, revision = _review_default_revision(_review_git_optional)
+        if revision:
+            default = [name, revision, _review_git("merge-base", revision, head)]
         bases = {default[2]} if default else set()
         anchor: list[Any] = ["default", default]
         ref_inputs = [default[:2]]
@@ -22825,6 +22818,21 @@ _REVIEW_BASE_CANDIDATE_REFS = (
 )
 
 
+def _review_default_revision(run_git: Callable[[list[str]], str]) -> tuple[str, str]:
+    refs = run_git(["for-each-ref", "--format=%(refname) %(objectname) %(objecttype)", *_REVIEW_BASE_CANDIDATE_REFS])
+    by_name = {}
+    for line in refs.splitlines():
+        name, oid, kind = line.split()
+        by_name[name] = (oid, kind)
+    for name in _REVIEW_BASE_CANDIDATE_REFS:
+        if name in by_name:
+            oid, kind = by_name[name]
+            revision = oid if kind == "commit" else run_git(["rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}"])
+            if revision:
+                return name, revision
+    return "", ""
+
+
 def _resolve_review_base(
     run_git: Callable[[list[str]], str], binding: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
@@ -22849,10 +22857,8 @@ def _resolve_review_scope(
     if binding is not None and "base_ref" in binding:
         base, tip = _review_explicit_base(binding["base_ref"])
         return base, binding["base_ref"], tip
-    for ref in _REVIEW_BASE_CANDIDATE_REFS:
-        revision = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
-        if not revision:
-            continue
+    ref, revision = _review_default_revision(run_git)
+    if revision:
         base = run_git(["merge-base", revision, "HEAD"])
         # Retain authority even without ancestry; never select another default.
         return base, ref, revision
