@@ -11748,7 +11748,8 @@ def begin_review_run(
                    if existing and isinstance(existing.get("hot_scope"), dict)
                    and existing["hot_scope"].get("escalated") else {})}
     if existing:
-        existing["last_context_budget_bytes"] = budget
+        if existing.get("last_context_budget_bytes", existing.get("context_budget_bytes")) != budget:
+            existing["last_context_budget_bytes"] = budget
         prior["human_consent"] = consent
         try:
             _write_json_file(branch_dir / "review-verdict-ledger.json", prior)

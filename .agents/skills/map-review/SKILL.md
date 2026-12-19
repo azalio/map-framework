@@ -244,10 +244,11 @@ if base_ref is not None:
     argv.extend(["--base-ref", base_ref])
 for check_id in specs:
     argv.extend(["--required-check", check_id])
-admission = subprocess.run(argv, stdout=subprocess.PIPE, text=True)
-if admission.returncode:
-    print(admission.stdout, end="")
-    raise SystemExit(admission.returncode)
+try:
+    admission = subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True)
+except subprocess.CalledProcessError as exc:
+    print(exc.stdout or "", end="")
+    raise SystemExit(exc.returncode) from None
 round_state = json.loads(admission.stdout)
 print(json.dumps(round_state))
 if round_state.get("completed"):
