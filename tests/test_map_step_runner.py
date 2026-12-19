@@ -6016,10 +6016,9 @@ class TestSnapshotCodeState:
 
             if cmd[:2] == ["git", "rev-parse"] and "HEAD" in cmd and "--verify" not in cmd:
                 return ok("deadbeefcafebabe\n")
-            if "--verify" in cmd:
-                # only origin/main resolves
-                return ok("base000\n") if "refs/remotes/origin/main^{commit}" in cmd else \
-                    real_subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:2] == ["git", "for-each-ref"]:
+                assert "refs/remotes/origin/main" in cmd
+                return ok("refs/remotes/origin/main base000 commit\n")
             if "merge-base" in cmd:
                 return ok("base0000000000\n")
             # Working tree is clean: every `git diff ... HEAD` form is empty,
@@ -6047,8 +6046,9 @@ class TestSnapshotCodeState:
 
         def mock_run(cmd, **kwargs):
             del kwargs
-            if "--verify" in cmd:
-                return real_subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:2] == ["git", "for-each-ref"]:
+                assert "refs/remotes/origin/main" in cmd
+                return real_subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[:2] == ["git", "rev-parse"]:
                 return real_subprocess.CompletedProcess(cmd, 0, "abc123abc123\n", "")
             if cmd[:2] == ["git", "diff"] and "--name-only" in cmd:
@@ -6078,9 +6078,9 @@ class TestSnapshotCodeState:
             def ok(out: str):
                 return real_subprocess.CompletedProcess(cmd, 0, out, "")
 
-            if "--verify" in cmd:
-                return ok("base000\n") if "refs/remotes/origin/main^{commit}" in cmd else \
-                    real_subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:2] == ["git", "for-each-ref"]:
+                assert "refs/remotes/origin/main" in cmd
+                return ok("refs/remotes/origin/main base000 commit\n")
             if "merge-base" in cmd:
                 return ok("headsha000000\n")
             if cmd[:2] == ["git", "rev-parse"]:
