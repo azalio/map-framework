@@ -425,6 +425,7 @@ ACCEPTANCE_COVERAGE_LEGACY_LINE_RES = (
 REVIEW_PROMPT_DEFAULT_BUDGET_TOKENS = 12_000
 REVIEW_PROMPT_MAX_BYTES = 512 * 1024
 REVIEW_CONTEXT_CHUNK_BYTES = 64 * 1024
+REVIEW_ADAPTIVE_RESPONSE_BYTES = 50 * 1024
 REVIEW_CONTEXT_INLINE_BYTES = 24 * 1024
 # Only a bounded specification travels inline with every task-artifact reader; plan, blueprint and the
 # other frozen task artifacts are optional lazy ``artifact:<name>`` resources behind an inline index (#648).
@@ -18975,10 +18976,34 @@ def _review_lookup_text(
     return selected + b"\n" if last < len(parts) else selected
 
 
+def _review_fit_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Find the longest whole-character prefix of an oversized CLI response."""
+    content = chunk["content"]
+    # Every shorter prefix has eof=false. Measure the actual envelope, including
+    # changes in offset width, JSON escapes and the newline written by print().
+    lo, hi = 1, len(content) - 1
+    best = None
+    while lo <= hi:
+        count = (lo + hi) // 2
+        prefix = content[:count]
+        data = prefix.encode("utf-8")
+        candidate = {**chunk, "content": prefix, "next_offset": chunk["offset"] + len(data),
+                     "chunk_sha256": hashlib.sha256(data).hexdigest(), "eof": False}
+        if len(json.dumps(candidate, ensure_ascii=True)) + 1 <= REVIEW_ADAPTIVE_RESPONSE_BYTES:
+            best = candidate
+            lo = count + 1
+        else:
+            hi = count - 1
+    if best is None:
+        raise ValueError("Context chunk cannot fit the 50 KiB relay budget. "
+                         "Retry without --adaptive-chunks only if the host can relay a larger response.")
+    return best
+
+
 @_review_transaction
 def serve_review_context(
     reviewer: str, payload: str, round_id: str, *, branch: str | None = None,
-    chunk_bytes: int = REVIEW_CONTEXT_CHUNK_BYTES,
+    chunk_bytes: int = REVIEW_CONTEXT_CHUNK_BYTES, adaptive_chunks: bool = False,
     session_id: str = "", agent_id: str = "", delivery: str = "chunk",
     codex_read: bool = False, line_range: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
@@ -19124,6 +19149,15 @@ def serve_review_context(
         raw[:offset].decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("Context offset is not a UTF-8 boundary") from exc
+    if adaptive_chunks and not codex_read:
+        enabled = (session is not None and row["binding"].get("provider") == "codex"
+                   and os.environ.get("MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS") == "1")
+        chunk_bytes = min(chunk_bytes, 32768 if enabled else 8192)
+        # A retry cannot grow, even if the parent's capture capacity increased.
+        pending = session.get("pending") if session is not None else None
+        if (pending and pending.get("type") != "context_file"
+                and pending["resource_id"] == resource_id and pending["offset"] == offset):
+            chunk_bytes = min(chunk_bytes, pending["next_offset"] - offset)
     end = min(len(raw), offset + chunk_bytes)
     while True:
         try:
@@ -19146,6 +19180,14 @@ def serve_review_context(
               "chunk_sha256": hashlib.sha256(raw[offset:end]).hexdigest(),
               "eof": end == len(raw), "content": content}
     if session is not None:
+        result["session_id"] = session_id
+    size = len(json.dumps(result, ensure_ascii=True))
+    if adaptive_chunks and size + 1 > REVIEW_ADAPTIVE_RESPONSE_BYTES:
+        result = _review_fit_chunk(result)
+        end = result["next_offset"]
+    elif size > REVIEW_PROMPT_MAX_BYTES:
+        raise ValueError("Context response exceeds the 512 KiB safety limit")
+    if session is not None:
         prefix = session["offsets"].get(resource_id, 0)
         if offset != prefix and end > prefix:
             return {"status": "context_request_rejected", "reason": "offset_mismatch",
@@ -19165,9 +19207,6 @@ def serve_review_context(
             if resource_id in session["required"]:
                 session.pop("finalization_token", None)
             session["pending"] = key
-        result["session_id"] = session_id
-    if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > REVIEW_PROMPT_MAX_BYTES:
-        raise ValueError("Context response exceeds the 512 KiB safety limit")
     if lazy_frozen:
         _write_json_file(directory / "review-verdict-ledger.json", ledger)
     elif session is not None:
@@ -37747,6 +37786,9 @@ if __name__ == "__main__":
         _p.add_argument("--reviewer", required=True)
         _p.add_argument("--round-id", required=True)
         _p.add_argument("--chunk-bytes", type=int, default=REVIEW_CONTEXT_CHUNK_BYTES)
+        _p.add_argument("--adaptive-chunks", action="store_true",
+                        help="Fit chunks to 50 KiB JSON. Bound Codex readers can opt into 32 KiB source "
+                             "chunks with MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1 (otherwise 8 KiB).")
         _p.add_argument("--session-id", default="")
         _p.add_argument("--agent-id", default="")
         # file: reviewers with a Read tool get a context_file pointer; chunk: parent-relayed bytes.
@@ -37757,7 +37799,7 @@ if __name__ == "__main__":
         result = serve_review_context(_args.reviewer, sys.stdin.read(), _args.round_id,
                                       branch=_args.branch, chunk_bytes=_args.chunk_bytes,
                                       session_id=_args.session_id, agent_id=_args.agent_id,
-                                      delivery=_args.delivery)
+                                      delivery=_args.delivery, adaptive_chunks=_args.adaptive_chunks)
         # The byte guard includes this exact JSON serialization, not just content.
         print(json.dumps(result, ensure_ascii=True))
         if result["status"] == "error":
