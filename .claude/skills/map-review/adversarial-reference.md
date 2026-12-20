@@ -30,9 +30,8 @@ requires escalation and prevents PROCEED.
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
 BRANCH_DIR=".map/$BRANCH"
-QUICK_ARG=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("--quick" if "edge_case" not in d["scheduled_reviewers"] else "")' "$BRANCH_DIR/review-mode.json") || exit 1
-
-ADV_PROMPTS_JSON=$(python3 .map/scripts/map_step_runner.py build_adversarial_review_prompts $QUICK_ARG ${SHARD:+--shard "$SHARD"})
+REVIEWERS=$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["scheduled_reviewers"]))' "$BRANCH_DIR/review-mode.json") || exit 1
+ADV_PROMPTS_JSON=$(python3 .map/scripts/map_step_runner.py build_adversarial_review_prompts --reviewers "$REVIEWERS" ${SHARD:+--shard "$SHARD"}) || exit 1
 
 BLIND_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("blind",{}).get("prompt",""))')
 BLIND_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("blind",{}).get("description",""))')
@@ -48,32 +47,33 @@ USER_EXPERIENCE_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json
 
 MAINTAINER_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("prompt",""))')
 MAINTAINER_DESC=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("prompts",{}).get("maintainer",{}).get("description",""))')
+SECURITY_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prompts",{}).get("security",{}).get("prompt",""))')
 ```
 
-## Step B.adversarial.1: Launch all five in parallel (fan-out)
+## Step B.adversarial.1: Launch the admitted reviewers
 
 ```text
-# Launch all five reviewers in parallel — they are fully independent
-# with no shared context. Wait for all to complete before aggregation.
+# Use a separate context for each scheduled role.
 
 Task(subagent_type="review-reader", description=BLIND_DESC, prompt=BLIND_PROMPT)
 # Save output as BLIND_OUTPUT
 Task(subagent_type="review-reader", description=EDGE_DESC, prompt=EDGE_PROMPT)
-# Save output as EDGE_OUTPUT  (skip if --quick)
+# Save output as EDGE_OUTPUT when scheduled.
 Task(subagent_type="review-reader", description=ACCEPTANCE_DESC, prompt=ACCEPTANCE_PROMPT)
 # Save output as ACCEPTANCE_OUTPUT
 Task(subagent_type="review-reader", description=USER_EXPERIENCE_DESC, prompt=USER_EXPERIENCE_PROMPT)
 # Save output as USER_EXPERIENCE_OUTPUT
 Task(subagent_type="review-reader", description=MAINTAINER_DESC, prompt=MAINTAINER_PROMPT)
 # Save output as MAINTAINER_OUTPUT
+If security is in admitted roster: Task(subagent_type="review-reader", description="Independent security review", prompt=SECURITY_PROMPT)
 ```
 
 ## Step B.adversarial.2: Validate reviewer outputs
 
 First apply Step A.2a's `serve_review_context` loop to every response, using the
 original role key (`blind`, `edge_case`, `acceptance`, `user_experience` or
-`maintainer`) and continuing the same agent. Context requests are intermediate;
-never aggregate them or count them as malformed final responses. This also applies
+`maintainer`, or `security` when scheduled) and continuing the same agent. Context requests are intermediate.
+Never aggregate them or count them as malformed final responses. This also applies
 to retries and both independent `--compare-orderings` collections.
 
 Only after `status: not_context_request`, require valid JSON matching the adversarial finding schema, opening with `paraphrase={change,existing_system}` (2-5 sentences, at most 1200 characters each). Check each one with `detect_truncated_agent_output --agent <role>` (hunters included: `--agent blind|edge_case|acceptance`). If any final reviewer output is truncated, invalid JSON or lacks a valid paraphrase:
@@ -85,41 +85,15 @@ Before presenting findings, compare each reviewer's paraphrase with the PR/task 
 
 ## Step B.adversarial.3: Aggregate findings
 
-Write each reviewer's raw JSON output to a temp file, then aggregate:
+Capture each validated report with `capture_review_output --reviewer <role>` before aggregation. Keep the same round, ordering and shard. Use `--from-captures` to read only the reports that match the roster and their recorded hashes. The aggregate marks missing scheduled roles as `not_run` and keeps the other readers’ findings.
 
 ```bash
-BRANCH=$(python3 .map/scripts/map_utils.py branch)
-BRANCH_DIR=".map/$BRANCH"
-RUN_MODE="$BRANCH_DIR/review-mode.json"
-QUICK_FLAG=$(python3 -c 'import json,sys; print("true" if "edge_case" not in json.load(open(sys.argv[1]))["scheduled_reviewers"] else "false")' "$RUN_MODE") || exit 1
-# In compare-orderings set ORDERING_LABEL=default or reverse in this call.
-if [ -n "${ORDERING_LABEL:-}" ]; then BRANCH_DIR="$BRANCH_DIR/review-collections/$ORDERING_LABEL"; fi
-mkdir -p "$BRANCH_DIR"
-cat > "$BRANCH_DIR/adversarial-blind.json" <<'BLIND_EOF'
-<paste the Blind JSON envelope verbatim>
-BLIND_EOF
-cat > "$BRANCH_DIR/adversarial-acceptance.json" <<'ACCEPTANCE_EOF'
-<paste the Acceptance JSON envelope verbatim>
-ACCEPTANCE_EOF
-cat > "$BRANCH_DIR/adversarial-user-experience.json" <<'USER_EOF'
-<paste the User Experience JSON envelope verbatim>
-USER_EOF
-cat > "$BRANCH_DIR/adversarial-maintainer.json" <<'MAINTAINER_EOF'
-<paste the Maintainer JSON envelope verbatim>
-MAINTAINER_EOF
-rm -f "$BRANCH_DIR/adversarial-edge.json"
-ADV_ARGS=(--blind "$BRANCH_DIR/adversarial-blind.json" --acceptance "$BRANCH_DIR/adversarial-acceptance.json"
-  --user-experience "$BRANCH_DIR/adversarial-user-experience.json" --maintainer "$BRANCH_DIR/adversarial-maintainer.json")
-if [ "$QUICK_FLAG" != "true" ]; then
-  cat > "$BRANCH_DIR/adversarial-edge.json" <<'EDGE_EOF'
-<paste the Edge Case JSON envelope verbatim>
-EDGE_EOF
-  ADV_ARGS+=(--edge-case "$BRANCH_DIR/adversarial-edge.json")
-fi
-REVIEW_ROUND_ID="${REVIEW_ROUND_ID:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' "$RUN_MODE")}"
+BRANCH=$(python3 .map/scripts/map_utils.py branch) || exit 1
+REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json") || exit 1
 set -o pipefail
 python3 .map/scripts/map_step_runner.py aggregate_adversarial_findings \
-  "${ADV_ARGS[@]}" | python3 .map/scripts/map_step_runner.py capture_review_output \
+  --from-captures "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} | \
+  python3 .map/scripts/map_step_runner.py capture_review_output \
   --reviewer adversarial --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
 ```
 

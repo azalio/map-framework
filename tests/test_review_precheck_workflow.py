@@ -16,7 +16,7 @@ SKILL = (Path(__file__).resolve().parents[1]
 def _wrapper(provider):
     env = get_environment(SKILL.parents[2])
     text = env.from_string(SKILL.read_text(encoding="utf-8")).render(PROVIDER=provider)
-    return text.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    return text.split("python3 -c '\n", 1)[1].split("\n' \"$CHECK_SPECS_JSON\"", 1)[0]
 
 
 @pytest.mark.parametrize("selection", [None, "unknown", "claude"])

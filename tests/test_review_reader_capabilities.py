@@ -48,7 +48,7 @@ def test_installed_reader_capability_configuration(installed_reader):
         assert profile["features"]["shell_tool"] is False
         assert profile["features"]["multi_agent_v2"] is False
         assert profile["agents"]["enabled"] is False
-        assert "unverified" in text and "INCOMPLETE" in text
+        assert "unverified" in text and "PROCEED" in text
         assert not (root / ".claude").exists()
     for field in ("covered_files", "skipped_files", "denied_access", "check_evidence"):
         assert field in text
@@ -120,27 +120,21 @@ def test_all_installed_review_dispatches_use_reader(installed_reader):
     skill_root = root / (".claude/skills/map-review" if provider == "claude" else ".agents/skills/map-review")
     texts = [(skill_root / name).read_text() for name in ("SKILL.md", "adversarial-reference.md", "review-reference.md")]
     dispatches = re.findall(r'(?:subagent_type|agent_type)="([^"]+)"', "\n".join(texts))
-    if provider == "claude":
-        assert len(dispatches) >= 11
-        assert set(dispatches) == {"review-reader"}
-    else:
-        assert dispatches == []
-        assert "codex_review_runner.py" in texts[0]
-        assert "codex_review_runner.py" in texts[1]
-        assert (root / ".map/scripts/codex_review_host.py").is_file()
-        assert (root / ".map/scripts/codex_review_runner.py").is_file()
+    assert len(dispatches) >= 11
+    assert set(dispatches) == {"review-reader"}
+    assert not list((root / ".map/scripts").glob("codex_review_*.py"))
     skill = texts[0]
     if provider == "codex":
         assert '"--provider", host, "--capability-profile", "review-reader"' in skill
         assert 'if host not in ("codex", "native"):' in skill
         for text in texts[:2]:
             assert 'native-collection' in text
-            assert '[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1\npython3 .map/scripts/codex_review_runner.py' in text
-        native = texts[2].split("## Native collection")[1].split("## Codex collection")[0]
+            assert 'spawn_agent(agent_type="review-reader", fork_turns="none"' in text
+        native = texts[2].split("## Native collection")[1].split("\n## ")[0]
         for step in ("build_review_prompts", "build_adversarial_review_prompts", "serve_review_context",
                      "detect_truncated_agent_output", "capture_review_output", "aggregate_adversarial_findings"):
             assert step in native
-        assert "codex_review_runner.py" not in native
+        assert "app-server" not in native
         adversarial = native.split("Adversarial:", 1)[1]
         role_capture = adversarial.index("capture_review_output --reviewer <role>")
         aggregate = adversarial.index("aggregate_adversarial_findings")
@@ -188,3 +182,62 @@ def test_installed_claude_reader_host_inventory_and_discovery(tmp_path, monkeypa
     assert any(block["name"] == "Read" for block in uses)
     assert all(block["name"] in {"Read", "Glob", "Grep"} for block in uses)
     assert marker.read_text() == "read-only discovery marker\n"
+
+
+def test_upgrade_retires_only_unmodified_owned_review_scripts(installed_reader):
+    from mapify_cli.delivery.managed_file_copier import copy_managed_file
+
+    root, provider = installed_reader
+    scripts = root / ".map/scripts"
+    source = root / "old.py"
+    source.write_text("#!/usr/bin/env python3\nprint(42)\n")
+    for component in ("runner", "budget", "progress", "supervisor"):
+        copy_managed_file(source, scripts / f"codex_review_{component}.py", "4.6.1", fenced=False)
+    modified = scripts / "codex_review_progress.py"
+    modified.write_text(modified.read_text() + "print(43)\n")
+    user = scripts / "codex_review_host.py"
+    user.write_bytes(source.read_bytes())
+    link = scripts / "codex_review_checkpoint.py"
+    link.symlink_to(source)
+    unrelated = scripts / "codex_review_local.py"
+    copy_managed_file(source, unrelated, "4.6.1", fenced=False)
+    saved = {path: path.read_bytes() for path in (user, modified, link, unrelated)}
+    for _ in range(2):
+        result = CliRunner().invoke(
+            app, ["init", ".", "--provider", provider, "--no-git", "--force", "--mcp", "none"]
+        )
+        assert result.exit_code == 0, result.output
+        assert link.is_symlink() and link.resolve() == source
+        assert all(path.read_bytes() == raw for path, raw in saved.items())
+        for component in ("runner", "budget", "supervisor"):
+            assert not (scripts / f"codex_review_{component}.py").exists()
+
+
+def test_claude_refresh_upgrades_managed_codex_review_consumer(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from mapify_cli.delivery.managed_file_copier import copy_managed_file
+
+    monkeypatch.chdir(tmp_path)
+    cli = CliRunner()
+    args = ["init", ".", "--no-git", "--force", "--mcp", "none", "--provider"]
+    for provider in ("codex", "claude"):
+        result = cli.invoke(app, [*args, provider])
+        assert result.exit_code == 0, result.output
+    skill = Path(".agents/skills/map-review/SKILL.md")
+    driver = Path(".map/scripts/codex_review_runner.py")
+    legacy = Path("old.md")
+    legacy.write_text("---\nname: map-review\n---\npython3 .map/scripts/codex_review_runner.py\n")
+    copy_managed_file(legacy, skill, "4.6.1", fenced=True)
+    skill.write_text(skill.read_text() + "\nKeep the local reviewer notes.\n")
+    legacy_script = Path("old.py")
+    legacy_script.write_text("print(42)\n")
+    copy_managed_file(legacy_script, driver, "4.6.1", fenced=False)
+    assert driver.name in skill.read_text() and driver.exists()
+    other = Path(".agents/skills/map-plan/SKILL.md")
+    saved = other.read_bytes()
+    result = cli.invoke(app, [*args, "claude", "--refresh-existing"])
+    assert result.exit_code == 0, result.output
+    assert driver.name not in skill.read_text() and not driver.exists()
+    assert "spawn_agent(" in skill.read_text() and "Keep the local reviewer notes." in skill.read_text()
+    assert other.read_bytes() == saved

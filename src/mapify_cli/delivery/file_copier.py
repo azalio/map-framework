@@ -35,7 +35,9 @@ from mapify_cli.delivery.agent_generator import (
 )
 from mapify_cli.delivery.managed_file_copier import (
     DriftReport,
+    compute_hash,
     copy_managed_file,
+    extract_metadata,
 )
 from mapify_cli.delivery.retired_hooks import (
     copy_claude_settings,
@@ -479,6 +481,58 @@ def _preserve_legacy_review_transport(map_dir: Path) -> None:
         atomic_write_text(snapshot, json.dumps(scripts, sort_keys=True))
 
 
+def _upgrade_review_consumer(project: Path, version: str) -> None:
+    from mapify_cli.delivery.codex_copier import _first_symlink_component
+    from mapify_cli.delivery.managed_file_copier import _split_fence
+
+    skill = project / ".agents/skills/map-review"
+    entry = skill / "SKILL.md"
+    if _first_symlink_component(project, entry) or not entry.is_file():
+        return
+    try:
+        metadata, text = extract_metadata(entry.read_text(encoding="utf-8"), ".md")
+    except UnicodeDecodeError:
+        return
+    if not isinstance(metadata, dict) or metadata.get("generated_by") != "mapify-cli":
+        return
+    managed = _split_fence(text, "<!-- map:start -->", "<!-- map:end -->")
+    if "codex_review_runner.py" not in managed.managed:
+        return
+    templates = get_templates_dir() / "codex"
+    sources = templates / "skills/map-review"
+    files = [
+        (templates / "agents/review-reader.toml", project / ".codex/agents/review-reader.toml"),
+        (sources / "review-reference.md", skill / "review-reference.md"),
+        (sources / "adversarial-reference.md", skill / "adversarial-reference.md"),
+        (sources / "SKILL.md", entry),
+    ]
+    for _, target in files:
+        if _first_symlink_component(project, target):
+            raise OSError(f"Cannot refresh review files through a symbolic link: {target}")
+        if target.is_file():
+            owner, _ = extract_metadata(target.read_text(encoding="utf-8"), target.suffix)
+            if not isinstance(owner, dict) or owner.get("generated_by") != "mapify-cli":
+                raise OSError(f"Cannot replace an unmanaged review file: {target}")
+    for source, target in files:
+        _install_managed_file(source, target, version)
+
+
+def _remove_retired_review_scripts(directory: Path) -> None:
+    if directory.is_symlink() or directory.parent.is_symlink():
+        return
+    for component in ("runner", "host", "budget", "checkpoint", "progress", "supervisor"):
+        path = directory / f"codex_review_{component}.py"
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            metadata, source = extract_metadata(path.read_bytes().decode("utf-8"), ".py")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if (isinstance(metadata, dict) and metadata.get("generated_by") == "mapify-cli"
+                and metadata.get("template_hash") == compute_hash(source)):
+            path.unlink()
+
+
 def _copy_map_path(src: Path, dest: Path, version: str) -> int:
     """Install a map-tools path into .map/ fully-managed (fenced=False), +x scripts.
 
@@ -488,8 +542,10 @@ def _copy_map_path(src: Path, dest: Path, version: str) -> int:
     """
     count = 0
     if src.is_dir():
-        if dest.name == "scripts" and dest.parent.name == ".map" and dest.is_dir():
+        shared_scripts = dest.name == "scripts" and dest.parent.name == ".map"
+        if shared_scripts and dest.is_dir():
             _preserve_legacy_review_transport(dest.parent)
+            _upgrade_review_consumer(dest.parent.parent, version)
         for child in sorted(src.rglob("*")):
             if not child.is_file():
                 continue
@@ -500,6 +556,8 @@ def _copy_map_path(src: Path, dest: Path, version: str) -> int:
                 continue
             rel = child.relative_to(src)
             count += _install_map_file(child, dest / rel, version)
+        if shared_scripts:
+            _remove_retired_review_scripts(dest)
     else:
         count += _install_map_file(src, dest, version)
     return count

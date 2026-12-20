@@ -189,8 +189,7 @@ def admit(module, *, provider="claude", capability_profile="review-reader", mode
     assert module.create_review_bundle(branch="feature")["status"] == "success"
     contexts = []
     for shard in admitted.get("shard_ids", [""]):
-        rubrics = __import__("codex_review_runner").ROLE_RUBRICS if provider == "codex" else None
-        built = module.build_review_prompts(branch="feature", shard=shard, pack_sources=True, role_rubrics=rubrics)
+        built = module.build_review_prompts(branch="feature", shard=shard, pack_sources=True)
         assert built["status"] == "success", built
         for role in admitted["scheduled_reviewers"]:
             entry = built["prompts"][role]

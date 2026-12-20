@@ -216,7 +216,7 @@ fi
 # Only documented project checks as {"<id>":[argv...]}; no placeholder passes; {} if none (state the limitation).
 : "${CHECK_SPECS_JSON:?Set CHECK_SPECS_JSON to documented project check argv specifications}"
 if [ -z "${CHECK_TIMEOUTS_JSON:-}" ]; then CHECK_TIMEOUTS_JSON='{}'; fi  # optional seconds per check; default 300
-python3 - "$CHECK_SPECS_JSON" "$WORKFLOW_MODE" "$ARGUMENTS" "$SIBLING_HINT" "$CHECK_TIMEOUTS_JSON" <<'PY'
+python3 -c '
 import json
 import subprocess
 import sys
@@ -264,7 +264,7 @@ for check_id in pending_checks:
         raise SystemExit(f"Check {check_id}: invalid/stale/infrastructure observation; STOP")
     print("CHECK", check_id, *(f"{k}={receipt.get(k)}" for k in ("passed", "full_gate_status", "baseline_attribution", "exit_code", "output_artifact")))
     # Valid nonzero observations continue collection, never turn FAIL into PASS.
-PY
+' "$CHECK_SPECS_JSON" "$WORKFLOW_MODE" "$ARGUMENTS" "$SIBLING_HINT" "$CHECK_TIMEOUTS_JSON"
 [ "$?" -eq 0 ] || exit 1
 python3 .map/scripts/map_step_runner.py run_review_mutation_precheck >/dev/null || exit 1
 ```
@@ -339,6 +339,7 @@ If `DETACHED_STATUS` is `success`, tell reviewer agents to read source files fro
 When compare mode is active, run two review collections with `ordering_label='default'` and `ordering_label='reverse'`, then call `compare-review-runs` and `record-review-ordering` to stage the drift summary. See [review-reference.md](review-reference.md#compare-orderings) for the detailed loop.
 
 ### Step A.2: Launch all parallel calls
+Use an independent read-only subagent for each scheduled role, shard and ordering. Dispatch only roles in `scheduled_reviewers` and the optional complexity lens. Use the same session for each reader’s context requests and final report. In adversarial mode, follow [the adversarial steps](adversarial-reference.md).
 Before launching agents, build the reviewer prompts with `build_review_prompts`. Evidence is NOT truncated. The admitted immutable bundle backs a compact initial prompt and parent-served resources; large original prompts, full file inventory and permitted base/current sources arrive through Step A.2a as served context files the reviewer reads itself (chunks for readers without Read). `MAP_REVIEW_PROMPT_BUDGET_TOKENS` is informational and clips nothing. The 512 KiB limit still applies to each initial prompt and serialized context response. On a builder error, stop dispatch and report the reason; never bypass admission or remove evidence to fit. If admission returned `shard_ids`, set `SHARD=<id>` and run Steps A.2-A.2c once per ordering and shard (see [Sharded rounds](review-reference.md#sharded-rounds)).
 
 ```bash
@@ -404,21 +405,13 @@ In normal compare mode, capture each role separately for both orderings.
 
 ```bash
 BRANCH=$(python3 .map/scripts/map_utils.py branch)
-BRANCH_DIR=".map/$BRANCH"
-# For compare-orderings set ORDERING_LABEL=default or reverse in this call.
-# Preserve both collections; do not call begin_review_run between them.
-if [ -n "${ORDERING_LABEL:-}" ]; then BRANCH_DIR="$BRANCH_DIR/review-collections/$ORDERING_LABEL"; fi
-mkdir -p "$BRANCH_DIR"
-
 REVIEW_ROUND_ID="${REVIEW_ROUND_ID:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json")}"
-python3 .map/scripts/map_step_runner.py capture_review_output \
-  --reviewer monitor --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} <<'MONITOR_EOF'
-<paste the Monitor JSON envelope verbatim>
-MONITOR_EOF
+printf '%s' "$MONITOR_OUTPUT" | python3 .map/scripts/map_step_runner.py capture_review_output \
+  --reviewer monitor --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
 ```
 
-The quoted heredoc marker (`<<'MONITOR_EOF'`, quotes included) is what stops the
-shell expanding anything inside the payload. Repeat for `predictor`,
+Pass the response through stdin in the same shell that holds `MONITOR_OUTPUT`.
+Keep the variable quoted so the shell preserves the JSON. Repeat for `predictor`,
 `user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster.
 Only an adversarial roster requires `capture_review_output --reviewer adversarial` with
 the same admitted round, ordering and shard arguments. Pass the complete tagged
@@ -437,6 +430,7 @@ sibling-remediation contract in review-reference.md § Evidence validation in th
 Only the originating reviewer may request closure; free text or omission is not
 resolution. Fresh checked evidence is required, not a tool-witnessed execution claim.
 Preserve file/location/failure-scenario evidence so distinct defects stay distinct.
+
 
 ### Step A.3: Verification gate (MANDATORY before any presentation)
 
@@ -555,7 +549,7 @@ Print each `all_clear` rationale as the role's result. List `contract_incomplete
 ## Final Verdict
 
 The verdict is COMPUTED, not chosen: write the ledger below and read its `computed_verdict`.
-Report completeness separately: missing reviewers/coverage/checks or unverified capabilities mean INCOMPLETE; denied required access or unresolved conflicts mean BLOCKED. Neither can approve, even without findings.
+Report completeness separately. Missing reviewers, coverage or checks mean INCOMPLETE. Denied required access or unresolved conflicts mean BLOCKED. Unverified runtime isolation does not by itself block COMPLETE or PROCEED in both `shadow` and `strict`.
 Preserve finding publication; do not invent a defect for incomplete collection. Code approval, execution outcome and human consent stay separate; absent consent is `not_recorded`.
 - `PROCEED`: no finding counted by the table remains above `minor`.
 - `REVISE`: an important or needs_investigation finding is counted.

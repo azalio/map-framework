@@ -192,7 +192,7 @@ def review_file_entry(name: str, root: Path = Path(".")) -> dict[str, Any]:
 # functions and delivery bookkeeping do not define what the reviewer must check.
 REVIEW_RULE_SOURCES = {
     "map_step_runner.py": {
-        "REVIEW_EVIDENCE_CONTRACT", "ROLE_FINDING_OUTPUT_CONTRACT", "ROLE_REVIEWER_SHARED_SCOPE",
+        "ROLE_RUBRICS", "REVIEW_EVIDENCE_CONTRACT", "ROLE_FINDING_OUTPUT_CONTRACT", "ROLE_REVIEWER_SHARED_SCOPE",
         "ROLE_REVIEWER_SPECS", "REVIEW_PROMPT_SPECS", "ADVERSARIAL_REVIEWER_SPECS",
         "AGENT_OUTPUT_SCHEMAS", "ROLE_FINDING_CONTRACT_KEYS", "REVIEWER_PARAPHRASE_RULE",
         "REVIEW_COVERAGE_RECEIPT_SCHEMA", "ROLE_FINDING_SCHEMA",
@@ -200,8 +200,6 @@ REVIEW_RULE_SOURCES = {
         "build_cross_ai_review_prompt", "_review_compact_text", "get_review_section_order",
         "build_json_retry_prompt", "build_review_prompts", "build_role_review_prompts", "build_adversarial_review_prompts",
     },
-    "codex_review_runner.py": {"ROLE_RUBRICS", "GUIDANCE", "run", "_review_one", "_candidate_recheck_messages"},
-    "codex_review_host.py": {"developerInstructions"},
 }
 
 
@@ -250,56 +248,6 @@ def _review_prompt_entries(function: ast.FunctionDef, *, returns_entry: bool = F
     return sections
 
 
-def _codex_review_setup(function: ast.FunctionDef) -> list[ast.AST]:
-    """The driver prepares a round's prompts and roster before starting its retry loop."""
-    class TransportBounds(ast.NodeTransformer):
-        def visit_With(self, node: ast.With) -> ast.AST:
-            # Keep each statement that prepares the prompt exactly as admitted.
-            # Only the single-statement deadline wrapper is transport bookkeeping.
-            match node:
-                case ast.With(items=[ast.withitem(context_expr=ast.Call(
-                    func=ast.Attribute(value=ast.Name(id="supervisor"), attr="work"),
-                    args=[ast.Name(id="budget"), ast.Constant(value="preferences" | "bundle" | "prompts")],
-                    keywords=[]), optional_vars=None)], body=[statement]):
-                    return statement
-            return node
-
-    for block in function.body:
-        if not isinstance(block, ast.With):
-            continue
-        setup: list[ast.AST] = []
-        for statement in block.body:
-            if isinstance(statement, ast.Assign) and any(
-                    isinstance(target, ast.Name) and target.id == "selected" for target in statement.targets):
-                setup = [statement]
-            elif setup:
-                setup.append(statement)
-                if isinstance(statement, ast.Assign) and any(
-                        isinstance(target, ast.Name) and target.id == "pending" for target in statement.targets):
-                    bounds = TransportBounds()
-                    return [bounds.visit(item) for item in setup]
-    # A different driver layout needs a new comparison before any of it can be treated as transport.
-    return list(function.body)
-
-
-def _codex_review_messages(statements: list[ast.stmt]) -> list[ast.stmt]:
-    """Retain conditions and their branches only when they determine a message sent to a reviewer."""
-    messages: list[ast.stmt] = []
-    for statement in statements:
-        match statement:
-            case ast.Assign(targets=[ast.Name(id="message")]) | ast.AugAssign(target=ast.Name(id="message")):
-                messages.append(statement)
-            case ast.If():
-                yes = _codex_review_messages(statement.body)
-                no = _codex_review_messages(statement.orelse)
-                if yes or no:
-                    messages.append(ast.If(test=statement.test, body=yes, orelse=no))
-            case ast.While():
-                # Loop progress, retries and host operations do not select a role's output contract.
-                messages.extend(_codex_review_messages(statement.body))
-    return messages
-
-
 def _review_ast(value: Any, references: set[str]) -> Any:
     """Collect syntax and helper references from the same reviewer-facing fields."""
     if isinstance(value, ast.Raise):
@@ -342,27 +290,10 @@ def _cached_review_rules(path: Path, script: str, expected_sha: str, *stat_key: 
         match node:
             case ast.Assign(targets=[ast.Name(id=name)], value=value) | ast.AnnAssign(target=ast.Name(id=name), value=value) if value:
                 declarations.setdefault(name, []).append(value)
-            case ast.ClassDef() if script == "codex_review_host.py":
-                # Only the developer instructions attached to a new thread define reviewer rules.
-                for mapping in (item for item in ast.walk(node) if isinstance(item, ast.Dict)):
-                    for key, field in zip(mapping.keys, mapping.values):
-                        if isinstance(key, ast.Constant) and key.value == "developerInstructions":
-                            declarations.setdefault("developerInstructions", []).append(field)
             case ast.FunctionDef(name="build_review_prompts" | "build_adversarial_review_prompts" | "build_role_review_prompts"):
                 declarations[node.name] = _review_prompt_entries(node)
             case ast.FunctionDef(name="_budget_review_prompt" | "_role_prompt_entry"):
                 declarations[node.name] = _review_prompt_entries(node, returns_entry=True)
-            case ast.FunctionDef(name="run") if script == "codex_review_runner.py":
-                declarations[node.name] = _codex_review_setup(node)
-                # Only delivery controls are omitted. Prompt, recheck and roster arguments remain bound.
-                timing = {"timeout", "delivery_timeout", "review_timeout", "inactivity_timeout",
-                          "host_timeout", "overall_timeout", "extend_reason"}
-                keywords = [(arg, default) for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
-                            if arg.arg not in timing]
-                node.args.kwonlyargs = [arg for arg, _ in keywords]
-                node.args.kw_defaults = [default for _, default in keywords]
-            case ast.FunctionDef(name="_review_one"):
-                declarations.setdefault(node.name, []).extend(_codex_review_messages(node.body))
             case ast.FunctionDef(name=name) if name not in _REVIEW_INPUT_APIS:
                 # Index helpers without hashing them until reached from a review entry point.
                 declarations.setdefault(name, []).extend(node.body[1:] if ast.get_docstring(node) is not None else node.body)

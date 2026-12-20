@@ -1,6 +1,8 @@
 # Review receipt capability spike
 
-## 2026-11-01: supported Codex app-server boundary
+MAP now uses native read-only subagents for all review modes. The observations below describe earlier versions. See [Native review readers](../ARCHITECTURE.md#native-review-readers) for the current approval rules.
+
+## 2026-11-01: historical Codex app-server boundary
 
 The native-profile limitations below remain valid for direct `review-reader`
 dispatch. The supported Codex review path now uses `codex_review_runner.py` and

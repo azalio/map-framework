@@ -211,19 +211,17 @@ def _selected_blocks(root: Path, hook) -> list[str]:
 
 def test_runner_dispatch_has_no_shell_expanded_capture_targets(project):
     hook = _load_hook(project)
+    for name in REVIEW_FILES:
+        text = (project / ".agents/skills/map-review" / name).read_text()
+        assert all("<<" not in block for block in re.findall(r"```bash\n(.*?)\n```", text, flags=re.DOTALL))
     assert not _selected_blocks(project, hook)
     blocks = _bash_blocks(_skill_text(project), "### Step A.2")
-    command = next(block for block in blocks if "codex_review_runner.py" in block)
+    command = next(block for block in blocks if "build_review_prompts" in block)
     assert _run_hook(project, _bash_call(command)) == "allow"
 
 
-def _legacy_capture_block() -> str:
-    """Exercise the retained installed capture API without dispatching a live model.
-
-    Native Codex captures deliberately stay unverified; the supported driver is
-    exercised separately by test_codex_review_host and live smoke runs.
-    """
-    reference = REPO_ROOT / "src/mapify_cli/templates/skills/map-review/SKILL.md"
+def _native_capture_block() -> str:
+    reference = REPO_ROOT / ".agents/skills/map-review/SKILL.md"
     return _bash_blocks(reference.read_text(), "### Step A.2c")[0]
 
 
@@ -294,20 +292,15 @@ ROSTERS = {
 
 
 def _capture_script(capture: str, envelopes: dict[str, dict]) -> str:
-    """Expand the rendered A.2c block: one heredoc per role, same form as the prose."""
     lines = capture.splitlines()
     first_capture = next(i for i, ln in enumerate(lines) if " capture_review_output " in ln)
     header = "\n".join(lines[:first_capture])
     template = "\n".join(lines[first_capture:])
-    placeholder = "<paste the Monitor JSON envelope verbatim>"
-    assert placeholder in template
+    assert 'printf \'%s\' "$MONITOR_OUTPUT" |' in template
     parts = [header]
     for role, envelope in envelopes.items():
-        parts.append(
-            template.replace("monitor", role)
-            .replace("MONITOR_EOF", f"{role.upper()}_EOF")
-            .replace(placeholder, json.dumps(envelope))
-        )
+        parts.append(f"{role.upper()}_OUTPUT={shlex.quote(json.dumps(envelope))}")
+        parts.append(template.replace("monitor", role).replace("MONITOR_OUTPUT", f"{role.upper()}_OUTPUT"))
     return "\n".join(parts)
 
 
@@ -323,7 +316,7 @@ def test_envelope_ledger_gate_fresh_shell(project, case):
     envelopes, expected_ledger, expected_gate = ROSTERS[case]
     text = _skill_text(project)
 
-    capture = _legacy_capture_block()
+    capture = _native_capture_block()
     ledger = _bash_blocks(text, "## Write Review Verdict Ledger")[0]
     gate = _bash_blocks(text, "## Handoff Artifact Update")[0]
 
@@ -341,7 +334,7 @@ def test_envelope_ledger_gate_fresh_shell(project, case):
     gate_verdict = json.loads((branch_dir / "review-gate.json").read_text())["verdict"]
     assert computed == expected_ledger
     assert gate_verdict == expected_gate
-    # Clean findings cannot approve a Codex review with unverified capabilities.
+    # These fixtures omit required coverage receipts.
     assert ledger_doc["completeness"]["status"] == "INCOMPLETE"
     assert ledger_doc["code_approval"]["approved"] is False
     if case in {"PROCEED", "full_roster_PROCEED"}:
@@ -378,7 +371,7 @@ def _publish_aggregate(root, report, ordering=""):
     mode = json.loads((root / ".map" / BRANCH_DIR_NAME / "review-mode.json").read_text())
     command = shlex.join(["python3", ".map/scripts/map_step_runner.py", "capture_review_output",
                           "--reviewer", "adversarial", "--round-id", mode["round_id"], "--ordering", ordering])
-    _run_block(root, f"{command} <<'REPORT'\n{json.dumps(report)}\nREPORT")
+    _run_block(root, f"printf '%s' {shlex.quote(json.dumps(report))} | {command}")
 
 
 def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> None:
@@ -407,7 +400,6 @@ def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> N
 
 
 def _abandon_incomplete_review(root: Path) -> None:
-    """Explicitly end an unverified Codex collection before changing its inputs."""
     run = json.loads((root / ".map" / BRANCH_DIR_NAME / "review-mode.json").read_text())
     _run_block(root, shlex.join([
         "python3", ".map/scripts/map_step_runner.py", "abandon_review_round", run["round_id"],
@@ -423,7 +415,7 @@ def test_rendered_resume_keeps_lightweight_mode_after_bundle_creation(project):
     _run_block(project, "python3 .map/scripts/map_step_runner.py create_review_bundle")
     bundle = (directory / "review-bundle.md").read_bytes()
     assert b"##" in bundle
-    capture = _legacy_capture_block()
+    capture = _native_capture_block()
     _run_block(project, _capture_script(capture, {"monitor": MONITOR_CLEAN}))
     captured = (directory / "review-agent-monitor.json").read_bytes()
     _run_block(project, _bash_blocks(_skill_text(project), "## Write Review Verdict Ledger")[0])
@@ -452,7 +444,7 @@ def test_current_review_closeout_does_not_consume_previous_run(
 ):
     """Archive prior inputs while retaining unresolved findings across review modes."""
     branch_dir = project / ".map" / BRANCH_DIR_NAME
-    capture = _legacy_capture_block()
+    capture = _native_capture_block()
     ledger_block = _bash_blocks(_skill_text(project), "## Write Review Verdict Ledger")[0]
     gate_block = _bash_blocks(_skill_text(project), "## Handoff Artifact Update")[0]
     blocked_monitor = {**MONITOR_FINDING, "issues": [
@@ -503,7 +495,7 @@ def test_current_review_closeout_does_not_consume_previous_run(
 def test_missing_or_empty_scheduled_monitor_cannot_be_masked_by_clean_peers(project, content):
     _start_review(project, "")
     text = _skill_text(project)
-    capture = _legacy_capture_block()
+    capture = _native_capture_block()
     peers = {role: envelope for role, envelope in ROSTERS["full_roster_PROCEED"][0].items()
              if role != "monitor"}
     _run_block(project, _capture_script(capture, peers))
@@ -524,19 +516,27 @@ def test_missing_or_empty_scheduled_monitor_cannot_be_masked_by_clean_peers(proj
 
 def test_quick_adversarial_capture_uses_persisted_roster_in_a_fresh_shell(project):
     _start_review(project, "--adversarial --quick")
+    _run_block(project, "python3 .map/scripts/map_step_runner.py create_review_bundle")
     branch_dir = project / ".map" / BRANCH_DIR_NAME
     (branch_dir / "adversarial-edge.json").write_text("stale edge", encoding="utf-8")
-    reference = (REPO_ROOT / "src/mapify_cli/templates/skills/map-review/adversarial-reference.md").read_text()
-    capture = _bash_blocks(reference, "## Step B.adversarial.3")[0]
-    clean = json.dumps({"all_clear": True, "findings": [], "checks_performed": ["diff"],
-                        "receipt": {"covered_files": [], "skipped_files": [], "denied_access": [], "check_evidence": []}})
-    capture = re.sub(r"<paste [^>]*JSON[^>]*>", clean, capture)
-    _run_block(project, capture)
-    assert not (branch_dir / "adversarial-edge.json").exists()
-    for role in ("blind", "acceptance", "user-experience", "maintainer"):
-        raw = json.loads((branch_dir / f"adversarial-{role}.json").read_text())
-        assert raw["all_clear"] is True
-        assert raw["findings"] == []
+    reference = (project / ".agents/skills/map-review/adversarial-reference.md").read_text()
+    aggregate = _bash_blocks(reference, "## Step B.adversarial.3")[0]
+    roles = ("blind", "acceptance", "user_experience", "maintainer")
+    envelopes = {role: _role_clear(role) for role in roles}
+    literal = ("reader's $HOME | $(printf literal) " + chr(92) + "\n") * 180
+    envelopes["blind"]["all_clear_rationale"] = literal
+    _run_block(project, _capture_script(_native_capture_block(), envelopes))
+    assert json.loads((branch_dir / "review-agent-blind.json").read_text())["all_clear_rationale"] == literal
+    _run_block(project, aggregate)
+    assert (branch_dir / "adversarial-edge.json").read_text() == "stale edge"
+    statuses = json.loads((branch_dir / "review-agent-adversarial.json").read_text())["reviewer_status"]
+    assert statuses["edge_case"]["status"] == "not_run"
+    for role in roles:
+        assert statuses[role]["raw"]["all_clear"] is True
+        assert statuses[role]["raw"]["findings"] == []
+    (branch_dir / "review-agent-blind.json").write_text("{}")
+    failed = subprocess.run(["bash", "-c", aggregate], check=False, cwd=project, capture_output=True, text=True)
+    assert failed.returncode != 0 and "Changed shard capture" in failed.stderr
     mode = json.loads((branch_dir / "review-mode.json").read_text())
     assert mode["review_mode"] == "adversarial"
     assert mode["scheduled_reviewers"] == ["blind", "acceptance", "user_experience", "maintainer"]

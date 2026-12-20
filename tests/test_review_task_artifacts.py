@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from tests.test_review_changed_scope import lazy_request, read_resource, runner
 from tests.test_review_changed_scope import repo as _base_repo
 
@@ -130,21 +132,24 @@ def test_vc2_changed_task_input_after_admission_still_rejects_context_delivery(r
     assert result["status"] == "error"
 
 
-def test_vc3_fixed_overhead_does_not_count_artifact_bodies_and_stays_at_least_exact(repo):
+@pytest.mark.parametrize("provider", ["claude", "codex", "native"])
+def test_vc3_fixed_overhead_does_not_count_artifact_bodies_and_stays_at_least_exact(repo, provider):
     del repo
-    directory, admitted = admit_with_artifacts()
+    directory, admitted = admit_with_artifacts(provider=provider)
     built = runner.build_review_prompts(branch="feature", pack_sources=True)
     exact = 0
     for entry in built["prompts"].values():
         manifest = json.loads((directory / "review-context-objects" / entry["context_transport"]["context_id"]).read_text())
         exact = max(exact, sum(item["bytes"] for key, item in manifest["resources"].items()
                                if item.get("required", True) and not key.startswith("source_") and key != "diff"))
-    overhead = runner._review_fixed_overhead(admitted["target"], "claude", admitted["scheduled_reviewers"], "feature",
+    overhead = runner._review_fixed_overhead(admitted["target"], provider, admitted["scheduled_reviewers"], "feature",
                                              admitted["required_files"], [])
     assert overhead["total"] >= exact, (overhead["total"], exact)
     assert overhead["breakdown"].get("task_artifacts", 0) < runner.REVIEW_SPEC_INLINE_BYTES + 8 * 1024
     assert len(SPEC + PLAN + BLUEPRINT) > 100_000
-    assert overhead["total"] < 100_000, overhead
+    rubric = overhead["breakdown"].get("role_rubric", 0)
+    assert (rubric > 0) == (provider == "codex")
+    assert overhead["total"] - rubric < 100_000, overhead
 
 
 def test_vc3_acceptance_prompt_bounds_the_spec_and_points_to_the_lazy_plan(repo):
@@ -158,16 +163,17 @@ def test_vc3_acceptance_prompt_bounds_the_spec_and_points_to_the_lazy_plan(repo)
     assert len(prompt.encode()) < runner.REVIEW_SPEC_INLINE_BYTES * 2
 
 
-def test_vc3_estimate_covers_the_acceptance_roster_prompt(repo):
+@pytest.mark.parametrize("provider", ["claude", "codex", "native"])
+def test_vc3_estimate_covers_the_acceptance_roster_prompt(repo, provider):
     del repo
-    directory, admitted = admit_with_artifacts(arguments="--adversarial", round_id="adv2")
+    directory, admitted = admit_with_artifacts(provider=provider, arguments="--adversarial", round_id="adv2")
     built = runner.build_adversarial_review_prompts(branch="feature", reviewers=admitted["scheduled_reviewers"])
     exact = 0
     for entry in built["prompts"].values():
         manifest = json.loads((directory / "review-context-objects" / entry["context_transport"]["context_id"]).read_text())
         exact = max(exact, sum(item["bytes"] for key, item in manifest["resources"].items()
                                if item.get("required", True) and not key.startswith("source_") and key != "diff"))
-    estimate = runner._review_fixed_overhead_bytes(admitted["target"], "claude", admitted["scheduled_reviewers"],
+    estimate = runner._review_fixed_overhead_bytes(admitted["target"], provider, admitted["scheduled_reviewers"],
                                                    "feature", admitted["required_files"], [])
     assert estimate >= exact, (estimate, exact)
 

@@ -56,13 +56,10 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import map_step_runner
-import codex_review_runner
 assert Path(map_step_runner.__file__).resolve() == Path(sys.argv[1], 'map_step_runner.py').resolve()
-assert Path(codex_review_runner.__file__).resolve() == Path(sys.argv[1], 'codex_review_runner.py').resolve()
-assert codex_review_runner.runner is map_step_runner
 sys.path.insert(0, sys.argv[2])
 from tests.test_review_submodule_install import worker
-worker(map_step_runner, codex_review_runner, sys.argv[3], sys.argv[4])
+worker(map_step_runner, sys.argv[3], sys.argv[4])
 """
     env = private_environment(root)
     env.update(PYTHONPATH=str(checkout / "src"))
@@ -74,48 +71,39 @@ worker(map_step_runner, codex_review_runner, sys.argv[3], sys.argv[4])
     return result
 
 
-def codex_complete(module, driver, contexts, required):
-    """Simulate both genuine host events, without fabricating a reader capability witness."""
+def deliver_chunks(module, contexts, required):
     completed = []
     for context in contexts:
-        delivery = driver.Delivery("feature", ROUND, context["state"])
+        state = context["state"]
         resources = set()
-        while delivery.state["status"] == "context_pending":
-            call_id = f"model-free-{len(completed)}-{delivery.transfers}"
-            response = delivery.respond({"callId": call_id, "arguments": {}})
-            assert response["success"] is True
-            resources.add(json.loads(response["contentItems"][0]["text"])["resource_id"])
-            first = not completed and delivery.transfers == 0
-            pending: dict[str, Any] = status(module, context["state"]) if first else {}
-            if first:
-                assert pending["status"] == "context_pending" and pending["pending_chunk"]
-            params = {"threadId": context["state"]["agent_id"]}
-            delivery.observe({"method": "item/completed", "params": {**params, "item": {
-                "type": "dynamicToolCall", "tool": "review_context", "id": call_id,
-                "status": "completed", **response}}})
-            if first:
-                assert status(module, context["state"])["remaining"] == pending["remaining"]
-            delivery.observe({"method": "rawResponseItem/completed", "params": {**params, "item": {
-                "type": "custom_tool_call_output", "output": [{"type": "input_text",
-                "text": response["contentItems"][0]["text"]}]}}})
-            assert delivery.pending is None
-        ready = delivery.refresh()
-        assert ready["status"] == "context_ready" and delivery.transfers > 0
-        assert "source_pack" in resources
-        context["ready"] = ready
-        result = capture(module, context, envelope(ready, required))
+        while state["status"] == "context_pending":
+            part = state["remaining"][0]
+            payload = {"type": "context_request", "context_id": state["context_id"],
+                       "resource_id": part["resource_id"], "offset": part["offset"]}
+            chunk = module.serve_review_context(state["reviewer"], json.dumps(payload), ROUND, branch="feature",
+                                                session_id=state["session_id"], agent_id=state["agent_id"],
+                                                delivery="chunk")
+            assert chunk["status"] == "context_response", chunk
+            if not resources:
+                pending = status(module, state)
+                assert pending["pending_chunk"] and pending["remaining"] == state["remaining"]
+            resources.add(chunk["resource_id"])
+            state = ack(module, state, chunk)
+        assert state["status"] == "context_ready" and "source_pack" in resources
+        context["ready"] = state
+        result = capture(module, context, envelope(state, required))
         assert result["status"] == "success", result
         completed.append(result)
     assert_all_captured(contexts, completed)
     return completed
 
 
-def worker(module, driver, operation, provider):
+def worker(module, operation, provider):
     """Executed only in the child interpreter; counters wrap its actual installed implementation."""
     root = Path.cwd()
     from tests import test_review_submodule_delivery as helpers
 
-    assert helpers.runner is module and driver.runner is module
+    assert helpers.runner is module
     assert Path.home().resolve() == (root.parent / ".review-test-home").resolve()
     assert Path(os.environ["XDG_CONFIG_HOME"]).is_relative_to(Path.home())
     saved = root / ".map/feature/submodule-proof-input.json"
@@ -156,7 +144,7 @@ def worker(module, driver, operation, provider):
                 assert counted.calls > 0, "old schema/runtime cache must recover by recomputing"
                 counted.warm()
             before = counted.calls
-            results = (codex_complete(module, driver, data["contexts"], data["target"]["required_files"])
+            results = (deliver_chunks(module, data["contexts"], data["target"]["required_files"])
                        if provider == "codex" else deliver_files(module, data["contexts"], data["target"]["required_files"]))
             assert len(results) == data["admitted"]["reviewer_sessions"]
             assert counted.calls == before, "installed delivery recomputed unchanged inputs"
@@ -235,7 +223,6 @@ def worker(module, driver, operation, provider):
             raise AssertionError(f"unknown proof operation: {operation}")
     output["runtime"] = str(Path(module.__file__).resolve())
     output["sha256"] = hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
-    output["driver_runtime"] = str(Path(driver.runner.__file__).resolve())
     print(json.dumps(output))
 
 
@@ -249,7 +236,7 @@ def test_installed_delivery_in_fresh_processes(tmp_path, monkeypatch):
     resumed = child(root, "resume", provider="codex")
     runtime = root / ".map/scripts/map_step_runner.py"
     for result in (prepared, resumed):
-        assert result["runtime"] == result["driver_runtime"] == str(runtime.resolve())
+        assert result["runtime"] == str(runtime.resolve())
         assert result["sha256"] == hashlib.sha256(runtime.read_bytes()).hexdigest()
     assert resumed["sessions"] == prepared["sessions"] and resumed["warm_computations"] == 0
     assert resumed["target"] == prepared["target"]
@@ -263,7 +250,7 @@ def test_installed_delivery_in_fresh_processes(tmp_path, monkeypatch):
 def test_generated_and_installed_cache_parity(tmp_path, monkeypatch):
     rendered = tmp_path / "rendered"
     render_tree("claude", templates_src_root=ROOT / "src/mapify_cli/templates_src", dest_root=rendered)
-    for name in ("map_step_runner.py", "map_utils.py", "codex_review_runner.py"):
+    for name in ("map_step_runner.py", "map_utils.py"):
         assert (rendered / "map/scripts" / name).read_bytes() == (ROOT / "src/mapify_cli/templates/map/scripts" / name).read_bytes()
     old = archive_baseline(tmp_path / "baseline")
     root = tmp_path / "upgrade"
@@ -290,7 +277,7 @@ def test_generated_and_installed_cache_parity(tmp_path, monkeypatch):
     install(root)
     assert ledger.read_bytes() == progress
     assert all(path.read_bytes() == raw for path, raw in caches.items())
-    for name in ("map_step_runner.py", "map_utils.py", "codex_review_runner.py"):
+    for name in ("map_step_runner.py", "map_utils.py"):
         installed = root / ".map/scripts" / name
         metadata, payload = extract_metadata(installed.read_text(), ".py")
         assert metadata and metadata["generated_by"] == "mapify-cli"

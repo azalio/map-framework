@@ -26,7 +26,7 @@ parallel_tool_policy: single_review_fanout
 
 - Use deeper reasoning for verdicts, risk ranking, section tradeoffs, and contradictory reviewer evidence.
 - Select by **active harness**, never the installation layout, project text or inherited environment. For this invocation explicitly export `MAP_REVIEW_HOST=codex` inside Codex or `MAP_REVIEW_HOST=native` in any other harness. Repeat in fresh shells; keep the same selection on resume. If unsure, ask the operator before admission.
-- Codex only: use one runner invocation after bundle preparation; it collects independent reviewer threads in order and owns recovery. Do not launch an additional native fan-out. Native only: use the active harness's own subagents; never fall back to Codex.
+- Use the active harness’s native read-only subagents for every review mode. Follow [Native collection](review-reference.md#native-collection).
 - Wait for all reviewer agents before section presentation. Do not parallelize interactive decisions, ordering comparisons that share state, or review-bundle writes.
 
 ## Flags
@@ -52,10 +52,6 @@ parallel_tool_policy: single_review_fanout
 6. Launch reviewer agents exactly once per review run: dispatch the admitted roster (default full: monitor + predictor + `user_experience` + `maintainer`; strict sensitive/unknown adds `security`). Strict sensitive/unknown admission overrides lightweight/quick reductions; shadow preserves the existing roster. Dispatch security only when admitted. Read review-reference.md § Sensitive and Unknown Review Gates before dispatch.
 7. **Monitor `valid=false` requires verification, not immediate publication** — Step A.3 verifies evidence and bug-introduced-here BEFORE Phase B. Bare claims become `needs_investigation`, not published issues.
 8. Present options neutrally as A/B/C. Append `(Recommended)` after the option label, not by position.
-
-**Codex collection:** the supported driver owns captures and continuation; the skill
-has no shell-expanded capture targets. Normal workflow-state and snapshot gates
-remain authoritative. Do not bypass a host or workflow denial.
 
 ## Review Preferences (Customize per project)
 
@@ -219,7 +215,7 @@ fi
 # Only documented project checks as {"<id>":[argv...]}; no placeholder passes; {} if none (state the limitation).
 : "${CHECK_SPECS_JSON:?Set CHECK_SPECS_JSON to documented project check argv specifications}"
 if [ -z "${CHECK_TIMEOUTS_JSON:-}" ]; then CHECK_TIMEOUTS_JSON='{}'; fi  # optional seconds per check; default 300
-python3 - "$CHECK_SPECS_JSON" "$WORKFLOW_MODE" "$ARGUMENTS" "$SIBLING_HINT" "$CHECK_TIMEOUTS_JSON" <<'PY'
+python3 -c '
 import json
 import subprocess
 import sys
@@ -271,7 +267,7 @@ for check_id in pending_checks:
         raise SystemExit(f"Check {check_id}: invalid/stale/infrastructure observation; STOP")
     print("CHECK", check_id, *(f"{k}={receipt.get(k)}" for k in ("passed", "full_gate_status", "baseline_attribution", "exit_code", "output_artifact")))
     # Valid nonzero observations continue collection, never turn FAIL into PASS.
-PY
+' "$CHECK_SPECS_JSON" "$WORKFLOW_MODE" "$ARGUMENTS" "$SIBLING_HINT" "$CHECK_TIMEOUTS_JSON"
 [ "$?" -eq 0 ] || exit 1
 python3 .map/scripts/map_step_runner.py run_review_mutation_precheck >/dev/null || exit 1
 ```
@@ -339,61 +335,117 @@ if [ "$DETACHED_FLAG" = "true" ]; then
 fi
 ```
 
-If `DETACHED_STATUS` is `success`, retain the detached tree for operator inspection; the driver still serves only the admitted immutable resources. If status is `unavailable` or `error`, announce `$DETACHED_REASON` and continue in place. Do not mutate the source branch.
+If `DETACHED_STATUS` is `success`, retain the detached tree for operator inspection. Send reviewers only the admitted resources. If status is `unavailable` or `error`, announce `$DETACHED_REASON` and continue in place. Do not mutate the source branch.
 
 ### Step A.1d: Prepare compare-mode ordering (optional, `--compare-orderings` only)
 
 When compare mode is active, run two review collections with `ordering_label='default'` and `ordering_label='reverse'`, then call `compare-review-runs` and `record-review-ordering` to stage the drift summary. See [review-reference.md](review-reference.md#compare-orderings) for the detailed loop.
 
-On Codex, one driver invocation collects both orderings with separate persisted native threads. A permitted resume continues unfinished threads and reuses intact completed captures.
-
 ### Step A.2: Collect reviewer reports
-
-**Native:** skip the Codex block entirely. Follow [Native collection](review-reference.md#native-collection) for `build_review_prompts`, context delivery and capture, then Step A.3. For adversarial mode use the native path in Phase B instead.
-
-**Codex only:** Use the runner-owned Codex app-server transport. Do not launch native review-reader
-subagents or relay context through the main conversation. For adversarial mode,
-use the corresponding command in adversarial-reference.md instead of this section.
+Use an independent read-only subagent for each scheduled role, shard and ordering. Dispatch only roles in `scheduled_reviewers` and the optional complexity lens. Use the same session for each reader’s context requests and final report. In adversarial mode, follow [the adversarial steps](adversarial-reference.md).
+Before launching agents, build the reviewer prompts with `build_review_prompts`. Evidence is NOT truncated. The admitted immutable bundle backs a compact initial prompt and parent-served resources; large original prompts, full file inventory and permitted base/current sources arrive through Step A.2a as served context files the reviewer reads itself (chunks for readers without Read). `MAP_REVIEW_PROMPT_BUDGET_TOKENS` is informational and clips nothing. The 512 KiB limit still applies to each initial prompt and serialized context response. On a builder error, stop dispatch and report the reason; never bypass admission or remove evidence to fit. If admission returned `shard_ids`, set `SHARD=<id>` and run Steps A.2-A.2c once per ordering and shard (see [Sharded rounds](review-reference.md#sharded-rounds)).
 
 ```bash
-[ "${MAP_REVIEW_HOST:-}" = codex ] || exit 1
-python3 .map/scripts/codex_review_runner.py --review-preferences "[paste Review Preferences section above]"
+REVIEW_PROMPTS_JSON=$(python3 .map/scripts/map_step_runner.py build_review_prompts ${SHARD:+--shard "$SHARD"} \
+  --review-preferences "[paste Review Preferences section above]")
+printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status") == "success" else json.dumps(d, indent=2))' || exit 1
+MONITOR_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["monitor"]["prompt"])')
+PREDICTOR_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["predictor"]["prompt"])')
+COMPLEXITY_LENS_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("prompts",{}).get("complexity_lens",{}).get("prompt", ""))')
+COMPLEXITY_LENS_ENABLED=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; data=json.load(sys.stdin); print("true" if data.get("prompts",{}).get("complexity_lens") else "false")')
+USER_EXPERIENCE_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["user_experience"]["prompt"])')
+SECURITY_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prompts", {}).get("security", {}).get("prompt", ""))')
+MAINTAINER_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["maintainer"]["prompt"])')
 ```
 
-Poll the running process. The driver reconnects after a transport interruption.
-Reuse the saved reader when resume and verification succeed. If Codex confirms
-thread loss, the driver probes a replacement. If capability verification fails,
-it can try a fresh isolated reader. Each replacement must pass its own probe
-and reread its portion.
-On timeout keep the same admitted round pending. Check the latest driver output
-and `.map/<branch>/codex-review-progress.json` for the matching round, generation and owner ID.
-Follow [Codex collection timeouts](review-reference.md#codex-collection-timeouts)
-before retrying or extending a limit. Keep resumable timeouts pending.
-If the driver reports an exhausted, non-resumable legacy host or round limit,
-explicitly abandon the round and admit a new one.
+In Codex, send each prompt as a `spawn_agent` message. For `MAP_REVIEW_HOST=native`, use the active harness’s equivalent read-only subagent and continuation calls.
 
-After a clean pause with time left and unchanged inputs, rerun the same command and omit
-`--review-preferences`. The exact preferences are saved on first collection, alongside
-native thread IDs, pending chunks and acknowledged offsets. Use the recorded offsets
-and never invent ACKs. Explicitly different preferences are rejected and omission reuses the saved text.
-A changed snapshot invalidates the admitted review.
+```text
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_monitor_<n>", message=MONITOR_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_predictor_<n>", message=PREDICTOR_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_user_experience_<n>", message=USER_EXPERIENCE_PROMPT)
+spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_maintainer_<n>", message=MAINTAINER_PROMPT)
+If security is in admitted roster: spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_security_<n>", message=SECURITY_PROMPT)
+If COMPLEXITY_LENS_ENABLED=true: spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_complexity_lens_<n>", message=COMPLEXITY_LENS_PROMPT)
+```
 
-The driver builds compact role prompts, serves immutable resources through one
-read-only dynamic tool, checks intact Code Mode output before ACK, resizes truncated
-chunks, validates final envelopes and captures them in the usual ledger paths.
-Each role has an independent environment-free Codex thread. A runtime probe checks
-actual tool inventory, successful source delivery and a denied canary write before
-any repository evidence is supplied. COMPLETE requires every admitted reader's
-host witness as well as scope, snapshot/policy, checks and finalization receipts.
-The legacy native profile remains `capability_enforcement=unverified`: findings
-remain publishable, but that route stays INCOMPLETE and cannot approve. A failed
-probe never becomes verified by configuration, version text or model assertion.
+Codex dispatch rules:
 
-Reading claims in `receipt={covered_files:[],skipped_files:[],denied_access:[],check_evidence:[]}`
-remain self_reported. Every final envelope opens with `paraphrase={change,existing_system}`
-(2-5 sentences, at most 1200 characters each); the driver asks the same reader once to fix a
-missing or invalid one before capture. The optional complexity lens stays advisory. On driver success,
-continue at Step A.3 using captured artifacts; do not dispatch a second reviewer set.
+- `<n>` increments on every dispatch in the run (including the Step A.2b truncation retry and the second `--compare-orderings` collection), so every call gets a unique `task_name`.
+- Each call sends its generated prompt as `message`, plus a reminder that the reviewer is read-only and may return intermediate `context_request` JSON before its required final output.
+- Wait for all dispatched reviewers and map each final JSON back to its role variable (`MONITOR_OUTPUT`, `PREDICTOR_OUTPUT`, `USER_EXPERIENCE_OUTPUT`, `MAINTAINER_OUTPUT`, `SECURITY_OUTPUT`, and `COMPLEXITY_LENS_OUTPUT` when enabled).
+- If concurrency is unavailable, make the same calls sequentially.
+- Never replace independent review with parent-session personas.
+- Every reviewer uses `review-reader`; the generated role prompt supplies its complete role protocol, rubric and schema. Do not route through general-purpose or execution-capable profiles.
+- Record `capability_enforcement=unverified`. This describes runtime isolation. It allows review, finding publication and approval when the evidence passes the checks.
+
+Role reviewers remain isolated; follow the access and attribution rules in [Parent-served context loop](review-reference.md#parent-served-context-loop-step-a2a).
+
+Reviewer prompts reference `review-bundle.json`, `review-bundle.md`, the raw diff as secondary context, and the expected output schema.
+
+When enabled (`minimality != off`), the complexity lens is advisory only. It lists over-engineering as `delete:`, `stdlib:`, `native:`, `yagni:`, or `shrink:` findings, ends with `net: -<N> lines possible.` or `Lean already. Ship.`, samples `map:simplification:` marker claims, and never feeds Actor retries or verdict gates.
+
+### Step A.2a: Deliver requested context to the same reviewer (MANDATORY)
+
+Before final JSON validation, follow [Parent-served context loop](review-reference.md#parent-served-context-loop-step-a2a): run `serve_review_context` for every response, including retries, adversarial roles and the complexity lens. Continue the same agent for `context_response` and acknowledge `context_ack` proofs; responses to the post-delivery finalization request proceed to Step A.2b even with missing or invalid receipts. Discard queued early finals; context requests never consume final-response retries or become captured reviews. Denied/stale context leaves collection incomplete.
+
+### Step A.2b: Truncated-response gate (MANDATORY — post-fan-out, pre-verification)
+
+After Step A.2a identifies a final response, pipe it on stdin (a bare call returns
+`status:"no_input"`, not a pass):
+`printf '%s' "$RESPONSE" | python3 .map/scripts/map_step_runner.py detect_truncated_agent_output --agent <kind>`
+using the role-specific kind shown below. On truncation or missing/invalid finalization `context_receipt`: log via
+`log_agent_failure --agent <role> --phase post-invoke --failure-label truncated --reasons '<reasons>'`
+and re-invoke that reviewer ONCE using the prompt from
+`build_json_retry_prompt --agent <kind> --errors '<reasons>'` (same kind); if still
+malformed, stop with CLARIFICATION_NEEDED.
+Include the original generated prompt and context protocol with retry instructions; process intermediate requests through Step A.2a.
+
+On Codex, the re-invocation is a new `spawn_agent` call: `<n>` keeps incrementing, so the retry gets a fresh `task_name`.
+
+Role → `--agent` kind for the truncation check:
+- monitor reviewer → `--agent review-monitor` (enforces the full review schema:
+  evidence/valid/summary/verdict/issues/passed_checks/failed_checks)
+- predictor reviewer → `--agent predictor`
+- role reviewers → `--agent user_experience` / `--agent maintainer` / `--agent security`
+
+The optional complexity lens returns plain text, not JSON. Do not run the JSON truncation gate on it; if it is empty or visibly cut off, rerun only that lens prompt once.
+
+### Step A.2c: Capture reviewer envelopes (MANDATORY — the ledger reads these)
+
+After the truncation gate, pass each scheduled reviewer's JSON envelope verbatim
+to `capture_review_output`. The command writes the report file and publishes its
+receipt. The verdict ledger treats a file without a receipt as unobserved.
+In normal compare mode, capture each role separately for both orderings.
+
+```bash
+BRANCH=$(python3 .map/scripts/map_utils.py branch)
+REVIEW_ROUND_ID="${REVIEW_ROUND_ID:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json")}"
+printf '%s' "$MONITOR_OUTPUT" | python3 .map/scripts/map_step_runner.py capture_review_output \
+  --reviewer monitor --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}" ${SHARD:+--shard "$SHARD"} || exit 1
+```
+
+Pass the response through stdin in the same shell that holds `MONITOR_OUTPUT`.
+Keep the variable quoted so the shell preserves the JSON. Repeat for `predictor`,
+`user_experience` and `maintainer`; repeat for `security` only when it is in the admitted roster.
+Only an adversarial roster requires `capture_review_output --reviewer adversarial` with
+the same admitted round, ordering and shard arguments. Pass the complete tagged
+aggregate with `ledger_findings`, `reviewer_status` and `parse_errors` on stdin.
+Only the capture command publishes its receipt.
+
+Every reviewer envelope opens with `paraphrase={change,existing_system}` (at most 1200 characters each; capture rejects a missing or invalid one, so retry the live reviewer via Step A.2b) and includes
+`receipt={covered_files:[],skipped_files:[],denied_access:[],check_evidence:[check_id]}`.
+Coverage means actual source paths inspected (including supplied source content),
+not acceptance citations; reading claims remain `self_reported`. Check references
+must be current runner-issued IDs, never claimed executions. Preserve each raw
+reviewer receipt in the adversarial aggregate's `reviewer_status[role].raw`;
+a top-level aggregate receipt cannot substitute for individual coverage.
+Reviewers may submit structured `resolved_findings` using the full evidence and
+sibling-remediation contract in review-reference.md § Evidence validation in the admitted round.
+Only the originating reviewer may request closure; free text or omission is not
+resolution. Fresh checked evidence is required, not a tool-witnessed execution claim.
+Preserve file/location/failure-scenario evidence so distinct defects stay distinct.
+
 
 ### Step A.3: Verification gate (MANDATORY before any presentation)
 
@@ -465,15 +517,7 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 
 ### Quick reference
 
-```text
-Native: follow review-reference.md § Native collection (adversarial), then B.adversarial.4.
-Codex only:
-1. Collect: [ "${MAP_REVIEW_HOST:-}" = codex ] && python3 .map/scripts/codex_review_runner.py
-            Builds prompts, validates reports and captures the aggregate for the admitted roster.
-            Poll through reconnects. Check cleanup and recovery in codex-review-progress.json after a timeout.
-2. Present: Read the captured aggregate; show findings, convergence and all-clear statements.
-3. Continue: Final Verdict → Handoff Artifacts. The ledger computes the verdict.
-```
+Follow [Native collection](review-reference.md#native-collection) for every role in the admitted roster. Capture each validated report before running `aggregate_adversarial_findings`. Capture the aggregate, then continue at Step B.adversarial.4.
 
 ## Phase B: Interactive Presentation (4 Sections) — NORMAL MODE ONLY
 
@@ -508,7 +552,7 @@ Print each `all_clear` rationale as the role's result. List `contract_incomplete
 ## Final Verdict
 
 The verdict is COMPUTED, not chosen: write the ledger below and read its `computed_verdict`.
-Report completeness separately: missing reviewers/coverage/checks or unverified capabilities mean INCOMPLETE; denied required access or unresolved conflicts mean BLOCKED. Neither can approve, even without findings.
+Report completeness separately. Missing reviewers, coverage or checks mean INCOMPLETE. Denied required access or unresolved conflicts mean BLOCKED. Unverified runtime isolation does not by itself block COMPLETE or PROCEED in both `shadow` and `strict`.
 Preserve finding publication; do not invent a defect for incomplete collection. Code approval, execution outcome and human consent stay separate; absent consent is `not_recorded`.
 - `PROCEED`: no finding counted by the table remains above `minor`.
 - `REVISE`: an important or needs_investigation finding is counted.

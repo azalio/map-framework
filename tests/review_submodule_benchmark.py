@@ -19,8 +19,11 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 OPERATIONS = ("status", "serve", "ack", "capture")
@@ -262,6 +265,26 @@ def snapshot(control: dict[str, Any], root: Path, moment: str) -> None:
     }
 
 
+@contextmanager
+def fixture_git_batches() -> Iterator[None]:
+    # The pinned runner predates #825. Keep Git and Python from blocking on each
+    # other's pipes during setup. Restore ordinary subprocess calls before timing.
+    run = subprocess.run
+
+    def staged(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if (isinstance(argv, list) and argv[:3] in (["git", "cat-file", "--batch"],
+                                                    ["git", "cat-file", "--batch-check"])
+                and isinstance(kwargs.get("input"), bytes)):
+            with tempfile.TemporaryFile() as batch:
+                batch.write(kwargs.pop("input"))
+                batch.seek(0)
+                return run(argv, *args, stdin=batch, **kwargs)
+        return run(argv, *args, **kwargs)
+
+    with patch.object(subprocess, "run", staged):
+        yield
+
+
 def worker(root: Path) -> None:
     sys.path.insert(0, str(root / ".map/scripts"))
     import map_step_runner as module  # type: ignore[import-not-found]
@@ -299,8 +322,9 @@ def worker(root: Path) -> None:
         nonlocal contexts
         command = request["command"]
         if command == "prepare":
-            target = module._review_target({})
-            admitted, contexts = admit(module, mode="lightweight")
+            with fixture_git_batches():
+                target = module._review_target({})
+                admitted, contexts = admit(module, mode="lightweight")
             assert admitted["scheduled_reviewers"] == ["monitor"]
             results = []
             for context in contexts:

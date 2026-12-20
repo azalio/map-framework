@@ -410,7 +410,7 @@ REVIEW_ATTRIBUTION_INLINE_MAX_BYTES = 32 * 1024
 REVIEW_CONTEXT_BUDGET_BYTES = 384 * 1024
 REVIEW_CONTEXT_RESERVE_BYTES = 64 * 1024
 REVIEW_REPORT_MANIFEST_BYTES = 512
-# The Codex runner inlines the bundled role rubrics (monitor ~105 KiB) into every normal-review prompt.
+# Codex prompts include the bundled Monitor and Predictor rubrics.
 REVIEW_ROLE_RUBRIC_RESERVE_BYTES = 128 * 1024
 REVIEW_CONTEXT_BUDGET_ENV = "MAP_REVIEW_CONTEXT_BUDGET_BYTES"
 # Safety ceiling against runaway shard plans; admission otherwise takes the shard count the measured
@@ -9799,11 +9799,10 @@ def _review_policy_names(
     return sorted(names)
 
 
-def _review_embedded_rules(binding: dict[str, Any] | None = None) -> dict[str, str]:
+def _review_embedded_rules() -> dict[str, str]:
     directory = Path(__file__).resolve().parent
-    names = REVIEW_RULE_SOURCES if binding and binding.get("provider") == "codex" else ("map_step_runner.py",)
     return {name: review_rules_digest(directory / name, name) if (directory / name).is_file() else "missing"
-            for name in names}
+            for name in REVIEW_RULE_SOURCES}
 
 
 def _review_policy(
@@ -9818,7 +9817,7 @@ def _review_policy(
               "binding": binding, "files": [files[name] for name in sorted(files)],
               "trusted_policy": _review_trusted_policy() if trusted_policy is None else trusted_policy}
     if legacy_scripts is None:
-        policy["embedded_rules"] = _review_embedded_rules(binding)
+        policy["embedded_rules"] = _review_embedded_rules()
     return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
 
@@ -11478,21 +11477,47 @@ def abandon_review_round(round_id: str, reason: str, *, branch: str | None = Non
 
 def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
     provider, profile = binding.get("provider", "unknown"), binding.get("capability_profile", "review-reader")
-    result = {"provider": provider, "profile": profile, "status": "unverified",
-              "reason": "Provider read/search-only enforcement is unverified", "profile_hash": ""}
+    result: dict[str, Any] = {
+        "provider": provider, "profile": profile, "status": "unverified",
+        "runtime_isolation": "unverified", "profile_hash": "",
+        "reason": "The harness does not attest to runtime isolation",
+    }
     if profile != "review-reader":
         result["reason"] = "Unknown reviewer capability profile"
         return result
-    if provider == "native":
-        result["reason"] = "Active harness selected by operator; native reader isolation is unverified"
+    if provider not in {"claude", "codex"}:
+        if provider != "native":
+            result["reason"] = "Unknown review provider"
         return result
     path = Path(".claude/agents/review-reader.md" if provider == "claude" else
                 ".codex/agents/review-reader.toml")
     if not path.is_file() or path.is_symlink():
+        result["profile_invalid"] = True
         result["reason"] = "Installed reviewer profile is missing or symlinked"
         return result
     content = path.read_bytes()
     result["profile_hash"] = hashlib.sha256(content).hexdigest()
+    if provider == "codex":
+        import tomllib
+
+        try:
+            profile_data = tomllib.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            result["profile_invalid"] = True
+            result["reason"] = "Installed reviewer profile contains malformed TOML"
+            return result
+        if isinstance(profile_data.get("sandbox_mode"), str):
+            result["sandbox_mode"] = profile_data["sandbox_mode"]
+        for table, keys in (("features", ("shell_tool", "multi_agent_v2")), ("agents", ("enabled",))):
+            values = profile_data.get(table)
+            if isinstance(values, dict):
+                result[table] = {key: values[key] for key in keys if isinstance(values.get(key), bool)}
+        if (result.get("sandbox_mode") != "read-only"
+                or any(result.get("features", {}).get(key) is not False for key in ("shell_tool", "multi_agent_v2"))
+                or result.get("agents", {}).get("enabled") is not False):
+            result["profile_invalid"] = True
+            result["reason"] = "The Codex reader needs a read-only sandbox with shell and delegation disabled"
+        return result
     if provider == "claude":
         try:
             import yaml
@@ -11500,18 +11525,21 @@ def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
             result["reason"] = "PyYAML is unavailable; reviewer capability cannot be verified"
             return result
 
-        text = content.decode("utf-8")
-        parts = text.split("---", 2)
         try:
+            parts = content.decode("utf-8").split("---", 2)
             config = yaml.safe_load(parts[1]) if len(parts) == 3 and not parts[0].strip() else None
-        except yaml.YAMLError:
+        except (UnicodeDecodeError, yaml.YAMLError):
+            result["profile_invalid"] = True
             result["reason"] = "Installed reviewer profile contains malformed YAML"
             return result
         tools = config.get("tools") if isinstance(config, dict) else None
         tools = [item.strip() for item in tools.split(",")] if isinstance(tools, str) else tools
-        if isinstance(tools, list) and len(tools) == 3 and set(tools) == {"Read", "Glob", "Grep"}:
+        if isinstance(tools, list) and all(isinstance(item, str) for item in tools):
+            result["tools"] = tools
+        if len(result.get("tools", [])) == 3 and set(result["tools"]) == {"Read", "Glob", "Grep"}:
             result.update({"status": "verified", "reason": "Installed Claude explicit Read/Glob/Grep allowlist"})
         else:
+            result["profile_invalid"] = True
             result["reason"] = "Reviewer tools must be exactly Read, Glob, Grep"
     return result
 
@@ -11613,7 +11641,7 @@ def _review_binding_current(row: dict[str, Any], *, target: dict[str, Any] | Non
                 return False
         else:
             scripts = legacy_review_scripts(Path("."))
-        for name, live_digest in _review_embedded_rules(binding).items():
+        for name, live_digest in _review_embedded_rules().items():
             installed = Path(".map/scripts") / name
             entry = scripts.get(installed.as_posix())
             if not entry or entry.get("kind") != "file" or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
@@ -13506,6 +13534,20 @@ def _read_review_shard(directory: Path, witness: Any) -> dict[str, Any]:
     return _review_json(payload.decode("utf-8"))
 
 
+def _review_aggregate_inputs(
+    directory: Path, row: dict[str, Any], ordering: str, shard: str, report: dict[str, Any],
+) -> None:
+    for role in row["binding"]["scheduled_reviewers"]:
+        key = f"{ordering}:{role}"
+        witness = (row.get("shard_receipts", {}).get(key, {}).get(shard)
+                   if shard else row.get("receipts", {}).get(key))
+        if witness is None:
+            continue
+        entry = report.get("reviewer_status", {}).get(role, {})
+        if (not isinstance(entry, dict) or entry.get("raw") != _read_review_shard(directory, witness)):
+            raise ValueError(f"{key}: aggregate differs from the current reader report")
+
+
 def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, reviewer: str) -> list[str]:
     """Verify every shard capture of one (ordering, reviewer): file hash, delivery proof and own-file coverage."""
     problems: list[str] = []
@@ -13514,6 +13556,8 @@ def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, 
         sid, label = shard["id"], f"{ordering}:{reviewer}#{shard['id']}"
         try:
             envelope = _read_review_shard(directory, stored.get(sid))
+            if reviewer == "adversarial":
+                _review_aggregate_inputs(directory, row, ordering, sid, envelope)
         except (OSError, ValueError):
             problems.append(f"{label}: missing or changed shard capture")
             continue
@@ -13637,6 +13681,10 @@ def capture_review_output(
         raise ValueError("Review snapshot or policy changed before capture publication")
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
+    if reviewer == "adversarial":
+        _review_aggregate_inputs(root, row, ordering or "default", shard, data)
+    previous_input = (row.get("shard_receipts", {}).get(key, {}).get(shard, {})
+                      if shard else row.get("receipts", {}).get(key, {}))
     shard_state: dict[str, Any] = {}
     retired: list[tuple[Path, Path]] = []
 
@@ -13654,6 +13702,13 @@ def capture_review_output(
         return path
 
     def publish() -> None:
+        if reviewer != "adversarial" and "monitor" not in run["scheduled_reviewers"]:
+            current_input = row["shard_receipts"][key][shard] if shard else row["receipts"][key]
+            if previous_input.get("sha256") != current_input["sha256"]:
+                aggregate = f"{ordering or 'default'}:adversarial"
+                row.get("receipts", {}).pop(aggregate, None)
+                if shard:
+                    row.get("shard_receipts", {}).get(aggregate, {}).pop(shard, None)
         _write_json_file(root / "review-verdict-ledger.json", ledger)
         for old, accepted in retired:
             if old.name.startswith("review-agent-") and accepted.name.endswith(".recheck.json"):
@@ -13698,7 +13753,7 @@ def capture_review_output(
         "artifact": str(artifact.relative_to(root)), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "snapshot_evidence": "tool_witnessed", "coverage_evidence": "self_reported",
         "target": row["target"], "policy_hash": row["policy_hash"],
-        "capability_enforcement": row["capability"]["status"], "capability_reason": row["capability"]["reason"],
+        "capability_enforcement": row["capability"].get("runtime_isolation", "unverified"), "capability_reason": row["capability"]["reason"],
     }
     publish()
     return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
@@ -13756,92 +13811,11 @@ def review_publication(
             "suppressed": [revision for revision in current if revision in published]}
 
 
-def _review_capability_verified(row: dict[str, Any], directory: Path) -> bool:
-    """Codex completion needs a runner-owned host witness for every active reader."""
-    if row.get("capability", {}).get("status") != "verified":
-        return False
-    if row.get("binding", {}).get("provider") != "codex":
-        return True
-    orderings = ("default", "reverse") if row["binding"]["review_mode"] == "compare_orderings" else ("default",)
-    for ordering in orderings:
-        for role in row["binding"]["scheduled_reviewers"]:
-            for shard in [item["id"] for item in row.get("shards", [])] or [""]:
-                identity = row.get("context_active", {}).get(_review_session_key(ordering, role, shard))
-                session = row.get("context_sessions", {}).get(identity, {})
-                witness = session.get("host_capability", {})
-                path = directory / witness.get("artifact", "missing-host-proof")
-                if (not path.is_file() or path.is_symlink()
-                        or hashlib.sha256(path.read_bytes()).hexdigest() != witness.get("sha256")):
-                    return False
-                proof = json.loads(path.read_text())
-                if (proof.get("boundary") != "codex_no_environments" or proof.get("thread_id") != session.get("agent_id")
-                        or proof.get("context_id") != session.get("context_id") or proof.get("environments") != []
-                        or proof.get("source_read") != "host_witnessed"
-                        or proof.get("canary_write") != "host_denied_no_environment"):
-                    return False
-    return True
-
-
-@_review_transaction
-def _bind_codex_review_preferences(preferences: str | None, round_id: str, *, branch: str) -> dict[str, Any]:
-    """Persist the exact prompt input once so recovery need not reconstruct it."""
-    directory, ledger, row = _review_delivery_load(branch, round_id)
-    if row["binding"]["provider"] != "codex":
-        raise ValueError("Review preferences require an admitted Codex round")
-    saved = row.get("codex_review_preferences", preferences or "")
-    if not isinstance(saved, str) or (preferences is not None and preferences != saved):
-        raise ValueError("Review preferences differ from the admitted run; omit --review-preferences to resume")
-    _require_review_delivery_current(row, branch)
-    if "codex_review_preferences" not in row:
-        row["codex_review_preferences"] = saved
-        _write_json_file(directory / "review-verdict-ledger.json", ledger)
-    return {"status": "success", "review_preferences": saved}
-
-
-@_review_transaction
-def _record_codex_lens_result(round_id: str, result: dict[str, Any], ordering: str, shard: str, *, branch: str) -> dict[str, Any]:
-    """Save the optional lens outcome independently of required reviewer receipts."""
-    directory, ledger, row = _review_delivery_load(branch, round_id)
-    key = _review_session_key(ordering or "default", "complexity_lens", shard)
-    outcomes = row.setdefault("advisory_results", {})
-    prior = outcomes.get(key, {})
-    record = {k: result[k] for k in ("status", "reason", "artifact") if k in result}
-    last_artifact = prior.get("artifact") or prior.get("last_successful_artifact")
-    if last_artifact and "artifact" not in record:
-        record["last_successful_artifact"] = last_artifact
-    outcomes[key] = record
-    _require_review_delivery_current(row, branch)
-    _write_json_file(directory / "review-verdict-ledger.json", ledger)
-    return {"status": "success"}
-
-
-@_review_transaction
-def _record_codex_host_capability(session_id: str, proof: dict[str, Any], round_id: str, *, branch: str) -> dict[str, Any]:
-    """Called only after the driver verifies the live host probe; no CLI verification override."""
-    directory, ledger, row = _review_delivery_load(branch, round_id)
-    thread_id = proof.get("thread_id")
-    if not isinstance(thread_id, str) or not thread_id:
-        raise ValueError("Missing verified Codex host thread identity")
-    session = _review_delivery_session(row, session_id, thread_id)
-    if proof.get("context_id") != session["context_id"]:
-        raise ValueError("Codex host proof context does not match the bound reader")
-    if (row["binding"]["provider"] != "codex" or proof.get("boundary") != "codex_no_environments"
-            or proof.get("source_read") != "host_witnessed" or proof.get("canary_write") != "host_denied_no_environment"
-            or proof.get("environments") != [] or proof.get("mcp_servers") != []):
-        raise ValueError("Missing verified Codex host boundary")
-    artifact = directory / "review-context-delivery" / session_id / "host-capability.json"
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_file(artifact, proof)
-    session["host_capability"] = {"artifact": str(artifact.relative_to(directory)),
-                                  "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                                  "isolated_catalog": proof.get("isolated_catalog") is True}
-    row["capability"] = {"provider": "codex", "profile": "review-reader", "status": "verified",
-                         "boundary": "codex_no_environments",
-                         "reason": "Environment-free app-server; per-reader host probes and immutable context transport",
-                         "profile_hash": ""}
-    _require_review_delivery_current(row, branch)
-    _write_json_file(directory / "review-verdict-ledger.json", ledger)
-    return {"status": "success"}
+def _review_reader_admitted(row: dict[str, Any]) -> bool:
+    binding = row.get("binding", {})
+    return (binding.get("provider") in {"claude", "codex", "native"}
+            and binding.get("capability_profile") == "review-reader"
+            and not row.get("capability", {}).get("profile_invalid"))
 
 
 def _review_security_gate(row: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -13850,8 +13824,8 @@ def _review_security_gate(row: dict[str, Any], directory: Path) -> dict[str, Any
         return {"status": "NOT_REQUIRED", "reasons": [], "collection_reasons": []}
     reasons: list[str] = []
     finding_reasons: list[str] = []
-    if not _review_capability_verified(row, directory) or not _review_binding_current(row):
-        reasons.append("Security capability or snapshot/policy binding is unverified")
+    if not _review_reader_admitted(row) or not _review_binding_current(row):
+        reasons.append("Security reader or snapshot/policy binding is invalid")
     orderings = ("default", "reverse") if row["binding"]["review_mode"] == "compare_orderings" else ("default",)
     for ordering in orderings:
         witness = row.get("receipts", {}).get(f"{ordering}:security", {})
@@ -13991,11 +13965,8 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
     trusted_policy = row.get("target", {}).get("trusted_policy", {})
     if trusted_policy.get("status") != "verified":
         reasons.append(trusted_policy.get("reason", "Trusted review policy is unverified"))
-    if not _review_capability_verified(row, directory):
-        capability = row.get("capability", {})
-        reasons.append("Missing or invalid Codex host capability receipt"
-                       if capability.get("provider") == "codex" and capability.get("status") == "verified"
-                       else capability.get("reason", "Missing capability receipt"))
+    if not _review_reader_admitted(row):
+        reasons.append(row.get("capability", {}).get("reason") or "Unknown review provider or reviewer capability profile")
     bundle = row.get("bundle_receipt", {})
     bundle_path = directory / bundle.get("artifact", "missing-bundle")
     if not bundle_path.is_file() or hashlib.sha256(bundle_path.read_bytes()).hexdigest() != bundle.get("sha256"):
@@ -14019,6 +13990,11 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
                 reasons.append(f"{ordering}:{reviewer}: invalid capture envelope")
                 continue
             if not normal:
+                if not row.get("shards"):
+                    try:
+                        _review_aggregate_inputs(directory, row, ordering, "", envelope)
+                    except (OSError, ValueError) as exc:
+                        reasons.append(f"{ordering}: stale adversarial aggregate: {exc}")
                 for name in binding["scheduled_reviewers"]:
                     status = envelope.get("reviewer_status", {}).get(name, {})
                     if status.get("status") != "ok":
@@ -19117,8 +19093,7 @@ def serve_review_context(
                     "message": "Request the next unacknowledged byte; delivery cannot skip bytes",
                     "context_id": context_id, "resource_id": resource_id, "session_id": session_id,
                     "requested_offset": offset, "next_offset": prefix,
-                    "instruction": "Retry review_context with this resource_id and next_offset as offset, "
-                                   "or call review_context({}) to continue required delivery."}
+                    "instruction": "Retry context_request with this resource_id and next_offset as offset."}
         pending = session.get("pending")
         key = _review_chunk_key(result)
         if end > prefix and pending and pending.get("type") == "context_file":
@@ -19688,6 +19663,14 @@ def _apply_review_hot_scope_pitfalls(
         entry["prompt"] = str(entry["prompt"]) + "\n\n" + block
 
 
+[% set monitor_rubric %][% include "agents/monitor.md.jinja" %][% endset -%]
+[% set predictor_rubric %][% include "agents/predictor.md.jinja" %][% endset -%]
+ROLE_RUBRICS = {
+    "monitor": json.loads(r'''<% monitor_rubric | tojson %>'''),
+    "predictor": json.loads(r'''<% predictor_rubric | tojson %>'''),
+}
+
+
 @_with_admitted_prompt_policy
 def build_review_prompts(
     branch: str | None = None,
@@ -19775,6 +19758,8 @@ def build_review_prompts(
 
     _apply_review_hot_scope_pitfalls(prompts, branch_name, shard_row)
 
+    if role_rubrics is None and admission and admission.get("provider") == "codex":
+        role_rubrics = ROLE_RUBRICS
     for role, rubric in (role_rubrics or {}).items():
         if role in prompts:
             prompts[role]["prompt"] = str(prompts[role]["prompt"]) + (
@@ -29982,12 +29967,7 @@ REVIEW_DIFF_STUB_CHARS = 1024
 
 
 def _review_rubric_bytes(role: str) -> int:
-    """Size of the bundled role rubric the Codex runner inlines into a normal-review prompt."""
-    try:
-        installed = Path(".claude/agents") / f"{role}.md"
-        measured = installed.stat().st_size if installed.is_file() else 0
-    except OSError:
-        measured = 0
+    measured = len(ROLE_RUBRICS.get(role, "").encode("utf-8"))
     return max(measured, REVIEW_ROLE_RUBRIC_RESERVE_BYTES)
 
 
@@ -34858,6 +34838,9 @@ if __name__ == "__main__":
         import argparse as _ap
 
         _p = _ap.ArgumentParser(prog="map_step_runner.py aggregate_adversarial_findings")
+        _p.add_argument("--from-captures", metavar="ROUND_ID")
+        _p.add_argument("--ordering", choices=("default", "reverse", ""), default="")
+        _p.add_argument("--shard", default="")
         _p.add_argument("--blind", default=None, help="Path to blind reviewer JSON output")
         _p.add_argument("--edge-case", default=None, help="Path to edge_case reviewer JSON output")
         _p.add_argument("--acceptance", default=None, help="Path to acceptance reviewer JSON output")
@@ -34874,16 +34857,40 @@ if __name__ == "__main__":
 
         if _args.security_not_run and _args.security is not None:
             _p.error("--security-not-run conflicts with --security")
-        reviewer_payloads: dict[str, str | None] = {}
-        for key in ("blind", "edge_case", "acceptance", *ROLE_REVIEWER_IDS):
-            arg_path = getattr(_args, key, None)
-            reviewer_payloads[key] = None
-            if arg_path:
-                try:
-                    reviewer_payloads[key] = Path(arg_path).read_text(encoding="utf-8")
-                except OSError as e:
-                    print(json.dumps({"status": "error", "reason": f"Cannot read {arg_path}: {e}"}))
-                    sys.exit(1)
+        roles = ("blind", "edge_case", "acceptance", *ROLE_REVIEWER_IDS)
+        reviewer_payloads: dict[str, str | None] = dict.fromkeys(roles)
+        if _args.from_captures is not None:
+            if _args.security_not_run or any(getattr(_args, role) is not None for role in roles):
+                _p.error("Use either admitted captures or individual report paths")
+            try:
+                directory, _, row = _review_delivery_load(None, _args.from_captures)
+                binding = row["binding"]
+                roster = binding["scheduled_reviewers"]
+                if "monitor" in roster or bool(_args.ordering) != (binding["review_mode"] == "compare_orderings"):
+                    _p.error("Expected an admitted adversarial ordering")
+                if _args.shard not in ([item["id"] for item in row.get("shards", [])] or [""]):
+                    _p.error("Expected an admitted shard")
+                for role in roster:
+                    key = f"{_args.ordering or 'default'}:{role}"
+                    witness = (row.get("shard_receipts", {}).get(key, {}).get(_args.shard)
+                               if _args.shard else row.get("receipts", {}).get(key))
+                    if witness is not None:
+                        reviewer_payloads[role] = json.dumps(_read_review_shard(directory, witness))
+                _args.security_not_run = "security" in roster and reviewer_payloads["security"] is None
+                _require_review_delivery_current(row, directory.name)
+            except (OSError, ValueError) as exc:
+                _p.error(str(exc))
+        else:
+            if _args.shard or _args.ordering:
+                _p.error("Ordering and shard require --from-captures")
+            for key in roles:
+                arg_path = getattr(_args, key, None)
+                if arg_path:
+                    try:
+                        reviewer_payloads[key] = Path(arg_path).read_text(encoding="utf-8")
+                    except OSError as exc:
+                        print(json.dumps({"status": "error", "reason": f"Cannot read {arg_path}: {exc}"}))
+                        sys.exit(1)
 
         result = aggregate_adversarial_findings(
             blind_json=reviewer_payloads["blind"],

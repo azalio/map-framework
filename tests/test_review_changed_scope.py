@@ -1,6 +1,5 @@
 """Diff coverage is distinct from the immutable context inventory."""
 
-import importlib
 import json
 import os
 import subprocess
@@ -449,7 +448,10 @@ def test_original_prompt_is_compact_and_full_diff_is_a_required_resource(repo):
     prompt = read_resource(directory, entry, "prompt")
     assert "# changed line" not in prompt
     assert "required parent-served resource named diff" in prompt
-    assert len(prompt.encode()) < 40_000
+    rubric = runner.ROLE_RUBRICS["monitor"]
+    assert prompt.count(rubric) == 1
+    assert len(entry["prompt"].encode()) < 40_000
+    assert len(prompt.replace(rubric, "", 1).encode()) < 40_000
     diff = read_resource(directory, entry, "diff")
     assert diff.count("# changed line") == 4000
     # The added file's hunks are a stub; its content ships once, in the required source resource.
@@ -481,13 +483,16 @@ def test_every_builder_serves_the_diff_resource_including_diff_only_reviewers(re
     assert "+value = 2" in read_resource(directory, roles["prompts"]["maintainer"], "diff")
 
 
-def test_codex_and_claude_share_one_compact_bundle_text(repo):
+def test_codex_prompt_includes_admitted_role_rubrics(repo):
     del repo
     Path("first.py").write_text("value = 2\n")
     runner.begin_review_run(branch="feature", provider="codex", round_id="compact")
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
-    codex_runner = importlib.import_module("codex_review_runner")
-    assert codex_runner.compact_bundle("feature") == runner._review_compact_bundle("feature")
+    built = runner.build_review_prompts(branch="feature")
+    assert built["status"] == "success", built
+    for role, rubric in runner.ROLE_RUBRICS.items():
+        prompt = read_resource(Path(".map/feature"), built["prompts"][role], "prompt")
+        assert rubric in prompt
 
 
 @pytest.mark.parametrize("tree,host", [(".agents", "codex"), (".agents", "native"), (".claude", "claude")])
@@ -495,7 +500,7 @@ def test_skill_shows_budget_failure_before_stopping(repo, monkeypatch, tree, hos
     monkeypatch.setenv("MAP_REVIEW_HOST", host)
     root = Path(__file__).resolve().parents[1]
     skill = (root / tree / "skills/map-review/SKILL.md").read_text()
-    block = skill.split('"$CHECK_TIMEOUTS_JSON" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
+    block = skill.split("python3 -c '\n", 1)[1].split("\n' \"$CHECK_SPECS_JSON\"", 1)[0]
     Path(".map").mkdir(exist_ok=True)
     Path(".map/scripts").symlink_to(root / ".map/scripts", target_is_directory=True)
     big_change()
@@ -1117,6 +1122,20 @@ def test_adversarial_round_captures_and_merges_per_shard(repo, monkeypatch, part
         captured = runner.capture_review_output("adversarial", json.dumps(aggregate), "r", branch="feature",
                                                 shard=shard["id"])
         assert captured["status"] == "success", captured
+    if not partial:
+        sid = shard["id"]
+        changed = json.loads(raw["blind"])
+        changed["all_clear_rationale"] = "Second reading of the same shard"
+        assert runner.capture_review_output("blind", json.dumps(changed), "r", branch="feature", shard=sid)["status"] == "success"
+        current = current_row()
+        assert "default:adversarial" not in current["receipts"]
+        assert set(current["shard_receipts"]["default:adversarial"]) == set(admitted["shard_ids"]) - {sid}
+        stale = runner.capture_review_output("adversarial", json.dumps(aggregate), "r", branch="feature", shard=sid)
+        assert stale["status"] == "error"
+        updated = runner.aggregate_adversarial_findings(
+            json.dumps(changed), raw.get("edge_case"), raw.get("acceptance"),
+            {role: raw.get(role) for role in runner.ROLE_REVIEWER_IDS})
+        assert runner.capture_review_output("adversarial", json.dumps(updated), "r", branch="feature", shard=sid)["merged"]
     merged = json.loads(Path(".map/feature/review-agent-adversarial.json").read_text())
     assert merged["schema_version"] == runner.ADVERSARIAL_AGGREGATE_SCHEMA
     if partial:

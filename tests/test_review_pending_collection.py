@@ -33,6 +33,10 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     profile.parent.mkdir(parents=True)
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\n")
     provider = "codex" if gap == "codex" else "claude"
+    if provider == "codex":
+        reader = Path(".codex/agents/review-reader.toml")
+        reader.parent.mkdir(parents=True, exist_ok=True)
+        reader.write_bytes((Path(__file__).resolve().parents[1] / reader).read_bytes())
     for round_id in ("1", "2"):
         assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id=round_id)["status"] == "success"
         _record_computed_verdict(workspace, round_id)
@@ -43,7 +47,7 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     receipt = {"covered_files": admission["required_files"], "skipped_files": [],
                "denied_access": [], "check_evidence": []}
     incomplete = copy.deepcopy(receipt)
-    if gap == "scope":
+    if gap in {"scope", "codex"}:
         incomplete["covered_files"] = []
         incomplete["skipped_files"] = ["writer.py"]
     elif gap == "denied":
@@ -84,17 +88,12 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     assert corrected["status"] == "success", corrected
     after = runner._read_review_ledger(workspace)
     assert [f["id"] for f in after["findings_registry"]] == [f["id"] for f in ledger["findings_registry"]]
-    if gap == "codex":
-        assert after["completeness"]["status"] == "INCOMPLETE"
-        assert after["convergence"]["attempted_rounds"] == 2
-        assert runner.abandon_review_round("3", reason="Capability remains unverified")["convergence"]["outcome"] == "incomplete"
-    else:
-        assert after["completeness"]["status"] == "COMPLETE", after["completeness"]
-        assert after["convergence"]["completed_rounds"] == 1
-        assert after["convergence"]["attempted_rounds"] == 3
-        assert after["convergence"]["outcome"] == "incomplete"
-        assert runner.write_review_verdict_ledger(current_run=True)["convergence"] == after["convergence"]
-        assert runner.capture_review_output("monitor", "{}", "3")["status"] == "error"
+    assert after["completeness"]["status"] == "COMPLETE", after["completeness"]
+    assert after["convergence"]["completed_rounds"] == 1
+    assert after["convergence"]["attempted_rounds"] == 3
+    assert after["convergence"]["outcome"] == "incomplete"
+    assert runner.write_review_verdict_ledger(current_run=True)["convergence"] == after["convergence"]
+    assert runner.capture_review_output("monitor", "{}", "3")["status"] == "error"
     assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id="4")["status"] == "success"
 
 

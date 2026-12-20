@@ -292,19 +292,8 @@ def test_new_round_after_legacy_abandonment_gets_its_own_consent(policy_repo, mo
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 @pytest.mark.parametrize("script,old,new", [
-    pytest.param("codex_review_runner.py", 'if role == "complexity_lens":\n            if response.strip()',
-                 'if role in {"complexity_lens", "monitor"}:\n            if response.strip()', id="codex-final-role"),
-    pytest.param("codex_review_runner.py", "review_preferences=bound_preferences, pack_sources=True",
-                 'review_preferences="", pack_sources=True', id="driver-forwarded-preferences"),
     pytest.param("map_step_runner.py", 'budget_note: str = "",',
                  'budget_note: str = "Changed reviewer guidance",', id="renderer-default"),
-    pytest.param("codex_review_runner.py", 'return result\n\n\ndef compact_bundle',
-                 'return {**result, "review_preferences": ""}\n\n\ndef compact_bundle', id="driver-success-payload"),
-    pytest.param("codex_review_runner.py", "Use [] for empty categories.", "Omit empty categories.", id="codex-guidance"),
-    pytest.param("codex_review_runner.py", "Re-evaluate against your admitted source and contract.",
-                 "Use the previous evaluation.", id="codex-recheck"),
-    pytest.param("codex_review_host.py", "follow the role prompt and return its exact schema",
-                 "return a free-form report", id="codex-developer-instructions"),
     pytest.param("map_step_runner.py", "else _read_repo_summary_for_review(branch_name)\n    )\n\n    prompts:",
                  'else "changed repository context"\n    )\n\n    prompts:', id="local-role-context"),
     pytest.param("map_step_runner.py", "spec_context = spec_text if spec_text is not None else _read_spec_for_review(",
@@ -329,7 +318,7 @@ def test_new_round_after_legacy_abandonment_gets_its_own_consent(policy_repo, mo
     ("map_step_runner.py", "<evidence_validation>", "<changed_validation>"),
     ("map_step_runner.py", "REVIEWER_PARAPHRASE_MAX_CHARS = 1200", "REVIEWER_PARAPHRASE_MAX_CHARS = 600"),
     ("map_step_runner.py", "<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>", "<custom severity>"),
-    ("codex_review_runner.py", '"monitor": json.loads', '"different_role": json.loads'),
+    ("map_step_runner.py", '"monitor": json.loads', '"different_role": json.loads'),
 ])
 def test_embedded_rule_change_rejects_saved_round(policy_repo, monkeypatch, legacy, script, old, new):
     _, resumed = _change_installed_runner(monkeypatch, legacy, script, old, new)
@@ -340,18 +329,9 @@ def test_embedded_rule_change_rejects_saved_round(policy_repo, monkeypatch, lega
 @pytest.mark.parametrize("script,old,new", [
     pytest.param("map_step_runner.py", '**role_entry,\n            "estimated_tokens": 0',
                  '**role_entry,\n            "estimated_tokens": 42', id="entry-estimate"),
-    pytest.param("codex_review_runner.py", "if no_progress > 1:", "if no_progress > 2:", id="retry-threshold"),
-    pytest.param("codex_review_runner.py", 'raise HostError(str(result.get("message", result.get("reason", result))))',
-                 'raise HostError("Review failed: " + str(result.get("message")))', id="driver-error-message"),
     pytest.param("map_step_runner.py", 'except (OSError, ValueError) as exc:\n        return {"status": "error", "message": str(exc)}\n    git_diff',
                  'except (OSError, ValueError) as exc:\n        return {"status": "error", "message": "Review failed: " + str(exc)}\n    git_diff',
                  id="builder-error-message"),
-    pytest.param("codex_review_runner.py", "*, timeout: float | None = None",
-                 "*, timeout: float | None = 1200", id="legacy-timeout"),
-    pytest.param("codex_review_runner.py", "host_timeout: float | None = None",
-                 "host_timeout: float | None = 1200", id="host-timeout"),
-    pytest.param("codex_review_runner.py", "delivery_timeout: float | None = None",
-                 "delivery_timeout: float | None = 1200", id="delivery-timeout"),
     pytest.param("map_step_runner.py", '"prompt": prompt,\n        "estimated_tokens": 0,',
                  '"prompt": prompt,\n        "estimated_tokens": len(prompt),', id="helper-estimate"),
     pytest.param("map_step_runner.py", '**role_entry,\n            "estimated_tokens": 0',
@@ -396,23 +376,16 @@ def test_rule_fingerprint_is_stable_across_python_versions(tmp_path):
     path.write_text("ROLE_RUBRICS = dict()  # a formatting-only comment\n")
     canonical = {"ROLE_RUBRICS": [["Call", {"func": ["Name", {"id": "'dict'", "ctx": ["Load", {}]}]}]]}
     expected = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
-    assert review_rules_digest(path, "codex_review_runner.py") == expected
+    assert review_rules_digest(path, "map_step_runner.py") == expected
 
 
-def test_codex_rubric_parse_error_only_affects_codex(policy_repo):
-    dest = Path(".map/scripts")
-    shutil.copytree(SCRIPTS, dest)
-    (dest / "codex_review_runner.py").write_text("invalid Python source\n")
+def test_unreadable_embedded_rules_fail_closed(tmp_path):
+    from map_utils import review_rules_digest
 
-    def admit(provider):
-        result = subprocess.run([sys.executable, str(dest / "map_step_runner.py"), "begin_review_run",
-                                 "--branch", provider, "--mode", "lightweight", "--provider", provider],
-                                check=False, capture_output=True, text=True)
-        return json.loads(result.stdout)
-
-    assert admit("claude")["status"] == "success"
-    rejected = admit("codex")
-    assert rejected["status"] == "error" and "Cannot read reviewer rules" in rejected["message"]
+    path = tmp_path / "map_step_runner.py"
+    path.write_text("invalid Python source\n")
+    with pytest.raises(ValueError, match="Cannot read reviewer rules"):
+        review_rules_digest(path, "map_step_runner.py")
 
 
 def test_check_cannot_outlive_change_to_explicit_policy(policy_repo):
