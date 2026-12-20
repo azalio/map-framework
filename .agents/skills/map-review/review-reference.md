@@ -132,6 +132,8 @@ Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harne
    aggregate to `capture_review_output --reviewer adversarial`. Every capture needs
    `--round-id <id>`, plus `--ordering <label>` and `--shard <id>` when applicable.
    Verify published receipts before presentation. Keep verification and ledger gates.
+   On hosts that retain agent slots, release finished readers after capture and validation.
+   Keep the session open while a context request, correction or recheck is pending.
 
 
 

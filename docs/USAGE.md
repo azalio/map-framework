@@ -588,10 +588,9 @@ unverified rather than becoming a clean review.
 **Active review host.** Before admission through `.agents/skills/map-review`,
 run `export MAP_REVIEW_HOST=codex` inside Codex or `export MAP_REVIEW_HOST=native`
 in another harness with independent subagents and same-agent continuation.
-Repeat the export in each fresh shell and resume with the same host. Choose by
-the active harness, not the installation layout. Native runs do not fall back to
-Codex. You decide whether to trust the harness: MAP requests read-only review
-but cannot verify isolation. Native findings can be published, not used to approve code.
+Repeat the export in each fresh shell and resume with the same host. Select
+the active harness explicitly. Native runs stay in that harness. The ledger
+can approve a complete review even when runtime isolation is unverified.
 
 **Stacked review base.** `/map-review --base-ref runtime` (Codex: `$map-review --base-ref runtime`) selects the merge-base with the local `runtime` ref for code review; `--base-ref=runtime` is equivalent. Direct runner admission accepts `begin_review_run --base-ref runtime`. The requested ref, resolved tip and merge-base belong to the admitted round, so later snapshots, bundles, prompts and checks reload the same scope without restating the flag. Committed and staged/unstaged changes remain in scope. Required coverage, change attribution and diffs all use the changed paths against the selected base. Trusted `REVIEW.md` authority remains on the default branch, never the selected feature branch.
 
@@ -621,7 +620,9 @@ At closeout `/map-review` computes its verdict instead of choosing one. Each rev
 
 If reviewers missed part of the scope, lacked access or omitted check evidence, resume the pending round. You can correct captures and retry checks. The findings remain visible and approval stays blocked. The runner restores the mode selected at admission even if building the bundle changes mode detection. Other inputs must still match.
 
-The ledger records the installed reader profile when available. It reports runtime isolation as `unverified` for native readers. This status does not by itself block `COMPLETE` or `PROCEED` even in `strict` mode.
+Claude and Codex use the installed read-only `review-reader` profile. A missing, symlinked or invalid profile leaves a named provider’s review incomplete. Other harnesses can use `MAP_REVIEW_HOST=native` without a profile file. Runtime isolation remains `unverified` for all three. This label does not block `COMPLETE` or `PROCEED`, even in `strict` mode.
+
+If both providers share a project, refreshing Claude also migrates the managed Codex review skill and reader when they still depend on the old scripts. The installer preserves user text outside managed sections.
 
 A strict security review with complete evidence and open security findings ends the round and blocks approval. A clear security verdict requires a nonempty rationale. Before the next round, the runner archives security captures and raw inputs with the other reviewer inputs. Historical receipts point to the archived captures and retain their original SHA checksums.
 
@@ -690,7 +691,7 @@ Prompt-facing context is kept compact (#642): each valid execution check is one 
 
 Use a separate read-only subagent for each role, ordering and shard. Bind its ID with `bind_review_context`, deliver the requested resources and acknowledge each delivery. Continue the same session through finalization. If the harness loses a reader, bind a replacement and deliver its context again. Preserve other readers’ reports.
 
-Capture each validated envelope with `capture_review_output`. In adversarial mode, capture each role before the aggregate. The ledger checks the snapshot, policy, test results, coverage, paraphrases, findings and candidate audit. Sensitive changes under `strict` still require human consent.
+Capture each validated envelope with `capture_review_output`. In adversarial mode, capture each role before the aggregate. After a reader corrects a report, rebuild the aggregate for that ordering and shard. The ledger checks the snapshot, policy, test results, coverage, paraphrases, findings and candidate audit. Sensitive changes under `strict` still require human consent.
 
 **Re-review scope.** The first round is full review. With a verified baseline and coverage, `review_round_scope` prioritizes the later round's delta, affected dependencies and unresolved findings. This incremental prioritization is restricted to a clean, root-level static Python module graph, full Git SHA/base evidence and covered files reported by the completed reviewer roster. It does not exempt remaining admitted `required_files` from receipt coverage: reviewers must report unread paths as skipped. Other languages, unsupported imports, missing baseline, uncertain dependency impact or unverifiable local changes select full-scope fallback with an explicit reason. Lightweight mode reduces reviewers and sections, not the authoritative required scope. A base change, conflict resolution or expanded scope is never assumed covered.
 

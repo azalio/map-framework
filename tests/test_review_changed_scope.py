@@ -1122,6 +1122,20 @@ def test_adversarial_round_captures_and_merges_per_shard(repo, monkeypatch, part
         captured = runner.capture_review_output("adversarial", json.dumps(aggregate), "r", branch="feature",
                                                 shard=shard["id"])
         assert captured["status"] == "success", captured
+    if not partial:
+        sid = shard["id"]
+        changed = json.loads(raw["blind"])
+        changed["all_clear_rationale"] = "Second reading of the same shard"
+        assert runner.capture_review_output("blind", json.dumps(changed), "r", branch="feature", shard=sid)["status"] == "success"
+        current = current_row()
+        assert "default:adversarial" not in current["receipts"]
+        assert set(current["shard_receipts"]["default:adversarial"]) == set(admitted["shard_ids"]) - {sid}
+        stale = runner.capture_review_output("adversarial", json.dumps(aggregate), "r", branch="feature", shard=sid)
+        assert stale["status"] == "error"
+        updated = runner.aggregate_adversarial_findings(
+            json.dumps(changed), raw.get("edge_case"), raw.get("acceptance"),
+            {role: raw.get(role) for role in runner.ROLE_REVIEWER_IDS})
+        assert runner.capture_review_output("adversarial", json.dumps(updated), "r", branch="feature", shard=sid)["merged"]
     merged = json.loads(Path(".map/feature/review-agent-adversarial.json").read_text())
     assert merged["schema_version"] == runner.ADVERSARIAL_AGGREGATE_SCHEMA
     if partial:

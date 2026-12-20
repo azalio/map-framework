@@ -211,3 +211,33 @@ def test_upgrade_retires_only_unmodified_owned_review_scripts(installed_reader):
         assert all(path.read_bytes() == raw for path, raw in saved.items())
         for component in ("runner", "budget", "supervisor"):
             assert not (scripts / f"codex_review_{component}.py").exists()
+
+
+def test_claude_refresh_upgrades_managed_codex_review_consumer(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from mapify_cli.delivery.managed_file_copier import copy_managed_file
+
+    monkeypatch.chdir(tmp_path)
+    cli = CliRunner()
+    args = ["init", ".", "--no-git", "--force", "--mcp", "none", "--provider"]
+    for provider in ("codex", "claude"):
+        result = cli.invoke(app, [*args, provider])
+        assert result.exit_code == 0, result.output
+    skill = Path(".agents/skills/map-review/SKILL.md")
+    driver = Path(".map/scripts/codex_review_runner.py")
+    legacy = Path("old.md")
+    legacy.write_text("---\nname: map-review\n---\npython3 .map/scripts/codex_review_runner.py\n")
+    copy_managed_file(legacy, skill, "4.6.1", fenced=True)
+    skill.write_text(skill.read_text() + "\nKeep the local reviewer notes.\n")
+    legacy_script = Path("old.py")
+    legacy_script.write_text("print(42)\n")
+    copy_managed_file(legacy_script, driver, "4.6.1", fenced=False)
+    assert driver.name in skill.read_text() and driver.exists()
+    other = Path(".agents/skills/map-plan/SKILL.md")
+    saved = other.read_bytes()
+    result = cli.invoke(app, [*args, "claude", "--refresh-existing"])
+    assert result.exit_code == 0, result.output
+    assert driver.name not in skill.read_text() and not driver.exists()
+    assert "spawn_agent(" in skill.read_text() and "Keep the local reviewer notes." in skill.read_text()
+    assert other.read_bytes() == saved

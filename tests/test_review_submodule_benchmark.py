@@ -455,3 +455,29 @@ def test_worker_handles_large_stderr_and_bounded_wait(tmp_path):
         assert reply.read(1) == b""
     finally:
         worker.close()
+
+
+def test_fixture_batch_input_does_not_change_measured_calls(monkeypatch):
+    api = harness_api()
+    run = subprocess.run
+    targets = b"HEAD:pyproject.toml\n" * 2048
+    seen = []
+
+    def observe(argv, **kwargs):
+        if argv[:2] == ["git", "cat-file"]:
+            assert "input" not in kwargs
+            assert kwargs["stdin"].seekable() and kwargs["stdin"].tell() == 0
+            seen.append(kwargs["stdin"])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    with api.fixture_git_batches():
+        for option in ("--batch-check", "--batch"):
+            result = subprocess.run(["git", "cat-file", option], cwd=ROOT, input=targets,
+                                    check=True, capture_output=True, timeout=30)
+            assert result.stdout.count(b" blob ") >= 2048
+        other = subprocess.run([sys.executable, "-c", "print(input())"], input="control\n",
+                               text=True, capture_output=True, check=True, timeout=30)
+        assert other.stdout == "control\n"
+    assert len(seen) == 2 and all(stream.closed for stream in seen)
+    assert subprocess.run is observe

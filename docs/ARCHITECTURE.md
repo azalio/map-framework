@@ -1575,7 +1575,7 @@ agent is classified `independent | relay`:
 | Evaluator | `map-debug:252` | independent quality scores and recommendation | **Independent** (adversarial) |
 | FinalVerifier | `map-efficient:470`, `map-check:147` | whole-task PASS / REVISE / BLOCK | **Independent** (adversarial) |
 | Reflector | `map-learn:119` | extracted lessons / rules | **Independent** |
-| ReviewReader | Native read-only subagent for each scheduled role, ordering and shard | **Independent** (adversarial; receives the role protocol in its prompt) |
+| ReviewReader | Native read-only subagent for each scheduled role, ordering and shard | Role report and coverage receipt | **Independent** |
 | DocumentationReviewer | Manual: Claude `Task(subagent_type="documentation-reviewer")`; Codex `spawn_agent(agent_type="documentation-reviewer")` | docs-vs-source-architecture verdict | **Independent**; optional in both providers |
 
 **Conclusion — no relay hops remain.** All shipped roles with callers —

@@ -2595,7 +2595,9 @@ def test_real_aggregate_merges_reporters_without_changing_identity(review_git_wo
     assert result["status"] == "success", result
     if expected == "success":
         assert result.get("findings_verdict", result["computed_verdict"]) == "PROCEED"
-        assert result["rejected_resolutions"] == []
+        assert [(item["source_agent"], item["fields"]) for item in result["rejected_resolutions"]] == [
+            ("acceptance", ["source_agent"])
+        ]
     else:
         # A non-originating reviewer's resolution is rejected on its own; the finding stays open.
         assert result["computed_verdict"] != "PROCEED"
@@ -2761,12 +2763,8 @@ def _captured_adversarial_resolution(runner, admission, round_id, resolver, flag
     independent = "acceptance" if resolver != "acceptance" else "blind"
     independent_resolution = {**resolution, "reachability": {**resolution["reachability"],
         "reason": "independent caller audit confirms guarded retry entry"}}
-    envelope = with_paraphrase({"all_clear": True, "findings": [], "resolved_findings": [independent_resolution],
-                                "receipt": receipt})
-    for ordering in (("default", "reverse") if "--compare-orderings" in flags else ("",)):
-        result = runner.capture_review_output(independent, json.dumps(envelope), round_id, ordering=ordering)
-        assert result["status"] == "success", result
-    return _produced_adversarial_report((), resolutions={resolver: [resolution]},
+    resolutions = {resolver: [resolution], independent: [independent_resolution]}
+    return _produced_adversarial_report((), resolutions=resolutions,
                                         captured_round=round_id, receipt=receipt, capture_flags=flags)
 
 
@@ -2920,6 +2918,10 @@ def _admit_receipt_review(runner, *, provider="claude", required_checks=None, ro
     profile = Path(".claude/agents/review-reader.md")
     profile.parent.mkdir(parents=True, exist_ok=True)
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\nRead only.\n")
+    if provider == "codex":
+        reader = Path(".codex/agents/review-reader.toml")
+        reader.parent.mkdir(parents=True, exist_ok=True)
+        reader.write_bytes((Path(__file__).resolve().parents[1] / reader).read_bytes())
     admission = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id=round_id,
                                        provider=provider, required_checks=required_checks, check_specs=check_specs)
     if admission["status"] == "success":
@@ -3751,3 +3753,53 @@ def test_ac2_legacy_evaluator_ledger_and_round_compatibility(review_git_workspac
 
 def test_native_rubrics_exclude_legacy_evaluator():
     assert set(cast(Any, map_step_runner).ROLE_RUBRICS) == {"monitor", "predictor"}
+
+
+def test_adversarial_recapture_invalidates_only_its_ordering(review_git_workspace):
+    runner = cast(Any, map_step_runner)
+    directory = review_git_workspace
+    admitted = runner.begin_review_run(arguments="--adversarial --compare-orderings", provider="native", round_id="recap")
+    assert admitted["status"] == "success", admitted
+    assert runner.create_review_bundle()["status"] == "success"
+    receipt = {"covered_files": admitted["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []}
+    old = _produced_adversarial_report(reporters=(), receipt=receipt)
+    current = _produced_adversarial_report(receipt=receipt)
+    for ordering in ("default", "reverse"):
+        for role in admitted["scheduled_reviewers"]:
+            raw = old["reviewer_status"][role]["raw"]
+            assert runner.capture_review_output(role, json.dumps(raw), "recap", ordering=ordering)["status"] == "success"
+        assert runner.capture_review_output("adversarial", json.dumps(old), "recap", ordering=ordering)["status"] == "success"
+    changed = current["reviewer_status"]["blind"]["raw"]
+    assert runner.capture_review_output("blind", json.dumps(changed), "recap", ordering="reverse")["status"] == "success"
+    stale = runner.capture_review_output("adversarial", json.dumps(old), "recap", ordering="reverse")
+    assert stale["status"] == "error", stale
+    pending = runner.write_review_verdict_ledger(current_run=True)
+    assert pending["completeness"]["status"] == "INCOMPLETE", pending
+    assert pending["computed_verdict"] != "PROCEED"
+    receipts = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]["receipts"]
+    assert "default:adversarial" in receipts and "reverse:adversarial" not in receipts
+    assert runner.capture_review_output("adversarial", json.dumps(current), "recap", ordering="reverse")["status"] == "success"
+    completed = runner.write_review_verdict_ledger(current_run=True)
+    assert completed["completeness"]["status"] == "COMPLETE", completed
+    assert completed["computed_verdict"] != "PROCEED"
+    assert runner._read_review_ledger(directory)["findings_registry"]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("case", ["missing", "symlink", "write"])
+def test_named_readers_require_static_read_only_profiles(review_git_workspace, provider, case):
+    del review_git_workspace
+    runner = cast(Any, map_step_runner)
+    profile = Path(".claude/agents/review-reader.md" if provider == "claude" else ".codex/agents/review-reader.toml")
+    profile.parent.mkdir(parents=True)
+    if case == "symlink":
+        profile.symlink_to(Path(__file__).resolve().parents[1] / profile)
+    if case == "write":
+        profile.write_text("---\ntools: Read, Write\n---\n" if provider == "claude" else 'sandbox_mode = "workspace-write"\n')
+    admission = runner.begin_review_run(provider=provider, mode="lightweight", round_id="profile")
+    assert admission["status"] == "success", admission
+    assert runner.create_review_bundle()["status"] == "success"
+    _capture_complete_monitor(runner, admission, "profile", _monitor_no_issues())
+    final = runner.write_review_verdict_ledger(current_run=True)
+    assert final["completeness"]["status"] == "INCOMPLETE", final["completeness"]
+    assert not final["code_approval"]["approved"]

@@ -33,6 +33,10 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     profile.parent.mkdir(parents=True)
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\n")
     provider = "codex" if gap == "codex" else "claude"
+    if provider == "codex":
+        reader = Path(".codex/agents/review-reader.toml")
+        reader.parent.mkdir(parents=True, exist_ok=True)
+        reader.write_bytes((Path(__file__).resolve().parents[1] / reader).read_bytes())
     for round_id in ("1", "2"):
         assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id=round_id)["status"] == "success"
         _record_computed_verdict(workspace, round_id)

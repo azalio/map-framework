@@ -11492,6 +11492,7 @@ def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
     path = Path(".claude/agents/review-reader.md" if provider == "claude" else
                 ".codex/agents/review-reader.toml")
     if not path.is_file() or path.is_symlink():
+        result["profile_invalid"] = True
         result["reason"] = "Installed reviewer profile is missing or symlinked"
         return result
     content = path.read_bytes()
@@ -11511,6 +11512,11 @@ def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
             values = profile_data.get(table)
             if isinstance(values, dict):
                 result[table] = {key: values[key] for key in keys if isinstance(values.get(key), bool)}
+        if (result.get("sandbox_mode") != "read-only"
+                or any(result.get("features", {}).get(key) is not False for key in ("shell_tool", "multi_agent_v2"))
+                or result.get("agents", {}).get("enabled") is not False):
+            result["profile_invalid"] = True
+            result["reason"] = "The Codex reader needs a read-only sandbox with shell and delegation disabled"
         return result
     if provider == "claude":
         try:
@@ -13528,6 +13534,20 @@ def _read_review_shard(directory: Path, witness: Any) -> dict[str, Any]:
     return _review_json(payload.decode("utf-8"))
 
 
+def _review_aggregate_inputs(
+    directory: Path, row: dict[str, Any], ordering: str, shard: str, report: dict[str, Any],
+) -> None:
+    for role in row["binding"]["scheduled_reviewers"]:
+        key = f"{ordering}:{role}"
+        witness = (row.get("shard_receipts", {}).get(key, {}).get(shard)
+                   if shard else row.get("receipts", {}).get(key))
+        if witness is None:
+            continue
+        entry = report.get("reviewer_status", {}).get(role, {})
+        if (not isinstance(entry, dict) or entry.get("raw") != _read_review_shard(directory, witness)):
+            raise ValueError(f"{key}: aggregate differs from the current reader report")
+
+
 def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, reviewer: str) -> list[str]:
     """Verify every shard capture of one (ordering, reviewer): file hash, delivery proof and own-file coverage."""
     problems: list[str] = []
@@ -13536,6 +13556,8 @@ def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, 
         sid, label = shard["id"], f"{ordering}:{reviewer}#{shard['id']}"
         try:
             envelope = _read_review_shard(directory, stored.get(sid))
+            if reviewer == "adversarial":
+                _review_aggregate_inputs(directory, row, ordering, sid, envelope)
         except (OSError, ValueError):
             problems.append(f"{label}: missing or changed shard capture")
             continue
@@ -13659,6 +13681,10 @@ def capture_review_output(
         raise ValueError("Review snapshot or policy changed before capture publication")
     root = _review_branch_dir(branch)
     key = f"{ordering or 'default'}:{reviewer}"
+    if reviewer == "adversarial":
+        _review_aggregate_inputs(root, row, ordering or "default", shard, data)
+    previous_input = (row.get("shard_receipts", {}).get(key, {}).get(shard, {})
+                      if shard else row.get("receipts", {}).get(key, {}))
     shard_state: dict[str, Any] = {}
     retired: list[tuple[Path, Path]] = []
 
@@ -13676,6 +13702,13 @@ def capture_review_output(
         return path
 
     def publish() -> None:
+        if reviewer != "adversarial" and "monitor" not in run["scheduled_reviewers"]:
+            current_input = row["shard_receipts"][key][shard] if shard else row["receipts"][key]
+            if previous_input.get("sha256") != current_input["sha256"]:
+                aggregate = f"{ordering or 'default'}:adversarial"
+                row.get("receipts", {}).pop(aggregate, None)
+                if shard:
+                    row.get("shard_receipts", {}).get(aggregate, {}).pop(shard, None)
         _write_json_file(root / "review-verdict-ledger.json", ledger)
         for old, accepted in retired:
             if old.name.startswith("review-agent-") and accepted.name.endswith(".recheck.json"):
@@ -13957,6 +13990,11 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
                 reasons.append(f"{ordering}:{reviewer}: invalid capture envelope")
                 continue
             if not normal:
+                if not row.get("shards"):
+                    try:
+                        _review_aggregate_inputs(directory, row, ordering, "", envelope)
+                    except (OSError, ValueError) as exc:
+                        reasons.append(f"{ordering}: stale adversarial aggregate: {exc}")
                 for name in binding["scheduled_reviewers"]:
                     status = envelope.get("reviewer_status", {}).get(name, {})
                     if status.get("status") != "ok":

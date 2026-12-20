@@ -998,3 +998,30 @@ def test_forged_terminal_consent_is_rejected(sensitive_repo, state):
     assert runner.begin_review_run(branch="feature")["status"] == "error"
     assert runner.write_stage_gate("review", "ready", branch="feature")["status"] == "error"
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_rendered_adversarial_builder_includes_admitted_security(sensitive_repo, provider):
+    import os
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    profile = Path(".claude/agents/review-reader.md" if provider == "claude" else ".codex/agents/review-reader.toml")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_bytes((root / profile).read_bytes())
+    directory = Path(".map/scripts")
+    directory.parent.mkdir(exist_ok=True)
+    directory.symlink_to(root / ".map/scripts", target_is_directory=True)
+    admission = runner.begin_review_run(arguments="--adversarial --quick", provider=provider, branch="feature")
+    assert "security" in admission["scheduled_reviewers"]
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    tree = ".claude" if provider == "claude" else ".agents"
+    reference = (root / tree / "skills/map-review/adversarial-reference.md").read_text()
+    block = next(b for b in re.findall(r"```bash\n(.*?)\n```", reference, re.DOTALL) if "ADV_PROMPTS_JSON=" in b)
+    built = subprocess.run(["bash", "-c", block + "\nprintf '%s' \"$ADV_PROMPTS_JSON\""],
+                           env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"},
+                           capture_output=True, text=True, check=False)
+    assert built.returncode == 0, built.stderr
+    prompts = json.loads(built.stdout)["prompts"]
+    assert set(prompts) == set(admission["scheduled_reviewers"])
+    assert prompts["security"]["prompt"]
