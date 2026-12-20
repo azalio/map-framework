@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- `map-review` no longer starts a Codex app-server or ships `codex_review_runner.py`. Replace direct calls to the driver with the installed `map-review` skill.
+- The driver’s delivery, inactivity and overall timeout flags no longer apply. Execution checks still use their own timeouts.
+- The driver’s `--recheck-candidate` option is gone. Ask the relevant readers to revisit the candidate in the pending round, capture their revised reports and rebuild the ledger.
+
+### Changed
+
+- Codex and Claude launch a native read-only `review-reader` for each scheduled role, shard and ordering. The parent supplies the review context and runs the checks.
+- When using the shared `.agents` skill, set `MAP_REVIEW_HOST=codex` in Codex or `MAP_REVIEW_HOST=native` in another harness. Repeat the selection in fresh shells.
+- Generic native harnesses can run reviews without an installed Codex profile. They need independent subagents and a way to continue the same session.
+- The ledger records runtime isolation as `unverified`. A complete review can reach `PROCEED` in both `shadow` and `strict`. Required human consent still applies.
+- Upgrading a project with both providers migrates the managed Codex review skill before retiring the shared driver. The installer preserves local edits to retired scripts.
+- Codex now defaults to 512 KiB per reader, including space for role instructions. Other providers default to 384 KiB. Explicit limits still cap the total.
+- When a review exceeds its context budget, the skill shows the admission error. On resume, MAP reports changes to the budget.
+- Review rounds can continue after repeated unsuccessful attempts. Open findings and prior decisions stay in the ledger.
+- A partial verdict keeps the current round’s original recheck context. The next round receives updated findings.
+- Adversarial reviews capture each role before aggregation. If a reader corrects a report, rebuild the aggregate for the affected ordering and shard.
+- A missing scheduled security report appears as `not_run`. The aggregate retains findings from the other readers.
+- Review rounds, execution checks and reader receipts share one stored copy of each distinct inventory and policy snapshot.
+- Back up the ledger with its `review-snapshot-*.json` and `review-delivery-*.json` files. Older readers cannot expand these references.
+- `map-efficient` checks the combined impact of completed subtasks. Changes to shared contracts or external callers can trigger Predictor even for a low-risk task.
+- Final verification now asks for evidence for each symbol listed in the impact report.
+
+### Fixed
+
+- A large response from `git cat-file` no longer blocks the next batch of review requests.
+- Review snapshot checks batch default Git reference lookups and preserve their priority.
+- The review skill avoids an intermittent Bash stall on macOS when starting checks or capturing reader reports.
+- The mutation precheck accepts empty Go operator lists and reports Go discovery errors as `inconclusive`.
+- The Python test group and each Go package take turns during mutation trials. A failed baseline frees a slot for another group.
+- When the Go compiler on PATH is too old, MAP looks for a compatible toolchain in the local module cache.
+- MAP attributes nested Go subtests to the selected parent and follows named callbacks and aliases in the same test file. A panic or helper-only failure remains `inconclusive`.
+- Impact checks retain Python callers outside the edited module after subtask commits.
+- Restarting orchestration preserves pending verification and prevents reuse of stale approvals.
+
 ## [4.6.1] - 2026-12-18
 
 ### Added
