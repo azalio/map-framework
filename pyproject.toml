@@ -1,6 +1,6 @@
 [project]
 name = "mapify-cli"
-version = "5.1.0"
+version = "5.1.1"
 description = "MAP Framework installer - Modular Agentic Planner for Claude Code"
 authors = [{ name = "MAP Framework Contributors" }]
 readme = "README.md"
