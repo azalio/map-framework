@@ -55,6 +55,7 @@ When deciding whether a review can resume, distinguish changes to the material r
 
 Trace persisted data from every writer through parsing and recovery to the next operation that consumes it. For each assumption that could lose progress or select the wrong next step, write a test that breaks it. Check these cases when they apply:
 
+- When changing delivery limits, measure the complete serialized response with escape-heavy input. Compare two reader sessions on the same frozen resources and verify the reconstructed bytes and durable offsets before reporting fewer handoffs. Raise the limit before a pending retry and after ACK. Check that the retry cannot grow and an adaptive reread stops at the acknowledged boundary.
 - When removing an implicit state write, check which callers used it to start work. Test both an idle query and an explicit start through the installed entry points.
 - Feed the normal reader and the recovery reader the same ambiguous input, such as duplicate JSON keys. Verify that both reject it and preserve the original bytes.
 - Give recovery a complete JSON object with a wrong field type, such as a string where the next step expects a list. Verify refusal before any write. For valid recovery, run the next real operation and assert its result.

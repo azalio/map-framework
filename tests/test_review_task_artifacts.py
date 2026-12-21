@@ -138,18 +138,24 @@ def test_vc3_fixed_overhead_does_not_count_artifact_bodies_and_stays_at_least_ex
     directory, admitted = admit_with_artifacts(provider=provider)
     built = runner.build_review_prompts(branch="feature", pack_sources=True)
     exact = 0
-    for entry in built["prompts"].values():
+    artifact_bytes = {}
+    for role, entry in built["prompts"].items():
         manifest = json.loads((directory / "review-context-objects" / entry["context_transport"]["context_id"]).read_text())
+        artifact_bytes[role] = manifest["resources"].get("artifacts", {}).get("bytes", 0)
         exact = max(exact, sum(item["bytes"] for key, item in manifest["resources"].items()
                                if item.get("required", True) and not key.startswith("source_") and key != "diff"))
     overhead = runner._review_fixed_overhead(admitted["target"], provider, admitted["scheduled_reviewers"], "feature",
                                              admitted["required_files"], [])
     assert overhead["total"] >= exact, (overhead["total"], exact)
-    assert overhead["breakdown"].get("task_artifacts", 0) < runner.REVIEW_SPEC_INLINE_BYTES + 8 * 1024
+    parts = overhead["breakdown"]
+    assert parts.get("task_artifacts", 0) == artifact_bytes[parts["worst_role"]]
+    assert 0 < max(artifact_bytes.values()) < runner.REVIEW_SPEC_INLINE_BYTES + 8 * 1024
     assert len(SPEC + PLAN + BLUEPRINT) > 100_000
-    rubric = overhead["breakdown"].get("role_rubric", 0)
+    rubric = parts.get("role_rubric", 0)
     assert (rubric > 0) == (provider == "codex")
-    assert overhead["total"] - rubric < 100_000, overhead
+    # The estimator also reserves 1% of the rubric in its safety margin.
+    # Keep the fixed margin and all other costs in the shared ceiling.
+    assert overhead["total"] - rubric - rubric // 100 < 100_000, overhead
 
 
 def test_vc3_acceptance_prompt_bounds_the_spec_and_points_to_the_lazy_plan(repo):

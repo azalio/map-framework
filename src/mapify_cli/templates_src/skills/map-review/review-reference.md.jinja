@@ -598,17 +598,38 @@ frozen prompts only know `context_chunk`, and for Codex:
   at most `--chunk-bytes` are relayed through the parent as `context_chunk` JSON.
 
 1. Use `review_context_status` to recover pending work. An existing `pending_chunk`
+[%- if PROVIDER == "codex" %]
+   takes priority over `remaining`. Skip acknowledged ranges during recovery.
+   Only with `--adaptive-chunks` in Codex can you retry `ack_review_context` alone.
+   You must have the exact JSON and confirmation that the host accepted the
+   entire pending chunk for the same agent. The saved JSON by itself proves
+   only that the runner issued the chunk.
+   If acceptance is uncertain or the JSON is missing, replay the pending range.
+   For fixed chunks, including `MAP_REVIEW_HOST=native`, always replay it.
+   Use the same agent, resource and offset. Cap the retry at `next_offset - offset`
+   even if capacity grew. Wait for host confirmation before ACK.
+   An adaptive reread returns only previously acknowledged bytes and leaves
+   any pending chunk unchanged.
+   For an agent's `context_request`, call `serve_review_context` with
+[%- else %]
    takes priority over `remaining`. A pending `context_file` is replayed with
    `--delivery file` (same path and proof); a pending byte range is replayed at its
    resource and offset with `--delivery chunk --chunk-bytes` equal to
    `next_offset - offset` (or smaller), even if another resource appears first in
    `remaining`. For an agent's `context_request`, call `serve_review_context` with
+[%- endif %]
    its payload on stdin and
    `--reviewer <original-role> --round-id <round> --session-id <session> --agent-id <bound-agent>`
 [%- if PROVIDER == "claude" %]
    (file delivery is the default here).
 [%- else %]
    `--delivery chunk` for both Codex and native hosts (no file access assumed).
+   Only in Codex (`MAP_REVIEW_HOST=codex`), when the operator has set
+   `MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1`, the shell can capture at least
+   65536 tokens and the host can relay 50 KiB verbatim, add `--adaptive-chunks`.
+   Omit the fixed 8192-byte cap in that case. The runner fits up to 32768
+   source bytes into one 50 KiB JSON line. A smaller `--chunk-bytes` still
+   applies. Otherwise, including unknown capacity, use the fixed sizes below.
 [%- endif %]
    For an early final response, retain no final capture: create the same request
    shape from the status's next `remaining` resource/offset and continue delivery.
@@ -645,8 +666,12 @@ followup_task(target=<same agent_id>, message=<context_response JSON>)
    serve the next `remaining` resource yourself. For a `context_chunk`, only after
    the host accepts the followup, pipe the exact stored chunk JSON. Serving bytes
    alone never advances delivery. Do not ACK failed, truncated or unconfirmed host
+[%- if PROVIDER == "codex" %]
+   submissions. If interrupted, recover from status as in step 1. Continue until
+[%- else %]
    submissions. Crash after acceptance but before ACK: replay the same pending file
    or chunk to the same agent, then ACK. An ACK replay is idempotent. Continue until
+[%- endif %]
    `context_ready`; no `finalization_token` exists before every required resource
    is acknowledged.
 4. The ready result includes a persisted `finalization_token`. Send a NEW request
@@ -661,7 +686,7 @@ followup_task(target=<same agent_id>, message=<context_response JSON>)
    The runner independently fences capture and ledger
    completeness; delivery does not prove source inspection or grant approval.
 
-In chunk mode, use `--chunk-bytes 8192` with a shell-tool output budget of at least 65536 tokens
+[% if PROVIDER == "codex" %]For fixed chunk sizes[% else %]In chunk mode[% endif %], use `--chunk-bytes 8192` with a shell-tool output budget of at least 65536 tokens
 (roughly 50 KiB worst-case JSON escaping); use 1024 for a 10000-token capture
 budget. Never forward truncated tool output. A smaller same-offset retry atomically
 replaces the pending chunk without advancing progress; ACK of the superseded

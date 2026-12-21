@@ -632,6 +632,25 @@ Resume the same round when the snapshot, review instructions and other policy in
 
 **Delivery scaling and protocol (#655-#657).** `denied_access` blocks completeness only for a required file or required resource; other denials are informational (`completeness.informational_denied_access`). Readers that receive sources see an added file's hunks in the `diff` resource as a stub pointing at its `source_*` resource; blind review keeps the full diff. Serving an optional `repo:`/`artifact:`/`base:`/`current:` resource after the finalization token keeps that token valid. A `context_request` may carry the previous `ack`; the runner applies it first. When a final is refused, the error says exactly what to send the reviewer (the `context_ack` JSON, the next `context_request`, or the `context_receipt`). A reviewer's handback must be only the JSON envelope. Snapshot reuse follows the observation and fallback rules below.
 
+### Adaptive Codex delivery
+
+Run `export MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` before starting Codex to opt in.
+With `MAP_REVIEW_HOST=codex`, the parent adds `--adaptive-chunks` to
+`serve_review_context --delivery chunk` only when it can capture at least
+65,536 tokens and relay 50 KiB verbatim to the bound reader. The runner fits
+up to 32 KiB of source into each JSON line. A smaller explicit `--chunk-bytes`
+limit still applies.
+
+If either capacity is unknown or the feature is off, use fixed chunks.
+Use `--chunk-bytes 8192` for a 65,536-token capture budget or
+`--chunk-bytes 1024` for 10,000 tokens. Never forward truncated output.
+After interruption, check `review_context_status` and skip acknowledged bytes.
+With `--adaptive-chunks`, retry the ACK alone only if you kept the original JSON
+and the host confirmed it accepted that exact chunk for the same agent.
+Otherwise, including when using fixed chunks, replay the pending range or a
+smaller one at the same offset to the same agent. Wait for host confirmation
+before acknowledging it.
+
 ### Review snapshot cache
 
 The runner owns `.map/.review-target-cache/` as an optimization, separate from the admitted review ledger, approval state and receipts. Reuse requires matching observations before and after the cache read. Fresh calculation and atomic publication are fenced too, with at most two full calculations per lookup. Missing, unreadable, corrupt or incompatible entries recompute automatically; ordinary install/upgrade needs no ledger edits or cache-directory deletion. A checksum covers the entire cache envelope, including attribution metadata; it detects accidental corruption, not a same-user process resealing modified data.

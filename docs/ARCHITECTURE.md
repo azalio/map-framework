@@ -3514,6 +3514,14 @@ All remaining open issues are enhancements (no bugs as of 2026-07-18). Prioritiz
 
 The active harness launches independent read-only subagents. Codex and Claude use `review-reader`. Other harnesses can supply their own read-only agents. The parent binds each agent to its role, ordering, shard and immutable context. Only an acknowledged delivery followed by a matching finalization token can complete a bound session.
 
+The Codex parent requests `serve_review_context --adaptive-chunks` only with
+`MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` and [sufficient capture and relay capacity](USAGE.md#adaptive-codex-delivery).
+For a bound Codex chunk session the runner caps the source at 32 KiB and fits
+the longest complete UTF-8 prefix within 50 KiB of ASCII-escaped JSON, including
+metadata and the trailing newline. It publishes only the selected range as
+pending. A retry can shrink that range at the same offset. Only a host-confirmed
+ACK for the current range advances the durable offset.
+
 The ledger records the available static profile separately from runtime isolation. Each receipt records `capability_enforcement=unverified`. Neither `shadow` nor `strict` requires runtime attestation for `COMPLETE` or `PROCEED`. Snapshot and policy checks, execution receipts, coverage, finding verification, candidate audit and any required human consent still apply.
 
 A missing `repo:<path>` in the admitted inventory is a recoverable `context_request_rejected` diagnostic, not an access denial. Suggestions are bounded exact resource IDs selected only from that reviewer's eligible admitted paths; no filesystem search or automatic fetch occurs. Diff-only and own-shard restrictions precede discovery and cache reuse, and binding, bundle integrity and delivery freshness checks still gate the response. The diagnostic creates no resource, pending delivery, ACK or coverage receipt; a separately valid embedded ACK remains durable in the session ledger. Codex forwards the rejection without aborting its host or acknowledging a tool result as source delivery.
