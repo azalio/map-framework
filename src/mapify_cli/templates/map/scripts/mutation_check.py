@@ -229,6 +229,13 @@ def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None, 
             shutil.copytree(seed, tree, symlinks=True, copy_function=copy_file)
         except CopyBudgetExpired as exc:
             raise CopyTimeout(str(exc), prior_failure) from exc
+        except shutil.Error as aggregate:
+            # The last copy or directory metadata work can consume the remaining budget.
+            try:
+                remaining(deadline)
+            except TimeoutError as exc:
+                raise CopyTimeout(str(exc), prior_failure or type(aggregate).__name__) from aggregate
+            raise
         if replacement:
             name, changed = replacement
             target = tree / name
