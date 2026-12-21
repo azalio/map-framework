@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In Codex, `map-review` can send larger chunks of context to reviewers, reducing the number of messages for large diffs. To opt in, run `export MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` before starting Codex. If the host’s capacity is unknown or insufficient, MAP keeps using fixed-size chunks. (#846)
+
 ## [5.0.0] - 2026-12-20
 
 ### Removed
