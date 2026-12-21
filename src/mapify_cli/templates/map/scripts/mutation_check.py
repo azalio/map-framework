@@ -197,11 +197,21 @@ def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None, 
         attempt = Path(tmp)
         tree = attempt / "repo"
 
+        # copytree collects OSErrors (including TimeoutError) and keeps walking.
+        class CopyBudgetExpired(Exception):
+            pass
+
         def copy_file(source, dest):
-            remaining(deadline)
+            try:
+                remaining(deadline)
+            except TimeoutError as exc:
+                raise CopyBudgetExpired(str(exc)) from exc
             return shutil.copy2(source, dest)
 
-        shutil.copytree(seed, tree, symlinks=True, copy_function=copy_file)
+        try:
+            shutil.copytree(seed, tree, symlinks=True, copy_function=copy_file)
+        except CopyBudgetExpired as exc:
+            raise TimeoutError(str(exc)) from exc
         if replacement:
             name, changed = replacement
             target = tree / name
