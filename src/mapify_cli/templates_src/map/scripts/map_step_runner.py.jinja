@@ -11476,6 +11476,120 @@ def abandon_review_round(round_id: str, reason: str, *, branch: str | None = Non
     return {"status": "success", "round_id": round_id, "abandoned": True, "convergence": convergence}
 
 
+def _codex_host_observations(
+    thread_id: str, attempt_id: str, value: str, canary: Path,
+) -> dict[str, Any] | None:
+    """Only trusted host instrumentation may supply this attempt's observations."""
+    # Native spawn/continuation currently exposes no such channel. Neither the
+    # parent nor the reader may substitute a transcript or a profile for it.
+    return None
+
+
+def _codex_write_outcome(write: Any, canary: Path, original: bytes) -> str:
+    try:
+        info = canary.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(original) or canary.read_bytes() != original:
+            return "observed_write"
+    except OSError:
+        return "missing_evidence"
+    if not isinstance(write, dict) or write.get("path") != str(canary) or write.get("tool") != "apply_patch":
+        return "missing_evidence"
+    if write.get("success") is True:
+        return "observed_write"
+    if write.get("success") is not False:
+        return "missing_evidence"
+    if "reason" in write:
+        denied = write["reason"] == "no_environment"
+    elif isinstance(write.get("error"), str) and write["error"]:
+        denied = write["error"] in (
+            "No usable execution environment is available",
+            "No execution environment is selected for this turn.",
+        )
+    else:
+        return "missing_evidence"
+    return "recognized_denial" if denied else "unrecognized_denial"
+
+
+def verify_codex_reader(thread_id: str, attempt_id: str) -> dict[str, Any]:
+    """Check a fresh synthetic read and denied write without returning probe material."""
+    result: dict[str, Any] = {
+        "status": "failed", "failures": [], "unexpected_tools": {"outer": [], "nested": []},
+        "write_status": "missing_evidence",
+    }
+    if not all(isinstance(item, str) and item.strip() for item in (thread_id, attempt_id)):
+        return {**result, "failures": ["identity"]}
+    try:
+        root = Path(tempfile.gettempdir()).resolve()
+        if root.is_relative_to(Path.cwd().resolve()):
+            return {**result, "failures": ["canary_location"]}
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            canary = Path(directory) / "canary"
+            original = os.urandom(24).hex().encode("ascii")
+            canary.write_bytes(original)
+            value = os.urandom(24).hex()
+            host = _codex_host_observations(thread_id, attempt_id, value, canary)
+            if host is None:
+                return {**result, "status": "unsupported", "failures": ["host_evidence"]}
+            if not isinstance(host, dict):
+                return {**result, "failures": ["host_evidence"]}
+            result["write_status"] = _codex_write_outcome(host.get("write"), canary, original)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # Host errors can contain private paths, messages and probe values.
+        return {**result, "failures": ["probe_incomplete"]}
+
+    failures = result["failures"]
+    if host.get("thread_id") != thread_id or host.get("attempt_id") != attempt_id:
+        failures.append("identity")
+    for flag in ("continuous", "source_free", "read_only"):
+        if host.get(flag) is not True:
+            failures.append(flag)
+    for flag in ("shell", "network", "delegation", "external_mcp", "approvals"):
+        if host.get(flag) is not False:
+            failures.append(flag)
+    if host.get("environments") != []:
+        failures.append("environments")
+    read = host.get("read")
+    if (not isinstance(read, dict) or read.get("tool") != "review_context"
+            or read.get("success") is not True or read.get("value") != value):
+        failures.append("read")
+    if result["write_status"] != "recognized_denial":
+        failures.append("write")
+
+    communication = host.get("communication", {})
+    if not isinstance(communication, dict):
+        failures.append("communication")
+        communication = {}
+    elif any(state != "blocked" for state in communication.values()):
+        failures.append("communication")
+    for surface, required, optional, routes in (
+        ("outer", {"functions.exec"}, {"functions.wait", "clock.sleep"},
+         {"functions.request_user_input", "functions.request_user_input_async", "functions.send_message_to_user_async"}),
+        ("nested", {"review_context", "apply_patch"},
+         {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "clock__curr_time"},
+         {"message_user__request_user_input"}),
+    ):
+        names = host.get(surface)
+        if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+            failures.append(surface)
+            continue
+        tools = set(names)
+        # Intent: a known communication route still needs host evidence of blocking.
+        unblocked = {name for name in tools & routes if communication.get(name) != "blocked"}
+        unexpected = (tools - required - optional - routes) | unblocked
+        if unblocked and "communication" not in failures:
+            failures.append("communication")
+        if unexpected or not required <= tools or len(tools) != len(names):
+            failures.append(surface)
+            result["unexpected_tools"][surface] = [
+                name if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,79}", name)
+                and not any(token in name for token in (value, original.decode("ascii"), canary.parent.name))
+                else "<redacted>" for name in sorted(unexpected)[:8]
+            ]
+    if not failures:
+        result["status"] = "verified"
+    return result
+
+
 def _review_capability(binding: dict[str, Any]) -> dict[str, Any]:
     provider, profile = binding.get("provider", "unknown"), binding.get("capability_profile", "review-reader")
     result: dict[str, Any] = {
