@@ -705,6 +705,52 @@ def test_go_per_function_bound(
     assert report["truncated"]["by_function_limit"] > 0
 
 
+@pytest.mark.parametrize("expire", [False, True])
+def test_baseline_copy_failure_before_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire: bool
+) -> None:
+    from types import SimpleNamespace
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    for i in range(3):
+        (seed / f"mod{i}.py").touch()
+    attempts = 0
+
+    def fail_copy(source: str, dest: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(13, "access denied", source)
+
+    runtime = map_review_mutation_precheck.mutation_check
+    clock = SimpleNamespace(monotonic=lambda: 10.0 if expire and attempts else 0.0)
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime.shutil, "copy2", fail_copy)
+    group: dict[str, Any] = {"runner": "python", "package": ".", "tests": ["test_mod.py::test_guard"]}
+    stats = {"by_time_budget": 0}
+    (rows,) = map_review_mutation_precheck._execute_group_trials(
+        seed=seed, root=tmp_path, group=group,
+        candidates=[{"path": "mod0.py", "line": 1, "before": ">", "after": ">=", "effect": "boundary"}],
+        go_locations=None, py_exe=None, trial_timeout=5, deadline=10,
+        next_id_fn=lambda: "MUT-001", trunc_stats=stats,
+    )
+    assert group["status"] == "inconclusive"
+    assert rows[0]["outcome"] == "not_run"
+    assert rows[0]["reason"] == group["reason"]
+    assert list(tmp_path.iterdir()) == [seed]
+    if expire:
+        assert attempts == stats["by_time_budget"] == 1
+        assert group["reason"] == (
+            "Round mutation precheck time budget exhausted during baseline"
+            "; earlier copy failure: PermissionError (errno 13)"
+        )
+    else:
+        assert attempts == 3
+        assert stats["by_time_budget"] == 0
+        assert group["reason"].startswith("Baseline execution failed:")
+        assert "access denied" in group["reason"]
+
+
 def test_baseline_copy_stops_at_first_expired_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
