@@ -622,13 +622,17 @@ frozen prompts only know `context_chunk`, and for Codex:
   at most `--chunk-bytes` are relayed through the parent as `context_chunk` JSON.
 
 1. Use `review_context_status` to recover pending work. An existing `pending_chunk`
-   takes priority over `remaining`. Skip ranges already acknowledged. If the
-   host confirmed acceptance of the exact pending chunk by this same agent
-   and you still have its exact JSON, retry `ack_review_context` alone.
-   The saved JSON by itself proves only that the runner issued the chunk.
-   If acceptance is uncertain or the exact JSON is missing, replay the pending
-   range to the same agent and await confirmation before ACK. Use the same
-   resource and offset, capped at `next_offset - offset` even if capacity grew.
+   takes priority over `remaining`. Skip acknowledged ranges during recovery.
+   Only with `--adaptive-chunks` in Codex can you retry `ack_review_context` alone.
+   You must have the exact JSON and confirmation that the host accepted the
+   entire pending chunk for the same agent. The saved JSON by itself proves
+   only that the runner issued the chunk.
+   If acceptance is uncertain or the JSON is missing, replay the pending range.
+   For fixed chunks, including `MAP_REVIEW_HOST=native`, always replay it.
+   Use the same agent, resource and offset. Cap the retry at `next_offset - offset`
+   even if capacity grew. Wait for host confirmation before ACK.
+   An adaptive reread returns only previously acknowledged bytes and leaves
+   any pending chunk unchanged.
    For an agent's `context_request`, call `serve_review_context` with
    its payload on stdin and
    `--reviewer <original-role> --round-id <round> --session-id <session> --agent-id <bound-agent>`

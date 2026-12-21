@@ -45,6 +45,9 @@ def test_recovery_guidance():
     loop = delivery_loop((ROOT / ".agents/skills/map-review/review-reference.md").read_text())
     assert loop.index("review_context_status") < loop.index("pending_chunk") < loop.index("followup_task(")
     assert "same agent" in loop and "truncated" in loop
+    recovery = loop.split("pending_chunk", 1)[1].split("For an agent's context_request", 1)[0]
+    assert re.search(r"Only .{0,60}--adaptive-chunks.{0,80}ack_review_context alone", recovery)
+    assert re.search(r"fixed chunks.{0,80}MAP_REVIEW_HOST=native.{0,50}replay", recovery, re.IGNORECASE)
     assert re.search(r"host.{0,60}accept|confirm.{0,60}followup", loop, re.IGNORECASE)
     assert re.search(r"exact.{0,40}JSON", loop)
     assert re.search(r"(ack_review_context|\bACK\b) (alone|only|itself|without)|only (the )?(ack_review_context|ACK)\b", loop, re.IGNORECASE)

@@ -66,10 +66,30 @@ def test_opt_in_limits_and_pending_recovery(repository, monkeypatch):
     assert recovered["remaining"] == state["remaining"]
     assert recovered["pending_chunk"]["next_offset"] == 1024
     assert "finalization_token" not in recovered
+    assert adaptive(recovered) == smaller
     advanced = acknowledge(state, smaller)
     assert advanced["pending_chunk"] is None
     assert acknowledge(state, smaller) == advanced
     assert adaptive(advanced, 1024)["content"].encode() == raw[1024:1024 + 32768]
+
+
+def test_adaptive_reread_stops_at_acknowledged_prefix(repository, monkeypatch):
+    entry, raw = diff_fixture(repository, "a" * 41000)
+    state = bind(entry)
+    monkeypatch.delenv(FLAG, raising=False)
+    first = serve(state, "diff", offset=0, chunk_bytes=8192)
+    state = acknowledge(state, first)
+    monkeypatch.setenv(FLAG, "1")
+    assert adaptive(state) == first
+
+    state = acknowledge(state, adaptive(state, 8192, chunk_bytes=24576))
+    pending = adaptive(state, 32768)
+    reread = adaptive(state, 8192)
+    assert reread["content"].encode() == raw[8192:32768]
+    assert reread["next_offset"] == 32768 and not reread["eof"]
+    assert acknowledge(state, reread)["pending_chunk"]["next_offset"] == pending["next_offset"]
+    assert adaptive(state, 32768) == pending
+    assert acknowledge(state, pending)["pending_chunk"] is None
 
 
 def test_serialized_budget_on_installed_cli(repository, monkeypatch):

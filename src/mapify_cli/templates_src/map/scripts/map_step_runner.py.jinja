@@ -19090,10 +19090,13 @@ def serve_review_context(
         raw[:offset].decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("Context offset is not a UTF-8 boundary") from exc
+    acknowledged = session["offsets"].get(resource_id, 0) if session is not None else 0
     if adaptive_chunks and not codex_read:
         enabled = (session is not None and row["binding"].get("provider") == "codex"
                    and os.environ.get("MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS") == "1")
         chunk_bytes = min(chunk_bytes, 32768 if enabled else 8192)
+        if enabled and offset < acknowledged:
+            chunk_bytes = min(chunk_bytes, acknowledged - offset)
         # A retry cannot grow, even if the parent's capture capacity increased.
         pending = session.get("pending") if session is not None else None
         if (pending and pending.get("type") != "context_file"
@@ -19129,21 +19132,20 @@ def serve_review_context(
     elif size > REVIEW_PROMPT_MAX_BYTES:
         raise ValueError("Context response exceeds the 512 KiB safety limit")
     if session is not None:
-        prefix = session["offsets"].get(resource_id, 0)
-        if offset != prefix and end > prefix:
+        if offset != acknowledged and end > acknowledged:
             return {"status": "context_request_rejected", "reason": "offset_mismatch",
                     "message": "Request the next unacknowledged byte; delivery cannot skip bytes",
                     "context_id": context_id, "resource_id": resource_id, "session_id": session_id,
-                    "requested_offset": offset, "next_offset": prefix,
+                    "requested_offset": offset, "next_offset": acknowledged,
                     "instruction": "Retry context_request with this resource_id and next_offset as offset."}
         pending = session.get("pending")
         key = _review_chunk_key(result)
-        if end > prefix and pending and pending.get("type") == "context_file":
+        if end > acknowledged and pending and pending.get("type") == "context_file":
             raise ValueError("A pending context file must be acknowledged with its nonce first")
-        if end > prefix and pending and (pending["resource_id"] != resource_id or pending["offset"] != offset
+        if end > acknowledged and pending and (pending["resource_id"] != resource_id or pending["offset"] != offset
                         or key["next_offset"] > pending["next_offset"]):
             raise ValueError("A pending chunk must be acknowledged or retried at the same offset without enlargement")
-        if end > prefix:
+        if end > acknowledged:
             # Intent: serving an optional resource must not burn a token already issued for the required set.
             if resource_id in session["required"]:
                 session.pop("finalization_token", None)

@@ -645,10 +645,11 @@ If either capacity is unknown or the feature is off, use fixed chunks.
 Use `--chunk-bytes 8192` for a 65,536-token capture budget or
 `--chunk-bytes 1024` for 10,000 tokens. Never forward truncated output.
 After interruption, check `review_context_status` and skip acknowledged bytes.
-For a pending chunk, retry the ACK alone only if the host confirmed that
-exact delivery and you retained the original JSON. Otherwise replay the same
-range or a smaller one at the same offset to the same agent, then acknowledge
-only after host confirmation.
+With `--adaptive-chunks`, retry the ACK alone only if you kept the original JSON
+and the host confirmed it accepted that exact chunk for the same agent.
+Otherwise, including when using fixed chunks, replay the pending range or a
+smaller one at the same offset to the same agent. Wait for host confirmation
+before acknowledging it.
 
 ### Review snapshot cache
 
