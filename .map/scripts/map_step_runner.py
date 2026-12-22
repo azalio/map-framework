@@ -12847,6 +12847,13 @@ def _review_evidence(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
+def _review_has_unvalidated_resolution(finding: dict[str, Any]) -> bool:
+    return bool(
+        finding.get("resolution_requested")
+        and finding.get("validation", {}).get("verdict") not in {"confirmed", "refuted"}
+    )
+
+
 def _review_carried_absent_paths(finding: dict[str, Any], allowed: set[str]) -> set[str]:
     carried = {path for path in finding.get("affected_files", []) if isinstance(path, str)}
     for item in finding.get("known_sibling_occurrences", []):
@@ -13266,10 +13273,13 @@ def _retain_review_findings(
         if old:
             finding["id"] = old["id"]
             finding["author_reactions"] = old.get("author_reactions", [])
-            known = _review_known_occurrences(old)
+            unvalidated = _review_has_unvalidated_resolution(old)
+            known = list(old.get("known_sibling_occurrences", [])) if unvalidated else _review_known_occurrences(old)
             if known:
                 finding["known_sibling_occurrences"] = known
-            affected = set(old.get("affected_files", [])) | _review_affected_files(old) | _review_affected_files(finding)
+            affected = (set(old.get("affected_files", []))
+                        | (set() if unvalidated else _review_affected_files(old))
+                        | _review_affected_files(finding))
             if affected:
                 finding["affected_files"] = sorted(affected)
         else:
@@ -13306,8 +13316,7 @@ def _retain_review_findings(
             _reject_review_resolution(rejected, resolution, "Resolution cannot substitute another finding " + " or ".join(mismatched), mismatched)
             continue
         finding.setdefault("identity_key", _review_finding_key(finding))
-        if not (finding.get("resolution_requested")
-                and finding.get("validation", {}).get("verdict") not in {"confirmed", "refuted"}):
+        if not _review_has_unvalidated_resolution(finding):
             known = _review_known_occurrences(finding)
             if known:
                 finding["known_sibling_occurrences"] = known

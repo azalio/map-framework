@@ -894,3 +894,79 @@ def test_failed_resolution_cannot_promote_bogus_path_into_absent_allowlist(evide
         item.get("file_path") != bogus_path
         for item in after_r3.get("known_sibling_occurrences", [])
     )
+
+
+def test_failed_resolution_re_report_cannot_promote_bogus_path(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    bogus_path = "pkg/bogus.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    _git_commit_all("rename validator without fixing defect")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    bogus_absent_cur = {"file_path": bogus_path, "revision": "current", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "return 10 / value"}
+    bogus_resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "failed attempt referencing bogus path",
+        "evidence_refs": [old_absent_cur, new_cur, bogus_absent_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "claimed fixed with bogus path",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path absent on baseline and current",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [old_path, new_path, bogus_path],
+            "method": "checked old, new, and bogus paths",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": old_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [old_absent_cur]},
+                {"file_path": new_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [new_cur]},
+                {"file_path": bogus_path, "symbol": "nope", "disposition": "not_affected", "evidence_refs": [bogus_absent_cur]},
+            ],
+        },
+    }
+    _round(runner, "round-2", [], [bogus_resolution])
+    after_r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r2["validation"]["verdict"] == "insufficient_evidence"
+
+    # Re-report the same finding in round 3 via the reuse branch.
+    re_reported = _new_branch_file_issue(new_path)
+    re_reported["evidence_refs"] = [new_cur]
+    re_reported["reachability"]["evidence_refs"] = [new_cur]
+    re_reported["baseline_attribution"]["evidence_refs"] = [
+        new_cur,
+        {"file_path": new_path, "revision": "baseline", "absent": True},
+    ]
+    _round(runner, "round-3", [re_reported])
+    after_r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r3["id"] == original["id"]
+    assert bogus_path not in after_r3.get("affected_files", [])
+    assert all(
+        item.get("file_path") != bogus_path
+        for item in after_r3.get("known_sibling_occurrences", [])
+    )
+
+    # Round 4 resolution citing bogus_path with absent: true must still be rejected.
+    _round(runner, "round-4", [], [bogus_resolution])
+    after_r4 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r4["validation"]["verdict"] == "insufficient_evidence"
+    assert any(bogus_path in reason for reason in after_r4["validation"]["reasons"]), after_r4["validation"]
