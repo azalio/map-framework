@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_review_changed_scope import lazy_request, read_resource, runner
+from tests.review_context_helpers import bound_reader
+from tests.test_review_changed_scope import (
+    lazy_request,
+    read_resource,
+    runner,
+    serve_lazy,
+)
 from tests.test_review_changed_scope import repo as _base_repo
 
 repo = _base_repo
@@ -73,8 +79,7 @@ def test_vc2_artifact_is_a_lazy_frozen_resource_with_its_own_namespace(repo):
     entry = built["monitor"]
     manifest = json.loads((directory / "review-context-objects" / entry["context_transport"]["context_id"]).read_text())
     assert not any(key.startswith("artifact:") for key in manifest["resources"])
-    served = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, "artifact:blueprint.json")),
-                                         "art", branch="feature", chunk_bytes=runner.REVIEW_CONTEXT_CHUNK_BYTES)
+    served = serve_lazy(entry, "artifact:blueprint.json", "art")
     assert served["status"] == "context_response"
     assert served["content"] == BLUEPRINT[:len(served["content"])]
     assert served["sha256"] == hashlib.sha256(BLUEPRINT.encode()).hexdigest()
@@ -82,19 +87,18 @@ def test_vc2_artifact_is_a_lazy_frozen_resource_with_its_own_namespace(repo):
     row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
     assert row["context_lazy"]["artifact:blueprint.json"]["required"] is False
     assert row["context_lazy"]["artifact:blueprint.json"]["kind"] == "artifact"
-    again = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, "artifact:blueprint.json")),
-                                        "art", branch="feature")
+    again = serve_lazy(entry, "artifact:blueprint.json", "art")
     assert again["sha256"] == served["sha256"]
 
 
 def test_vc2_artifact_never_collides_with_repo_namespace(repo):
     del repo
+    Path("blueprint.json").write_text("{}")
     directory, _ = admit_with_artifacts()
     entry = runner.build_review_prompts(branch="feature", pack_sources=True)["prompts"]["monitor"]
-    Path("blueprint.json").write_text("{}")
     for denied in ("artifact:", "artifact:../first.py", "artifact:first.py", "artifact:missing.md",
                    "artifact:review-bundle.json", "repo:blueprint.json"):
-        result = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, denied)), "art", branch="feature")
+        result = serve_lazy(entry, denied, "art")
         assert result["status"] == "error", denied
     assert directory.is_dir()
 
@@ -104,8 +108,7 @@ def test_vc2_role_reviewers_without_artifact_access_cannot_fetch_them(repo):
     admit_with_artifacts()
     built = runner.build_review_prompts(branch="feature", pack_sources=True)["prompts"]
     for role in ("user_experience", "maintainer"):
-        result = runner.serve_review_context(
-            role, json.dumps(lazy_request(built[role], "artifact:task_plan_feature.md")), "art", branch="feature")
+        result = serve_lazy(built[role], "artifact:task_plan_feature.md", "art", role)
         assert result["status"] == "error", role
 
 
@@ -114,11 +117,12 @@ def test_vc2_tampered_artifact_object_is_rejected_on_the_next_read(repo):
     directory, _ = admit_with_artifacts()
     entry = runner.build_review_prompts(branch="feature", pack_sources=True)["prompts"]["monitor"]
     request = json.dumps(lazy_request(entry, "artifact:task_plan_feature.md"))
-    assert runner.serve_review_context("monitor", request, "art", branch="feature")["status"] == "context_response"
+    reader = bound_reader(runner, entry, "monitor")
+    assert runner.serve_review_context("monitor", request, "art", branch="feature", **reader)["status"] == "context_response"
     row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
     digest = row["context_lazy"]["artifact:task_plan_feature.md"]["sha256"]
     (directory / "review-context-objects" / digest).write_text("tampered")
-    rejected = runner.serve_review_context("monitor", request, "art", branch="feature")
+    rejected = runner.serve_review_context("monitor", request, "art", branch="feature", **reader)
     assert rejected["status"] == "error" and "changed" in str(rejected)
 
 
@@ -126,9 +130,10 @@ def test_vc2_changed_task_input_after_admission_still_rejects_context_delivery(r
     del repo
     directory, _ = admit_with_artifacts()
     entry = runner.build_review_prompts(branch="feature", pack_sources=True)["prompts"]["monitor"]
+    reader = bound_reader(runner, entry, "monitor")
     (directory / "task_plan_feature.md").write_text("Changed after admission\n")
     result = runner.serve_review_context(
-        "monitor", json.dumps(lazy_request(entry, "artifact:task_plan_feature.md")), "art", branch="feature")
+        "monitor", json.dumps(lazy_request(entry, "artifact:task_plan_feature.md")), "art", branch="feature", **reader)
     assert result["status"] == "error"
 
 

@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import re
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -12,13 +13,17 @@ from tests.review_paraphrase_helpers import with_paraphrase
 from tests.test_review_context_delivery import (
     bind,
     cli,
+    deliver_all,
+    delivery_round,
     final_envelope,
-    prepare,
     runner,
+    serve,
 )
+from tests.test_review_context_delivery import prepare as prepare_round
 from tests.test_review_context_delivery import repository as _repository
 
 repository = _repository
+prepare = partial(prepare_round, provider="claude")
 __all__ = ["repository"]
 
 PROOF_LINE = re.compile(r"^proof: (\d+) fragments, each a standalone lowercase hex token of exactly (\d+) characters")
@@ -348,7 +353,88 @@ def test_batch_request_requires_file_delivery(repository):
 
 def test_codex_prompt_keeps_single_resource_requests(repository):
     del repository
-    assert '"*required"' not in prepare()["monitor"]["prompt"]
+    assert '"*required"' not in prepare_round(provider="codex")["monitor"]["prompt"]
+
+
+@pytest.mark.parametrize("operation", [
+    "unbound", "chunk", "auto", "file", "batch", "optional", "lines", "pending", "ack", "embedded",
+])
+def test_all_delivery_paths_require_proof(repository, monkeypatch, operation):
+    """A saved successful bind alone cannot authorize a later handoff or ACK."""
+    entry = prepare_round(provider="codex")["monitor"]
+    state = bind(entry)
+    assert state["isolation"]["status"] == "verified"
+    sid = state["session_id"]
+    request = {"type": "context_request", "context_id": state["context_id"],
+               "resource_id": "source_000000", "offset": 0}
+    options = {} if operation == "unbound" else {"session_id": sid, "agent_id": state["agent_id"]}
+    if operation in {"auto", "file", "batch"}:
+        options["delivery"] = "auto" if operation == "auto" else "file"
+    if operation == "batch":
+        request["resource_id"] = "*required"
+    if operation == "optional":
+        request["resource_id"] = "repo:.gitignore"
+    if operation == "lines":
+        request["resource_id"] = "current:code.py"
+        options.update(codex_read=True, line_range=(1, 1))
+    if operation in {"pending", "ack", "embedded"}:
+        chunk = serve(state, "source_000000", 0)
+        assert "value = 2" in chunk["content"]
+        if operation == "embedded":
+            request.update(resource_id="prompt", ack={**chunk, "type": "context_ack"})
+
+    def perform():
+        if operation == "ack":
+            return acknowledge(state, chunk)
+        return runner.serve_review_context("monitor", json.dumps(request), "delivery-round",
+                                           branch="feature", **options)
+
+    before = delivery_round()["context_sessions"][sid]
+    with monkeypatch.context() as patch:
+        if operation != "unbound":
+            patch.setattr(runner, "_codex_host_observations", lambda *_: None)
+        refused = perform()
+    assert refused["status"] == "error"
+    assert not {"content", "path", "finalization_token", "candidates"} & refused.keys()
+    assert "value = 2" not in json.dumps(refused)
+    assert not any(path.is_file() for path in context_files_dir().rglob("*"))
+    after = delivery_round()["context_sessions"][sid]
+    assert after["offsets"] == before["offsets"] and after["pending"] == before["pending"]
+    assert "finalization_token" not in after
+    if operation in {"unbound", "file", "batch"}:
+        return
+    assert after["isolation"]["status"] != "verified"
+    assert perform()["status"] == "error"  # Restored observations require explicit renewal.
+    renewed = bind(entry)
+    assert renewed["session_id"] == sid and renewed["isolation"]["status"] == "verified"
+    allowed = perform()
+    if operation in {"ack", "embedded"}:
+        assert delivery_round()["context_sessions"][sid]["offsets"]["source_000000"] == chunk["next_offset"]
+    if operation == "ack":
+        assert allowed["status"] == "context_pending"
+    else:
+        assert allowed["status"] == "context_response" and allowed["content"]
+        if operation == "optional":
+            assert ".map/" in allowed["content"]
+        elif operation != "embedded":
+            assert "value = 2" in allowed["content"]
+
+
+@pytest.mark.parametrize("operation", ["status", "guidance"])
+def test_lost_continuity_withholds_finalization_token(repository, monkeypatch, operation):
+    state = deliver_all(bind(prepare_round(provider="codex")["monitor"]))
+    token = state["finalization_token"]
+    assert state["status"] == "context_ready" and token
+    monkeypatch.setattr(runner, "_codex_host_observations", lambda *_: None)
+    if operation == "status":
+        result = runner.review_context_status(state["session_id"], "delivery-round", branch="feature")
+        assert result["status"] != "context_ready"
+    else:
+        output = with_paraphrase({"verdict": "approved", "issues": []})
+        result = runner.capture_review_output("monitor", json.dumps(output), "delivery-round", branch="feature")
+        assert result["status"] == "error"
+    leaked = token in json.dumps(result)
+    assert not leaked
 
 
 def test_file_reader_prompt_asks_for_the_batch_first(repository):
@@ -599,24 +685,21 @@ def test_vc_new_read_capable_round_defaults_to_file_delivery(repository):
 
 def test_vc_codex_round_defaults_to_chunk_delivery(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare_round(provider="codex")["monitor"])
     request = {"type": "context_request", "context_id": state["context_id"],
                "resource_id": state["remaining"][0]["resource_id"], "offset": 0}
-    served = cli("serve_review_context", "--reviewer", "monitor", "--round-id", "delivery-round",
-                 "--session-id", state["session_id"], "--agent-id", state["agent_id"], payload=json.dumps(request))
+    served = runner.serve_review_context("monitor", json.dumps(request), "delivery-round", branch="feature",
+                                         session_id=state["session_id"], agent_id=state["agent_id"], delivery="auto")
     assert served["type"] == "context_chunk", served
 
 
-def test_codex_file_reader_replays_bound_pointer_after_restart(repository, monkeypatch):
-    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1')
+def test_file_reader_replays_bound_pointer_after_restart(repository):
     (repository / 'code.py').write_text(''.join(f'value_{i} = {i}\n' for i in range(1500)))
     entry = prepare()['monitor']
     assert '"resource_id": "*required"' in entry['prompt']
     state = bind(entry)
-    monkeypatch.delenv('MAP_CODEX_REVIEW_FILE_READER')
     rebuilt = runner.build_review_prompts(branch='feature')['prompts']['monitor']
     assert rebuilt['prompt'] == entry['prompt']
-    assert rebuilt['context_transport']['delivery'] == 'file'
     request = json.dumps({'type': 'context_request', 'context_id': state['context_id'],
                           'resource_id': '*required', 'offset': 0})
     args = ('--round-id', 'delivery-round', '--session-id', state['session_id'], '--agent-id', state['agent_id'])
@@ -632,12 +715,18 @@ def test_codex_file_reader_replays_bound_pointer_after_restart(repository, monke
                                         branch='feature')['status'] == 'success'
 
 
-def test_codex_chunk_round_does_not_switch_on_resume(repository, monkeypatch):
+@pytest.mark.parametrize("file_opt_in", [False, True])
+def test_codex_chunk_round_does_not_switch_on_resume(repository, monkeypatch, file_opt_in):
     del repository
-    monkeypatch.delenv('MAP_CODEX_REVIEW_FILE_READER', raising=False)
-    entry = prepare()['monitor']
-    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1')
+    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1' if file_opt_in else '0')
+    entry = prepare_round(provider="codex")['monitor']
+    assert '"*required"' not in entry['prompt']
+    assert entry['context_transport'].get('delivery') != 'file'
+    state = bind(entry)
+    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '0' if file_opt_in else '1')
     assert runner.build_review_prompts(branch='feature')['prompts']['monitor']['prompt'] == entry['prompt']
+    assert serve_file(state, '*required')['status'] == 'error'
+    assert not any(path.is_file() for path in context_files_dir().rglob('*'))
 
 
 def test_vc_round_admitted_before_file_delivery_resumes_with_chunk_by_default(repository):

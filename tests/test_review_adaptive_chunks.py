@@ -8,6 +8,8 @@ import sys
 from typer.testing import CliRunner
 
 from mapify_cli import app
+from tests.review_context_helpers import codex_cli
+from tests.test_codex_review_isolation import observations
 from tests.test_review_changed_scope import read_resource
 from tests.test_review_context_delivery import acknowledge, bind, prepare, runner, serve
 from tests.test_review_context_delivery import repository as _repository
@@ -92,6 +94,37 @@ def test_adaptive_reread_stops_at_acknowledged_prefix(repository, monkeypatch):
     assert acknowledge(state, pending)["pending_chunk"] is None
 
 
+def test_reverified_pending_range(repository, monkeypatch):
+    entry, raw = diff_fixture(repository, "p" * 41000)
+    state = bind(entry)
+    assert state["isolation"]["status"] == "verified"
+    monkeypatch.delenv(FLAG, raising=False)
+    first = adaptive(state)
+    assert first["content"].encode() == raw[:8192]
+    state = acknowledge(state, first)
+    pending = adaptive(state, 8192)
+    assert pending["content"].encode() == raw[8192:16384]
+
+    def interrupted(*args):
+        return {**observations(*args), "continuous": False}
+
+    monkeypatch.setenv(FLAG, "1")
+    with monkeypatch.context() as lost:
+        lost.setattr(runner, "_codex_host_observations", interrupted)
+        refused = serve(state, "diff", offset=8192, chunk_bytes=8192)
+        assert refused["status"] == "error" and "content" not in refused
+    # Restoring host availability alone must not resurrect the revoked attempt.
+    assert acknowledge(state, pending)["status"] == "error"
+    renewed = bind(entry)
+    assert renewed["session_id"] == state["session_id"]
+    assert renewed["isolation"]["status"] == "verified"
+    assert renewed["pending_chunk"]["offset"] == 8192
+    assert adaptive(renewed, 8192) == pending
+    advanced = acknowledge(renewed, pending)
+    assert advanced["pending_chunk"] is None
+    assert adaptive(advanced, 16384)["content"].encode() == raw[16384:]
+
+
 def test_serialized_budget_on_installed_cli(repository, monkeypatch):
     install = repository / ".map" / "installation"
     result = CliRunner().invoke(app, ["init", str(install), "--provider", "codex", "--no-git", "--mcp", "none"])
@@ -99,10 +132,21 @@ def test_serialized_budget_on_installed_cli(repository, monkeypatch):
     entry, raw = diff_fixture(repository, '"\t\x01🌊' * 4800)
     state = bind(entry)
     monkeypatch.setenv(FLAG, "1")
+    script = install / ".map/scripts/map_step_runner.py"
+    command = ["serve_review_context", "--reviewer", "monitor", "--round-id", "delivery-round",
+               "--session-id", state["session_id"], "--agent-id", state["agent_id"],
+               "--delivery", "chunk", "--adaptive-chunks"]
+    refused = subprocess.run(
+        [sys.executable, str(script), *command], check=False, input=request(state).encode(),
+        capture_output=True, timeout=60,
+    )
+    assert refused.returncode == 1, refused.stderr
+    denied = json.loads(refused.stdout)
+    assert denied["status"] == "error" and "content" not in denied
+    state = bind(entry)
+    assert state["pending_chunk"] is None
     response = subprocess.run(
-        [sys.executable, str(install / ".map/scripts/map_step_runner.py"), "serve_review_context",
-         "--reviewer", "monitor", "--round-id", "delivery-round", "--session-id", state["session_id"],
-         "--agent-id", state["agent_id"], "--delivery", "chunk", "--adaptive-chunks"],
+        [*codex_cli(script), *command],
         check=False, input=request(state).encode(), capture_output=True, timeout=60,
     )
     assert response.returncode == 0, response.stderr

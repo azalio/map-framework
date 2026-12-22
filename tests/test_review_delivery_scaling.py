@@ -58,7 +58,7 @@ def source_id_for(manifest, path):
 
 def test_vc1_added_file_hunk_is_a_stub_pointing_at_its_source_resource(added_repository):
     del added_repository
-    entry = prepare()["monitor"]
+    entry = prepare(provider="native")["monitor"]
     diff = fetch_review_resource(runner, entry, "monitor", "diff", branch="feature")
     source_id = source_id_for(manifest_of(entry, "monitor"), "added.py")
     assert "ADDED_LINE_077" not in diff
@@ -70,7 +70,7 @@ def test_vc1_added_file_hunk_is_a_stub_pointing_at_its_source_resource(added_rep
 
 def test_vc2_diff_only_reviewer_keeps_the_full_added_file_diff(added_repository):
     del added_repository
-    prompts = prepare("compare_orderings")
+    prompts = prepare("compare_orderings", provider="native")
     blind = fetch_review_resource(runner, prompts["blind"], "blind", "diff", branch="feature")
     assert "ADDED_LINE_077" in blind
     edge = fetch_review_resource(runner, prompts["edge_case"], "edge_case", "diff", branch="feature")
@@ -79,7 +79,7 @@ def test_vc2_diff_only_reviewer_keeps_the_full_added_file_diff(added_repository)
 
 def test_vc3_diff_resource_no_longer_carries_the_added_file_bytes(added_repository):
     del added_repository
-    entry = prepare()["monitor"]
+    entry = prepare(provider="native")["monitor"]
     diff_bytes = manifest_of(entry, "monitor")["resources"]["diff"]["bytes"]
     assert diff_bytes < sum(len(line) + 1 for line in ADDED_LINES)
 
@@ -104,7 +104,7 @@ def serve_request(state, payload, delivery="file"):
 
 def test_vc5_optional_file_serve_after_token_keeps_the_issued_token_valid(added_repository):
     del added_repository
-    ready = deliver_all_files(bind(prepare()["monitor"]))
+    ready = deliver_all_files(bind(prepare(provider="native")["monitor"]))
     token = ready["finalization_token"]
     served = serve_request(ready, optional_request(ready, "repo:dep.py"))
     assert served["type"] == "context_file", served
@@ -129,7 +129,7 @@ def test_vc6_optional_chunk_serve_after_token_keeps_the_issued_token_valid(added
 
 def test_vc7_unacknowledged_optional_serve_still_refuses_the_final(added_repository):
     del added_repository
-    ready = deliver_all_files(bind(prepare()["monitor"]))
+    ready = deliver_all_files(bind(prepare(provider="native")["monitor"]))
     serve_request(ready, optional_request(ready, "repo:dep.py"))
     result = runner.capture_review_output("monitor", json.dumps(final_envelope(ready)), "delivery-round",
                                           branch="feature")
@@ -138,7 +138,7 @@ def test_vc7_unacknowledged_optional_serve_still_refuses_the_final(added_reposit
 
 def test_vc8_embedded_ack_is_applied_atomically_before_serving(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     first = serve_file(state)
     ack = file_ack(state, first, read_nonce(first))
     next_resource = next(item["resource_id"] for item in state["remaining"] if item["resource_id"] != first["resource_id"]) \
@@ -152,7 +152,7 @@ def test_vc8_embedded_ack_is_applied_atomically_before_serving(repository):
 
 def test_vc9_embedded_ack_before_a_batch_request_delivers_the_rest(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     first = serve_file(state)
     ack = file_ack(state, first, read_nonce(first))
     batch = serve_request(state, optional_request(state, "*required", ack=ack))
@@ -161,7 +161,7 @@ def test_vc9_embedded_ack_before_a_batch_request_delivers_the_rest(repository):
 
 def test_vc10_wrong_embedded_ack_is_rejected_and_serves_nothing(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     first = serve_file(state)
     ack = file_ack(state, first, "0" * 32)
     result = serve_request(state, optional_request(state, "inventory", ack=ack))
@@ -178,7 +178,7 @@ def capture_error(payload):
 
 def test_vc11_refusal_with_a_pending_file_names_the_exact_ack_to_request(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     served = serve_file(state)
     message = capture_error({"verdict": "approved", "issues": []})
     for needle in ('"type": "context_ack"', state["session_id"], served["resource_id"], served["sha256"],
@@ -188,14 +188,14 @@ def test_vc11_refusal_with_a_pending_file_names_the_exact_ack_to_request(reposit
 
 def test_vc12_refusal_with_remaining_resources_names_the_next_request(repository):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     message = capture_error({"verdict": "approved", "issues": [], "context_receipt": None})
     assert state["remaining"][0]["resource_id"] in message and "context_request" in message, message
 
 
 def test_vc13_refusal_after_delivery_gives_the_receipt_to_send_back(repository):
     del repository
-    ready = deliver_all_files(bind(prepare()["monitor"]))
+    ready = deliver_all_files(bind(prepare(provider="native")["monitor"]))
     message = capture_error({"verdict": "approved", "issues": [], "context_receipt": None})
     assert ready["finalization_token"] in message and ready["session_id"] in message
     assert "context_receipt" in message and "ONLY the JSON" in message, message
@@ -203,7 +203,7 @@ def test_vc13_refusal_after_delivery_gives_the_receipt_to_send_back(repository):
 
 def test_vc14_prompts_state_the_order_and_json_only_handback(repository):
     del repository
-    prompt = prepare()["monitor"]["prompt"]
+    prompt = prepare(provider="native")["monitor"]["prompt"]
     assert "ack, then finalization token, then final" in prompt
     assert "handback" in prompt and "ONLY the JSON" in prompt
     for relative in ("src/mapify_cli/templates/agents/review-reader.md",
@@ -220,7 +220,7 @@ def test_vc15_added_executable_and_symlink_keep_their_mode_in_the_diff(added_rep
     Path("link").symlink_to("dep.py")
     subprocess.run(["git", "add", "tool.sh", "link"], check=True)
     subprocess.run(["git", "commit", "-qm", "modes"], check=True)
-    entry = prepare()["monitor"]
+    entry = prepare(provider="native")["monitor"]
     diff = fetch_review_resource(runner, entry, "monitor", "diff", branch="feature")
     assert "new file mode 100755" in diff and "EXEC_BODY_MARKER" not in diff
     assert "new file mode 120000" in diff and "+dep.py" in diff  # symlinks are never stubbed

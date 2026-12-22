@@ -25,7 +25,7 @@ __all__ = ["repository"]
 
 def measure_delivery(root, monkeypatch, *, batch, mode):
     monkeypatch.chdir(root)
-    state = bind(prepare(base_ref="main")["monitor"])
+    state = bind(prepare(base_ref="main", provider="native")["monitor"])
     ledger = json.loads((root / ".map/feature/review-verdict-ledger.json").read_text())
     session = ledger["convergence"]["rounds"][-1]["context_sessions"][state["session_id"]]
     required = sorted(session["required"])

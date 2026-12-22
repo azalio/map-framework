@@ -304,8 +304,8 @@ def _capture_script(capture: str, envelopes: dict[str, dict]) -> str:
     return "\n".join(parts)
 
 
-def _run_block(root: Path, script: str) -> str:
-    proc = ReviewProcessLifecycle(root / ".map").run(["bash", "-c", script], cwd=root)
+def _run_block(root: Path, script: str, *, timeout: float = LOAD_DEADLINE) -> str:
+    proc = ReviewProcessLifecycle(root / ".map").run(["bash", "-c", script], cwd=root, timeout=timeout)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert '"status": "error"' not in proc.stdout + proc.stderr, proc.stdout
     return proc.stdout
@@ -393,10 +393,13 @@ def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> N
         "tests": ["python3", "-c", "print('fixture test check')"],
         "lint": ["python3", "-c", "print('fixture lint check')"],
     })
-    check_timeouts = json.dumps({"tests": LOAD_DEADLINE, "lint": LOAD_DEADLINE})
+    # Admission and the precheck need time in addition to the two serial check deadlines.
+    deadlines = {"tests": LOAD_DEADLINE, "lint": LOAD_DEADLINE}
+    check_timeouts = json.dumps(deadlines)
     _run_block(root, f"export MAP_REVIEW_HOST=codex\nARGUMENTS={shlex.quote(arguments)}\n"
                f"CHECK_SPECS_JSON={shlex.quote(check_specs)}\n"
-               f"CHECK_TIMEOUTS_JSON={shlex.quote(check_timeouts)}\n" + "\n".join(blocks))
+               f"CHECK_TIMEOUTS_JSON={shlex.quote(check_timeouts)}\n" + "\n".join(blocks),
+               timeout=LOAD_DEADLINE + sum(deadlines.values()))
 
 
 def _abandon_incomplete_review(root: Path) -> None:

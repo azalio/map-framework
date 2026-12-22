@@ -104,6 +104,10 @@ def worker(module, operation, provider):
     from tests import test_review_submodule_delivery as helpers
 
     assert helpers.runner is module
+    if provider == "codex":
+        from tests.test_codex_review_isolation import observations
+
+        module._codex_host_observations = observations
     assert Path.home().resolve() == (root.parent / ".review-test-home").resolve()
     assert Path(os.environ["XDG_CONFIG_HOME"]).is_relative_to(Path.home())
     saved = root / ".map/feature/submodule-proof-input.json"
@@ -119,6 +123,8 @@ def worker(module, operation, provider):
             counted.warm()
             before = counted.calls
             for context in contexts:
+                if provider == "codex":
+                    assert context["state"]["isolation"]["status"] == "verified"
                 assert status(module, context["state"])["status"] == "context_pending"
             if operation == "old_pending":
                 first = contexts[0]["state"]

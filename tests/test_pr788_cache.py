@@ -79,7 +79,7 @@ def test_shallow_child_missing_base_still_invalidates_capture(tmp_path, monkeypa
     path = repo.child / "file.txt"
     path.write_text("dirty = 1\n")
     admitted = runner._review_target({})
-    ready = deliver_all(bind(prepare()["monitor"]))
+    ready = deliver_all(bind(prepare(provider="native")["monitor"]))
     ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
     before = ledger.read_bytes()
     path.write_text("dirty = 2\n")
@@ -135,7 +135,7 @@ def test_dirty_child_content_change_invalidates_admission(tmp_path, monkeypatch,
     repo = make_repository(tmp_path, monkeypatch, nested=nested)
     path = repo.child / ("nested/leaf.txt" if nested else "file.txt")
     path.write_text("dirty = 1\n")
-    prompts = prepare()
+    prompts = prepare(provider="native")
     ready = deliver_all(bind(prompts["monitor"]))
     ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
     before = ledger.read_bytes()
@@ -296,7 +296,7 @@ def test_external_symlink_git_config_is_cacheable_and_local_symlink_preserves_di
     assert runner._review_target_observation({}) == {"signature": None, "reason": "submodule_metadata_unsupported"}
     (repo.child / "file.txt").write_text("dirty = 1\n")
     admitted = runner._review_target({})
-    ready = deliver_all(bind(prepare()["monitor"]))
+    ready = deliver_all(bind(prepare(provider="native")["monitor"]))
     ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
     before_ledger = ledger.read_bytes()
     (repo.child / "file.txt").write_text("dirty = 2\n")

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_codex_review_isolation import observations
 from tests.test_review_hot_scope import _capture_roster, _git, runner
 from tests.test_review_hot_scope import hot_scope_repo as _repo
 
@@ -13,7 +14,9 @@ hot_scope_repo = _repo
 @pytest.mark.parametrize("gates", ["strict", "shadow"])
 @pytest.mark.parametrize("mode", ["normal", "adversarial", "compare_orderings"])
 @pytest.mark.usefixtures("hot_scope_repo")
-def test_native_readers_can_approve(provider, gates, mode):
+def test_native_readers_can_approve(provider, gates, mode, monkeypatch):
+    if provider == "codex":
+        monkeypatch.setattr(runner, "_codex_host_observations", observations)
     _git("checkout", "main")
     Path(".map").mkdir(exist_ok=True)
     Path(".map/config.yaml").write_text(f"review:\n  security_gates: {gates}\n")

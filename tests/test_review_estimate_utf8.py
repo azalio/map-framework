@@ -352,7 +352,7 @@ def test_vc8_object_with_a_surrogate_path_stays_literal_for_the_rest(repo):
 
 def test_vc9_a_pending_file_published_before_an_upgrade_is_reused_not_re_rendered(repository, monkeypatch):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     first = serve_file(state)
     nonce = "".join(proof_fragments(first["path"]))
     original = runner._review_context_view
@@ -368,7 +368,7 @@ def test_vc9_a_pending_file_published_before_an_upgrade_is_reused_not_re_rendere
 
 def test_vc9_a_changed_renderer_still_publishes_a_fresh_file_once_nothing_is_pending(repository, monkeypatch):
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     first = serve_file(state)
     nonce = "".join(proof_fragments(first["path"]))
     assert acknowledge(state, file_ack(state, first, nonce))["status"] in {"context_pending", "context_ready"}

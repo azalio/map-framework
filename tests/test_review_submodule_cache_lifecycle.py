@@ -359,7 +359,7 @@ def ledger_path(repo):
 def test_public_delivery_rejects_stale_observation(tmp_path, monkeypatch, operation):
     """A stale cache hit cannot issue bytes, advance ACKs or persist a final capture."""
     repo = make_repository(tmp_path, monkeypatch)
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     chunk = serve(state, chunk_bytes=512)
     if operation == "capture":
         state = deliver_all(acknowledge(state, chunk))
@@ -400,7 +400,7 @@ def test_public_delivery_rejects_stale_observation(tmp_path, monkeypatch, operat
 def test_capture_rechecks_source_after_initial_binding_check(tmp_path, monkeypatch):
     """Valid final payload parsing can overlap a source change before any artifact write."""
     repo = make_repository(tmp_path, monkeypatch)
-    state = deliver_all(bind(prepare()["monitor"]))
+    state = deliver_all(bind(prepare(provider="native")["monitor"]))
     payload = json.dumps(final_envelope(state))
     before = ledger_path(repo).read_bytes()
     old = runner._review_target_compute({})
@@ -426,7 +426,7 @@ def test_capture_rechecks_source_after_initial_binding_check(tmp_path, monkeypat
 
 def test_corrupt_cache_preserves_pending_progress_and_completion_gates(tmp_path, monkeypatch):
     repo = make_repository(tmp_path, monkeypatch)
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     chunk = serve(state, chunk_bytes=512)
     before = ledger_path(repo).read_bytes()
     binding = json.loads(before)["convergence"]["rounds"][-1]["binding"]

@@ -11,18 +11,24 @@ import pytest
 from typer.testing import CliRunner
 
 from mapify_cli import app
-from tests.review_context_helpers import fetch_review_resource
+from tests.review_context_helpers import (
+    bound_reader,
+    codex_cli,
+    fetch_review_resource,
+    install_test_codex_host,
+)
 from tests.test_review_trusted_policy import git, runner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/mapify_cli/templates/map/scripts"))
 import map_review_contract_consumers as contract_mod  # type: ignore[import-not-found]
 
 
-def _init_git_repo(root: Path, files: dict[str, str], *, branch: str = "feature") -> None:
+def _init_git_repo(root: Path, monkeypatch, files: dict[str, str], *, branch: str = "feature") -> None:
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
     (root / ".gitignore").write_text(".map/\n.claude/\n.codex/\n", encoding="utf-8")
+    install_test_codex_host(runner, monkeypatch)
     profile = root / ".claude/agents/review-reader.md"
     profile.parent.mkdir(parents=True, exist_ok=True)
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\n", encoding="utf-8")
@@ -61,17 +67,6 @@ def _admit_bundle_and_prompts(
     return admitted, bundle, built
 
 
-def _serve_repo_resource(entry: dict, reviewer: str, resource_id: str, *, branch: str = "feature") -> dict:
-    transport = entry["context_transport"]
-    request = {
-        "type": "context_request",
-        "context_id": transport["context_id"],
-        "resource_id": resource_id,
-        "offset": 0,
-    }
-    return runner.serve_review_context(reviewer, json.dumps(request), transport["round_id"], branch=branch)
-
-
 def _assert_all_repo_refs_serve(built: dict, roles: list[str], *, branch: str = "feature") -> None:
     for role in roles:
         entry = built["prompts"][role]
@@ -84,9 +79,7 @@ def _assert_all_repo_refs_serve(built: dict, roles: list[str], *, branch: str = 
                     rids.add(cons["resource_id"])
         for rid in sorted(rids):
             assert rid.startswith("repo:")
-            served = _serve_repo_resource(entry, role, rid, branch=branch)
-            assert served["status"] == "context_response", (role, rid, served)
-            payload = json.loads(served["content"])
+            payload = json.loads(fetch_review_resource(runner, entry, role, rid, branch=branch))
             assert payload["path"] == rid.removeprefix("repo:")
 
 
@@ -94,6 +87,7 @@ def test_python_nested_packages_surface_round1_consumers_and_serve_cleanly(tmp_p
     monkeypatch.chdir(tmp_path)
     _init_git_repo(
         tmp_path,
+        monkeypatch,
         {
             "pkg/__init__.py": "",
             "pkg/sub/__init__.py": "",
@@ -166,6 +160,7 @@ def test_go_and_ts_js_1hop_consumers_and_paired_tests(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _init_git_repo(
         tmp_path,
+        monkeypatch,
         {
             "go.mod": "module example.com/service\n\ngo 1.22\n",
             "internal/auth/token.go": "package auth\n\nfunc Issue() string { return \"v1\" }\n",
@@ -207,6 +202,7 @@ def test_contract_delta_json_schema_cli_flags_and_phantom_wire_keys(tmp_path, mo
     monkeypatch.chdir(tmp_path)
     _init_git_repo(
         tmp_path,
+        monkeypatch,
         {
             "schemas/order.schema.json": json.dumps(
                 {
@@ -420,6 +416,7 @@ def test_blind_reviewer_never_receives_consumers_or_repo_access(tmp_path, monkey
     monkeypatch.chdir(tmp_path)
     _init_git_repo(
         tmp_path,
+        monkeypatch,
         {
             "pkg/__init__.py": "",
             "pkg/a.py": 'def build():\n    return {"old_wire_key": 1}\n',
@@ -443,8 +440,11 @@ def test_blind_reviewer_never_receives_consumers_or_repo_access(tmp_path, monkey
     assert "contract_consumers" not in blind_prompt
     assert "candidate_callers" not in blind_prompt
 
+    reader = bound_reader(runner, blind_entry, "blind")
     for forbidden in ("inventory", "repo:pkg/b.py"):
-        denied = _serve_repo_resource(blind_entry, "blind", forbidden)
+        request = {"type": "context_request", "context_id": blind_entry["context_transport"]["context_id"],
+                   "resource_id": forbidden, "offset": 0}
+        denied = runner.serve_review_context("blind", json.dumps(request), "adv-iso", branch="feature", **reader)
         assert denied["status"] == "error", (forbidden, denied)
 
     for role in ("user_experience", "maintainer", "acceptance"):
@@ -461,6 +461,7 @@ def test_sharded_round_scopes_contract_consumers_and_serves_every_repo_ref(tmp_p
     pad = "\n".join(f"LINE_{i:03d} = {i}" for i in range(1200))
     _init_git_repo(
         tmp_path,
+        monkeypatch,
         {
             "pkg_a/__init__.py": "",
             "pkg_a/mod.py": "def fn_a():\n    return 1\n",
@@ -505,7 +506,7 @@ def test_bounding_unknown_base_and_ignored_files_stay_excluded(tmp_path, monkeyp
     files = {"pkg/__init__.py": "", "pkg/core.py": "VAL = 1\n"}
     for i in range(40):
         files[f"callers/c_{i:02d}.py"] = f"from pkg.core import VAL\nV_{i} = VAL\n"
-    _init_git_repo(tmp_path, files)
+    _init_git_repo(tmp_path, monkeypatch, files)
     (tmp_path / "pkg/core.py").write_text("VAL = 2\n")
     # Ignored file importing pkg.core must never enter snapshot-admitted candidate_callers.
     (tmp_path / ".map/local_ignored.py").parent.mkdir(parents=True, exist_ok=True)
@@ -554,8 +555,12 @@ def test_fresh_install_round1_serves_candidate_caller_end_to_end(tmp_path, monke
     (tmp_path / "pkg/a.py").write_text('def make_item():\n    return {"new_name": "x"}\n', encoding="utf-8")
 
     def run_cli(*args: str, stdin_text: str | None = None) -> dict:
+        script = ".map/scripts/map_step_runner.py"
+        command = codex_cli(script) if provider == "codex" and args[0] in {
+            "bind_review_context", "serve_review_context"
+        } else [sys.executable, script]
         proc = subprocess.run(
-            [sys.executable, ".map/scripts/map_step_runner.py", *args],
+            [*command, *args],
             input=stdin_text,
             check=False,
             capture_output=True,
@@ -578,6 +583,12 @@ def test_fresh_install_round1_serves_candidate_caller_end_to_end(tmp_path, monke
 
     predictor = built["prompts"]["predictor"]
     context_id = predictor["context_transport"]["context_id"]
+    binding = []
+    if provider == "codex":
+        state = run_cli("bind_review_context", "--reviewer", "predictor", "--context-id", context_id,
+                        "--agent-id", "predictor-thread", "--round-id", "e2e", "--branch", "feature")
+        assert state["isolation"]["status"] == "verified", state
+        binding = ["--agent-id", state["agent_id"], "--session-id", state["session_id"]]
     served = run_cli(
         "serve_review_context",
         "--reviewer",
@@ -586,6 +597,7 @@ def test_fresh_install_round1_serves_candidate_caller_end_to_end(tmp_path, monke
         "e2e",
         "--branch",
         "feature",
+        *binding,
         stdin_text=json.dumps({"type": "context_request", "context_id": context_id, "resource_id": "repo:pkg/b.py", "offset": 0}),
     )
     assert served["status"] == "context_response", served
