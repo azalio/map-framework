@@ -237,6 +237,20 @@ def test_fallback_to_gitignore_is_reported_on_stderr(
     assert MARKER in (linked / ".gitignore").read_text()
 
 
+def test_unrelated_negation_does_not_duplicate_excludes(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    tracked = tmp_path / ".gitignore"
+    tracked.write_bytes(b"!sample/data/**\n")
+    exclude = tmp_path / ".git/info/exclude"
+    assert merge_update_runtime_gitignore(tmp_path) == 1
+    initial = exclude.read_bytes()
+    assert initial.splitlines().count(b"**/__pycache__/") == 1
+    for _ in range(2):
+        assert merge_update_runtime_gitignore(tmp_path) == 0
+        assert exclude.read_bytes() == initial
+        assert tracked.read_bytes() == b"!sample/data/**\n"
+
+
 def test_generic_pycache_negation_still_forces_gitignore_repair(
     tmp_path: Path,
 ) -> None:
