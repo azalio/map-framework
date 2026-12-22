@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from mapify_cli import app
+from mapify_cli import __version__, app
 from tests.load_tolerance import LOAD_DEADLINE
 from tests.review_paraphrase_helpers import with_paraphrase
 from tests.review_process_lifecycle import ReviewProcessLifecycle
@@ -28,6 +28,29 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BRANCH = "feat/x"
 BRANCH_DIR_NAME = "feat-x"
 REVIEW_FILES = ("SKILL.md", "review-reference.md", "adversarial-reference.md")
+
+
+@pytest.mark.slow
+def test_real_five_reader_collection():
+    """Check a controlled live wheel install after its native adversarial review.
+
+    The operator must independently establish native host provenance before
+    selecting this target. No fixture, model invocation or fallback is used here.
+    """
+    live = os.environ.get("MAP_CODEX_LIVE_PROJECT")
+    if not live:
+        pytest.fail("Set MAP_CODEX_LIVE_PROJECT to the disposable reviewed wheel project")
+    project = Path(live).resolve(strict=True)
+    assert project != REPO_ROOT and (project / ".git").is_dir()
+    version = subprocess.run(["codex", "--version"], cwd=project, check=True,
+                             text=True, capture_output=True, timeout=LOAD_DEADLINE)
+    assert version.stdout.strip() == "codex-cli 0.177.4"
+    from tests.codex_review_acceptance import verify_collection
+
+    summary = verify_collection(project)
+    assert summary["reviewer_count"] == 5 and summary["completeness"] == "COMPLETE"
+    assert summary["map_version"] == __version__ and summary["codex_version"] == "0.177.4"
+    assert summary["computed_verdict"] in {"PROCEED", "REVISE", "BLOCK"}
 
 
 def test_concurrent_review_admission_counts_once_and_fences_stale_capture(tmp_path):
@@ -307,6 +330,94 @@ def _validate_envelope(root: Path, role: str, envelope: dict) -> None:
     )
     checked = json.loads(result.stdout)
     assert checked["status"] == "ok" and checked["truncated"] is False and checked["agent_kind"] == kind, checked
+
+
+@pytest.mark.parametrize("finding", [False, True])
+def test_release_evidence_requirements(project, monkeypatch, finding):
+    """Simulated host controls exercise the checker and cannot prove a live review."""
+    from tests import test_review_hot_scope as scope
+    from tests.test_codex_review_isolation import observations
+
+    monkeypatch.chdir(project)
+    with (project / ".gitignore").open("a") as ignore:
+        ignore.write(f"\n/.map/{BRANCH_DIR_NAME}/\n/.map/.review-target-cache/\n")
+    _git(project, "add", ".gitignore")
+    _git(project, "commit", "-m", "ignore review runtime files")
+    _git(project, "branch", "-f", "main", "HEAD")
+    source = project / "writer.py"
+    source.write_text("def write():\n    return False\n")
+    _git(project, "add", "writer.py")
+    _git(project, "commit", "-m", "change")
+    script = project / ".map/scripts/map_step_runner.py"
+    spec = importlib.util.spec_from_file_location("installed_release_runner", script)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    monkeypatch.setattr(scope, "runner", runner)
+    monkeypatch.setattr(runner, "_codex_host_observations",
+                        lambda *args: {**observations(*args), "codex_version": "0.177.4"})
+    capture = runner.capture_review_output
+
+    def checked_capture(role, payload, *args, **kwargs):
+        if role != "adversarial":
+            _validate_envelope(project, role, json.loads(payload))
+        return capture(role, payload, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "capture_review_output", checked_capture)
+    admission = runner.begin_review_run(arguments="--adversarial", provider="codex", round_id="release")
+    assert admission["status"] == "success" and len(admission["scheduled_reviewers"]) == 5
+    assert runner.create_review_bundle()["status"] == "success"
+    prompts = runner.build_adversarial_review_prompts()["prompts"]
+    blind = _role_clear("blind")
+    if finding:
+        blind.update(all_clear=False, findings=[{
+            "severity": "CRITICAL", "category": "correctness", "file_path": "writer.py",
+            "line_range": "1-2", "symbol": "write", "failure_mode": "No write occurs",
+            "evidence": "writer.py:2 returns False",
+        }])
+    scope._capture_roster(admission, prompts, "release", branch=BRANCH_DIR_NAME, adversarial_payloads={"blind": blind})
+    result = runner.write_review_verdict_ledger(current_run=True)
+    assert result["completeness"]["status"] == "COMPLETE", result
+    assert admission["required_files"] == ["writer.py"]
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=project)
+    path = project / ".map" / BRANCH_DIR_NAME / "review-verdict-ledger.json"
+    original = path.read_bytes()
+    verdict = json.loads(original)["findings_verdict"]
+    assert verdict in ({"BLOCK", "REVISE"} if finding else {"PROCEED"})
+    assert importlib.util.find_spec("tests.codex_review_acceptance"), "Missing release evidence checker"
+    from tests.codex_review_acceptance import verify_collection
+
+    assert verify_collection(project) == {
+        "reviewer_count": 5, "computed_verdict": verdict, "completeness": "COMPLETE",
+        "map_version": __version__, "codex_version": "0.177.4",
+    }
+    if finding:
+        return
+    for defect in ("missing", "duplicate", "incomplete", "unverified", "version", "report", "verdict"):
+        ledger = json.loads(original)
+        row = ledger["convergence"]["rounds"][-1]
+        one, two, *_ = row["context_sessions"].values()
+        if defect == "missing":
+            del one["isolation"]
+        elif defect == "duplicate":
+            two["agent_id"] = one["agent_id"]
+        elif defect == "incomplete":
+            ledger["completeness"]["status"] = "INCOMPLETE"
+        elif defect == "unverified":
+            row["receipts"]["default:blind"]["capability_enforcement"] = "unverified"
+        elif defect == "version":
+            one["isolation"]["codex_version"] = "0.177.3"
+        elif defect == "report":
+            del row["receipts"]["default:blind"]
+        else:
+            ledger["computed_verdict"] = "BLOCK"
+        path.write_text(json.dumps(ledger))
+        with pytest.raises(ValueError):
+            verify_collection(project)
+    path.write_bytes(original)
+    source.write_text("def write():\n    return True\n")
+    with pytest.raises(ValueError):
+        verify_collection(project)
 
 
 def _capture_script(root: Path, capture: str, envelopes: dict[str, dict]) -> str:
