@@ -116,10 +116,14 @@ def test_rendered_tip_movement_guidance_defers_to_runner(provider_dir):
         if re.search(r"\b(?:abandon|resum|restart)", sentence, re.IGNORECASE)
     ]
     assert directives == [
-        "If the target tip moves, resume the same round only if the runner verifies "
-        "that the review inputs and effective policy are equivalent.",
-        "If it rejects the admission or cannot verify equivalence, "
-        "abandon the round and request fresh admission.",
+        (
+            "If the target tip moves, resume the same round only if the runner verifies "
+            "that the review inputs and effective policy are equivalent."
+        ),
+        (
+            "If it rejects the admission or cannot verify equivalence, "
+            "abandon the round and request fresh admission."
+        ),
     ]
 
 
