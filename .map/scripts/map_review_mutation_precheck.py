@@ -266,6 +266,35 @@ def _go_available(env: dict[str, str]) -> tuple[bool, str | None]:
     return True, None
 
 
+def _non_passed_items_detail(run: dict[str, Any], limit: int = 240) -> str:
+    items = run.get("items")
+    if not isinstance(items, dict) or not items:
+        return ""
+    entries = [
+        f"{node}: {state}"
+        for node, state in sorted(items.items(), key=lambda kv: str(kv[0]))
+        if state != "passed"
+    ]
+    if not entries:
+        return ""
+    joined = ", ".join(entries)
+    if len(joined) <= limit:
+        return joined
+    kept: list[str] = []
+    for idx, entry in enumerate(entries):
+        remaining = len(entries) - idx - 1
+        suffix = f" (+{remaining} more)" if remaining else ""
+        candidate = ", ".join([*kept, entry]) + suffix
+        if len(candidate) <= limit:
+            kept.append(entry)
+        else:
+            break
+    if kept:
+        remaining = len(entries) - len(kept)
+        return ", ".join(kept) + (f" (+{remaining} more)" if remaining else "")
+    return entries[0][:limit]
+
+
 def _short_diagnostic(run: dict[str, Any], default: str) -> str:
     if isinstance(run.get("message"), str) and run["message"].strip():
         return run["message"].strip()[:240]
@@ -277,12 +306,20 @@ def _short_diagnostic(run: dict[str, Any], default: str) -> str:
                 detail = ": ".join(str(part) for part in first if part)
                 if detail:
                     return detail[:240]
+    if run.get("execution") == "success" and run.get("exit_code") == 0:
+        item_detail = _non_passed_items_detail(run)
+        if item_detail:
+            return item_detail
     for key in ("stderr", "stdout"):
         val = run.get(key)
         if isinstance(val, str) and val.strip():
             lines = [ln.strip() for ln in val.strip().splitlines() if ln.strip()]
             if lines:
                 return lines[-1][:240]
+    if run.get("execution") == "success":
+        item_detail = _non_passed_items_detail(run)
+        if item_detail:
+            return item_detail
     return default
 
 

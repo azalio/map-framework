@@ -997,3 +997,164 @@ def test_idempotent_reuse_tamper_detection_and_blind_denial(
         current_run=True, round_id="adv-round", branch="feature"
     )
     assert tampered_ledger["mutation_precheck"]["status"] == "inconclusive"
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_skipped_baseline_reports_test_name_and_skipped_status(tmp_path: Path) -> None:
+    from time import monotonic
+
+    seed = tmp_path.resolve() / "seed"
+    pkg = seed / "p"
+    pkg.mkdir(parents=True)
+    (pkg / "go.mod").write_text("module example.org/p\n\ngo 1.22\n")
+    (pkg / "p.go").write_text("package p\nfunc ok(i int) bool { return i > 0 }\n")
+    (pkg / "p_test.go").write_text(
+        "package p\n"
+        'import "testing"\n'
+        'func TestOK(t *testing.T) { if !ok(1) { t.Fatal("expected true") } }\n'
+        'func TestSkip(t *testing.T) { t.Skip("optional") }\n'
+    )
+    tests = ["p/p_test.go::TestOK", "p/p_test.go::TestSkip"]
+    locations = {test: {} for test in tests}
+    group: dict[str, Any] = {"runner": "go", "package": "p", "tests": tests}
+    cases = [{
+        "path": "p/p.go",
+        "line": 2,
+        "before": "func ok(i int) bool { return i > 0 }",
+        "after": "func ok(i int) bool { return i >= 0 }",
+        "effect": "include zero",
+    }]
+    (rows,) = map_review_mutation_precheck._execute_group_trials(
+        seed=seed,
+        root=seed,
+        group=group,
+        candidates=cases,
+        go_locations=locations,
+        py_exe=None,
+        trial_timeout=60,
+        deadline=monotonic() + 90,
+        next_id_fn=lambda: "MUT-001",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert group["status"] == "inconclusive"
+    assert rows[0]["outcome"] == "not_run"
+    assert group["reason"] == "Baseline tests did not pass cleanly: p/p_test.go::TestSkip: skipped"
+    assert rows[0]["reason"] == group["reason"]
+    assert "failed or timed out" not in group["reason"]
+
+
+@pytest.mark.skipif(not GO_AVAILABLE, reason="Go toolchain unavailable")
+def test_go_skipped_mutant_trial_reports_test_name_and_skipped_status(tmp_path: Path) -> None:
+    from time import monotonic
+
+    seed = tmp_path.resolve() / "seed"
+    pkg = seed / "p"
+    pkg.mkdir(parents=True)
+    (pkg / "go.mod").write_text("module example.org/p\n\ngo 1.22\n")
+    (pkg / "p.go").write_text("package p\nfunc ok(i int) bool { return i > 0 }\n")
+    (pkg / "p_test.go").write_text(
+        "package p\n"
+        'import "testing"\n'
+        'func TestGuard(t *testing.T) { if ok(0) { t.Skip("skipped on mutant") } }\n'
+    )
+    tests = ["p/p_test.go::TestGuard"]
+    locations = {test: {} for test in tests}
+    group: dict[str, Any] = {"runner": "go", "package": "p", "tests": tests}
+    cases = [{
+        "path": "p/p.go",
+        "line": 2,
+        "before": "func ok(i int) bool { return i > 0 }",
+        "after": "func ok(i int) bool { return i >= 0 }",
+        "effect": "include zero",
+    }]
+    (rows,) = map_review_mutation_precheck._execute_group_trials(
+        seed=seed,
+        root=seed,
+        group=group,
+        candidates=cases,
+        go_locations=locations,
+        py_exe=None,
+        trial_timeout=60,
+        deadline=monotonic() + 90,
+        next_id_fn=lambda: "MUT-001",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert rows[0]["outcome"] == "inconclusive"
+    assert rows[0]["reason"] == "p/p_test.go::TestGuard: skipped"
+
+
+def test_short_diagnostic_item_status_precedence_and_truncation() -> None:
+    diag = map_review_mutation_precheck._short_diagnostic
+
+    # Exit 0 success prefers non-passed items (sorted) over raw stdout.
+    run_ok_skip = {
+        "execution": "success",
+        "exit_code": 0,
+        "items": {
+            "p/b_test.go::TestB": "skipped",
+            "p/a_test.go::TestA": "skipped",
+            "p/c_test.go::TestC": "passed",
+        },
+        "stdout": '{"Action":"pass"}\n',
+    }
+    assert diag(run_ok_skip, "default") == "p/a_test.go::TestA: skipped, p/b_test.go::TestB: skipped"
+
+    # Many long skipped test names truncate cleanly at <= 240 chars with (+N more).
+    many = {f"pkg/sub/test_module_{i:02d}_long_name_test.go::TestSkip{i:02d}": "skipped" for i in range(12)}
+    truncated = diag({"execution": "success", "exit_code": 0, "items": many}, "default")
+    assert len(truncated) <= 240
+    assert re.search(r"\(\+\d+ more\)$", truncated)
+    assert "TestSkip00: skipped" in truncated
+
+    # Timeout without message/stderr keeps default instead of items.
+    assert diag(
+        {"execution": "timeout", "exit_code": None, "items": {"p/t_test.go::TestX": "skipped"}},
+        "default",
+    ) == "default"
+
+    # Non-zero exit prefers stderr when present, otherwise falls back to non-passed items.
+    assert diag(
+        {
+            "execution": "success",
+            "exit_code": 1,
+            "items": {"p/t_test.go::TestX": "failed"},
+            "stderr": "first line\nboom detail\n",
+        },
+        "default",
+    ) == "boom detail"
+    assert diag(
+        {"execution": "success", "exit_code": 1, "items": {"p/t_test.go::TestX": "failed"}},
+        "default",
+    ) == "p/t_test.go::TestX: failed"
+
+    # message, problems, and assertions still win over items.
+    assert diag(
+        {
+            "execution": "success",
+            "exit_code": 0,
+            "message": "explicit message",
+            "problems": [["p/t_test.go::TestX", "selection", "incomplete"]],
+            "assertions": [["p/t_test.go::TestX", 10, "assertion failed"]],
+            "items": {"p/t_test.go::TestX": "skipped"},
+        },
+        "default",
+    ) == "explicit message"
+    assert diag(
+        {
+            "execution": "success",
+            "exit_code": 0,
+            "problems": [["p/t_test.go::TestX", "selection", "incomplete"]],
+            "assertions": [["p/t_test.go::TestX", 10, "assertion failed"]],
+            "items": {"p/t_test.go::TestX": "skipped"},
+        },
+        "default",
+    ) == "p/t_test.go::TestX: selection: incomplete"
+    assert diag(
+        {
+            "execution": "success",
+            "exit_code": 0,
+            "assertions": [["p/t_test.go::TestX", 10, "assertion failed"]],
+            "items": {"p/t_test.go::TestX": "skipped"},
+        },
+        "default",
+    ) == "p/t_test.go::TestX: 10: assertion failed"
