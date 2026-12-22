@@ -351,6 +351,9 @@ def _execute_group_trials(
             "outcome": "not_run",
         }
 
+    def timeout_detail(exc: TimeoutError) -> str:
+        return exc.detail if isinstance(exc, mutation_check.CopyTimeout) else ""
+
     def abort_tail(
         tail: list[dict[str, Any]],
         reason: str,
@@ -376,10 +379,10 @@ def _execute_group_trials(
     try:
         mutation_check.remaining(deadline)
         baseline = run_trial()
-    except TimeoutError:
+    except TimeoutError as exc:
         yield abort_tail(
             candidates,
-            "Round mutation precheck time budget exhausted during baseline",
+            "Round mutation precheck time budget exhausted during baseline" + timeout_detail(exc),
         )
         return
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -442,10 +445,10 @@ def _execute_group_trials(
         try:
             mutation_check.remaining(deadline)
             first = run_trial((name, changed))
-        except TimeoutError:
+        except TimeoutError as exc:
             yield abort_tail(
                 tail,
-                "Round mutation precheck time budget exhausted",
+                "Round mutation precheck time budget exhausted" + timeout_detail(exc),
                 current=entry,
             )
             return
@@ -473,10 +476,10 @@ def _execute_group_trials(
                 clean = run_trial()
                 mutation_check.remaining(deadline)
                 again = run_trial((name, changed))
-            except TimeoutError:
+            except TimeoutError as exc:
                 yield abort_tail(
                     tail,
-                    "Round mutation precheck time budget exhausted during confirmation",
+                    "Round mutation precheck time budget exhausted during confirmation" + timeout_detail(exc),
                     current=entry,
                 )
                 return

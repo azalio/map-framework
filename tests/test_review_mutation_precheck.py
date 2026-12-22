@@ -705,6 +705,96 @@ def test_go_per_function_bound(
     assert report["truncated"]["by_function_limit"] > 0
 
 
+@pytest.mark.parametrize("expire_after", [None, 1, 3])
+def test_baseline_copy_failure_before_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire_after: int | None
+) -> None:
+    from types import SimpleNamespace
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    for i in range(3):
+        (seed / f"mod{i}.py").touch()
+    attempts = 0
+
+    def fail_copy(source: str, dest: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(13, "access denied", source)
+
+    runtime = map_review_mutation_precheck.mutation_check
+    # After the final file only copytree's aggregate error can reveal expiry.
+    clock = SimpleNamespace(monotonic=lambda: 10.0 if attempts == expire_after else 0.0)
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime.shutil, "copy2", fail_copy)
+    group: dict[str, Any] = {"runner": "python", "package": ".", "tests": ["test_mod.py::test_guard"]}
+    stats = {"by_time_budget": 0}
+    (rows,) = map_review_mutation_precheck._execute_group_trials(
+        seed=seed, root=tmp_path, group=group,
+        candidates=[{"path": "mod0.py", "line": 1, "before": ">", "after": ">=", "effect": "boundary"}],
+        go_locations=None, py_exe=None, trial_timeout=5, deadline=10,
+        next_id_fn=lambda: "MUT-001", trunc_stats=stats,
+    )
+    assert group["status"] == "inconclusive"
+    assert rows[0]["outcome"] == "not_run"
+    assert rows[0]["reason"] == group["reason"]
+    assert list(tmp_path.iterdir()) == [seed]
+    if expire_after is not None:
+        assert attempts == expire_after
+        assert stats["by_time_budget"] == 1
+        assert group["reason"] == (
+            "Round mutation precheck time budget exhausted during baseline"
+            "; earlier copy failure: PermissionError (errno 13)"
+        )
+    else:
+        assert attempts == 3
+        assert stats["by_time_budget"] == 0
+        assert group["reason"].startswith("Baseline execution failed:")
+        assert "access denied" in group["reason"]
+
+
+def test_baseline_copy_stops_at_first_expired_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    seed = tmp_path / "seed"
+    nested = seed / "pkg"
+    nested.mkdir(parents=True)
+    for i in range(6):
+        (nested / f"mod{i}.py").touch()
+    expired_checks = 0
+
+    def monotonic() -> float:
+        nonlocal expired_checks
+        if any(tmp_path.glob("*/repo/pkg/*.py")):
+            expired_checks += 1
+            return 10.0
+        return 0.0
+
+    precheck = map_review_mutation_precheck
+    monkeypatch.setattr(precheck.mutation_check, "time", SimpleNamespace(monotonic=monotonic))
+    group: dict[str, Any] = {"runner": "python", "package": ".", "tests": ["test_mod.py::test_guard"]}
+    stats = {"by_time_budget": 0}
+    trials = precheck._execute_group_trials(
+        seed=seed, root=tmp_path, group=group,
+        candidates=[
+            {"path": "pkg/mod0.py", "line": line, "before": ">", "after": ">=", "effect": "boundary"}
+            for line in (1, 2)
+        ],
+        go_locations=None, py_exe=None, trial_timeout=5, deadline=10,
+        next_id_fn=iter(("MUT-001", "MUT-002")).__next__, trunc_stats=stats,
+    )
+    (rows,) = trials
+    assert stats["by_time_budget"] == 1
+    assert expired_checks == 1
+    assert group["status"] == "inconclusive"
+    assert group["reason"] == "Round mutation precheck time budget exhausted during baseline"
+    assert [row["outcome"] for row in rows] == ["not_run", "not_run"]
+    assert all(row["reason"] == group["reason"] for row in rows)
+    assert list(tmp_path.iterdir()) == [seed]
+
+
 @pytest.mark.skipif(not PYTEST_AVAILABLE, reason="pytest executable unavailable")
 def test_round_time_budget_and_trial_timeout_are_inconclusive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

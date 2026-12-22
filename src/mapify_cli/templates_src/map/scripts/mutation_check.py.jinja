@@ -34,6 +34,12 @@ HERE = Path(__file__).resolve().parent
 PROBE = HERE / "mutation_pytest_probe.py"
 
 
+class CopyTimeout(TimeoutError):
+    def __init__(self, message, prior_failure):
+        self.detail = f"; earlier copy failure: {prior_failure}" if prior_failure else ""
+        super().__init__(message + self.detail)
+
+
 def remaining(deadline):
     seconds = deadline - time.monotonic()
     if seconds <= 0:
@@ -197,11 +203,39 @@ def trial(seed, root, tests, go_locations, timeout, deadline, replacement=None, 
         attempt = Path(tmp)
         tree = attempt / "repo"
 
-        def copy_file(source, dest):
-            remaining(deadline)
-            return shutil.copy2(source, dest)
+        # copytree collects OSErrors (including TimeoutError) and keeps walking.
+        class CopyBudgetExpired(Exception):
+            pass
 
-        shutil.copytree(seed, tree, symlinks=True, copy_function=copy_file)
+        prior_failure = None
+
+        def copy_file(source, dest):
+            nonlocal prior_failure
+            try:
+                remaining(deadline)
+            except TimeoutError as exc:
+                raise CopyBudgetExpired(str(exc)) from exc
+            try:
+                return shutil.copy2(source, dest)
+            except OSError as exc:
+                # Cancellation discards copytree's aggregate. Keep one path-free diagnostic.
+                if prior_failure is None:
+                    prior_failure = type(exc).__name__
+                    if exc.errno is not None:
+                        prior_failure += f" (errno {exc.errno})"
+                raise
+
+        try:
+            shutil.copytree(seed, tree, symlinks=True, copy_function=copy_file)
+        except CopyBudgetExpired as exc:
+            raise CopyTimeout(str(exc), prior_failure) from exc
+        except shutil.Error as aggregate:
+            # The last copy or directory metadata work can consume the remaining budget.
+            try:
+                remaining(deadline)
+            except TimeoutError as exc:
+                raise CopyTimeout(str(exc), prior_failure or type(aggregate).__name__) from aggregate
+            raise
         if replacement:
             name, changed = replacement
             target = tree / name
