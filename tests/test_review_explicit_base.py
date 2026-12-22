@@ -105,6 +105,28 @@ def artifacts() -> dict[str, bytes]:
             if p.is_file() and not p.name.endswith(".lock")}
 
 
+@pytest.mark.parametrize("provider_dir", ["", "codex"])
+def test_rendered_tip_movement_guidance_defers_to_runner(provider_dir):
+    skill = ROOT / "src/mapify_cli/templates" / provider_dir / "skills/map-review/SKILL.md"
+    step = skill.read_text().split("### Step A.1:", 1)[1].split("### Step A.1b:", 1)[0]
+    step = " ".join(step.split())
+    # Check every round directive, not just the presence of the two required rules.
+    directives = [
+        sentence for sentence in re.split(r"(?<=[.!?])\s+", step)
+        if re.search(r"\b(?:abandon|resum|restart)", sentence, re.IGNORECASE)
+    ]
+    assert directives == [
+        (
+            "If the target tip moves, resume the same round only if the runner verifies "
+            "that the review inputs and effective policy are equivalent."
+        ),
+        (
+            "If it rejects the admission or cannot verify equivalence, "
+            "abandon the round and request fresh admission."
+        ),
+    ]
+
+
 def test_default_control_retains_parent_diff_and_main_policy(stack):
     admission = admit()
     assert admission["target"]["base"] == stack["main"]
