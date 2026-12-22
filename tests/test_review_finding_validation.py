@@ -157,6 +157,33 @@ def _resolution(finding_id, issue=None):
                     "symbol": "divide", "disposition": "fixed", "evidence_refs": issue["evidence_refs"]}]}}
 
 
+def test_reachable_resolution_explains_why_finding_stays_confirmed(evidence_review):
+    runner = cast(Any, map_step_runner)
+    _round(runner, "found", [_issue()])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["reasons"] == []
+    resolution = _resolution(original["id"])
+    resolution["reachability"]["status"] = "reachable"
+    _round(runner, "still-reachable", [], [resolution])
+    ledger = json.loads(evidence_review.read_text())
+    row = ledger["findings_registry"][0]
+    assert row["validation"]["verdict"] == "confirmed"
+    assert row["status"] != "tombstoned"
+    assert ledger["computed_verdict"] == "BLOCK"
+    assert any("failure_scenario" in reason and "reachable" in reason for reason in row["validation"]["reasons"])
+
+
+def test_resolution_prompts_explain_defect_and_prior_test_scope():
+    runner = cast(Any, map_step_runner)
+    row = {"id": "RVF-001", "source_agent": "monitor", "affected_files": ["a.go", "a_test.go"]}
+    request = runner._review_resolution_request("", {"unresolved_findings": [row]}, "monitor")
+    for prompt in (runner.REVIEW_EVIDENCE_CONTRACT, request):
+        assert "reachability.status" in prompt and "original failure_scenario" in prompt
+        assert 'requires "unreachable"' in prompt
+    assert "test files cited only as evidence" in request and "a_test.go" in request
+    assert "searched_scope and occurrences" in request
+
+
 def test_fresh_free_text_resolution_cannot_reuse_prior_structured_closure(evidence_review):
     runner = cast(Any, map_step_runner)
     _round(runner, "found", [_issue()])
