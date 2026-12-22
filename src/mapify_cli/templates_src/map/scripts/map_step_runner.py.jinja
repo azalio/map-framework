@@ -12822,20 +12822,37 @@ def _review_evidence(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _review_refs_checked(refs: Any, target: dict[str, Any], revisions: set[str]) -> bool:
+def _review_carried_absent_paths(finding: dict[str, Any], allowed: set[str]) -> set[str]:
+    carried = {path for path in finding.get("affected_files", []) if isinstance(path, str)}
+    for item in finding.get("known_sibling_occurrences", []):
+        if isinstance(item, dict) and isinstance(item.get("file_path"), str):
+            carried.add(item["file_path"])
+    return carried - allowed
+
+
+def _review_refs_checked(
+    refs: Any,
+    target: dict[str, Any],
+    revisions: set[str],
+    *,
+    absent_paths: set[str] | frozenset[str] = frozenset(),
+) -> bool:
     if not isinstance(refs, list) or not refs:
         return False
+    allowed = set(target.get("context_files", target.get("required_files", [])))
     seen = set()
     try:
         for ref in refs:
             if not isinstance(ref, dict):
                 return False
             name, revision, quote = ref.get("file_path"), ref.get("revision"), ref.get("quote")
-            if (not isinstance(name, str) or name not in target.get("context_files", target.get("required_files", []))
-                    or revision not in {"current", "baseline"}):
+            if not isinstance(name, str) or not name or revision not in {"current", "baseline"}:
+                return False
+            if name not in allowed and not (name in absent_paths and ref.get("absent") is True):
                 return False
             path = Path(name)
-            if path.is_symlink() or not path.resolve().is_relative_to(Path.cwd().resolve()):
+            if (path.is_absolute() or ".." in path.parts
+                    or path.is_symlink() or not path.resolve().is_relative_to(Path.cwd().resolve())):
                 return False
             if ref.get("absent") is True:
                 # Intent: an empty successful tree query proves absence; a Git failure never does.
@@ -12870,11 +12887,12 @@ def _review_sibling_search_error(search: Any, target: dict[str, Any], finding: d
     if not isinstance(search, dict):
         return "sibling_search must be an object"
     scope, occurrences = search.get("searched_scope"), search.get("occurrences")
-    allowed = target.get("context_files", target.get("required_files", []))
+    allowed = set(target.get("context_files", target.get("required_files", [])))
+    absent_carried = _review_carried_absent_paths(finding, allowed)
     if not isinstance(scope, list) or not 1 <= len(scope) <= 100:
         return "sibling_search.searched_scope must list 1 to 100 admitted paths"
     for path in scope:
-        if not isinstance(path, str) or path not in allowed:
+        if not isinstance(path, str) or (path not in allowed and path not in absent_carried):
             return f"sibling_search.searched_scope contains an unadmitted path: {path!r}"
     if not isinstance(search.get("method"), str) or not search["method"].strip():
         return "sibling_search.method must be a nonempty string"
@@ -12898,8 +12916,9 @@ def _review_sibling_search_error(search: Any, target: dict[str, Any], finding: d
             return f"{prefix}.disposition must be fixed or not_affected"
         refs = item.get("evidence_refs")
         if (not isinstance(refs, list)
-                or not any(isinstance(ref, dict) and ref.get("file_path") == item["file_path"] for ref in refs)
-                or not _review_refs_checked(refs, target, {"current"})):
+                or not any(isinstance(ref, dict) and ref.get("file_path") == item["file_path"]
+                           and ref.get("revision") == "current" for ref in refs)
+                or not _review_refs_checked(refs, target, {"current"}, absent_paths=absent_carried)):
             return f"{prefix}.evidence_refs requires checked current evidence for {item['file_path']}"
         identities.add(_review_occurrence_key(item))
         files.add(item["file_path"])
@@ -13008,19 +13027,22 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
             continue
         reach = finding.get("reachability", {})
         attribution = finding.get("baseline_attribution", {})
+        allowed = set(target.get("context_files", target.get("required_files", [])))
+        absent_paths = (_review_carried_absent_paths(finding, allowed)
+                        if finding.get("resolution_requested") else frozenset())
         reasons = []
         if not all(isinstance(finding.get(field), str) and finding[field].strip()
                    for field in ("bug_class", "cause", "failure_scenario")):
             reasons.append("Missing bug class, cause or concrete failure scenario")
-        if not _review_refs_checked(finding.get("evidence_refs"), target, {"current"}):
+        if not _review_refs_checked(finding.get("evidence_refs"), target, {"current"}, absent_paths=absent_paths):
             reasons.append("Source references are absent or do not match the admitted snapshot")
         if (not isinstance(reach, dict) or reach.get("status") not in {"reachable", "unreachable"}
                 or not str(reach.get("reason") or "").strip()
-                or not _review_refs_checked(reach.get("evidence_refs"), target, {"current"})):
+                or not _review_refs_checked(reach.get("evidence_refs"), target, {"current"}, absent_paths=absent_paths)):
             reasons.append("Reachability lacks checked evidence and reasoning")
         if (not isinstance(attribution, dict) or attribution.get("status") not in {"introduced", "pre_existing"}
                 or not str(attribution.get("reason") or "").strip()
-                or not _review_refs_checked(attribution.get("evidence_refs"), target, {"current", "baseline"})):
+                or not _review_refs_checked(attribution.get("evidence_refs"), target, {"current", "baseline"}, absent_paths=absent_paths)):
             reasons.append("Baseline attribution lacks checked current and baseline evidence")
         owner = str(finding.get("originating_reviewer") or finding["source_agent"])
         receipts = {}
@@ -13259,12 +13281,14 @@ def _retain_review_findings(
             _reject_review_resolution(rejected, resolution, "Resolution cannot substitute another finding " + " or ".join(mismatched), mismatched)
             continue
         finding.setdefault("identity_key", _review_finding_key(finding))
-        known = _review_known_occurrences(finding)
-        if known:
-            finding["known_sibling_occurrences"] = known
-        affected = set(finding.get("affected_files", [])) | _review_affected_files(finding)
-        if affected:
-            finding["affected_files"] = sorted(affected)
+        if not (finding.get("resolution_requested")
+                and finding.get("validation", {}).get("verdict") not in {"confirmed", "refuted"}):
+            known = _review_known_occurrences(finding)
+            if known:
+                finding["known_sibling_occurrences"] = known
+            affected = set(finding.get("affected_files", [])) | _review_affected_files(finding)
+            if affected:
+                finding["affected_files"] = sorted(affected)
         for field in ("bug_class", "cause", "evidence_refs", "reachability", "baseline_attribution", "sibling_search"):
             if field in resolution:
                 finding[field] = resolution[field]
