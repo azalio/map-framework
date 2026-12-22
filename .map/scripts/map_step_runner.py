@@ -12847,11 +12847,30 @@ def _review_evidence(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _review_has_unvalidated_resolution(finding: dict[str, Any]) -> bool:
-    return bool(
-        finding.get("resolution_requested")
-        and finding.get("validation", {}).get("verdict") not in {"confirmed", "refuted"}
-    )
+def _review_is_unvalidated(finding: dict[str, Any]) -> bool:
+    validation = finding.get("validation")
+    return isinstance(validation, dict) and validation.get("verdict") not in {"confirmed", "refuted"}
+
+
+def _review_retain_known_occurrences(
+    finding: dict[str, Any],
+    admitted_files: set[str] | None,
+    *,
+    include_search: bool = True,
+) -> list[dict[str, Any]]:
+    stored = finding.get("known_sibling_occurrences")
+    search = finding.get("sibling_search") if include_search else None
+    occurrences = search.get("occurrences", []) if isinstance(search, dict) else []
+    known: dict[str, dict[str, Any]] = {}
+    if isinstance(stored, list):
+        for item in stored:
+            if isinstance(item, dict):
+                known[_review_occurrence_key(item)] = dict(item)
+    if isinstance(occurrences, list):
+        for item in occurrences:
+            if isinstance(item, dict) and (admitted_files is None or item.get("file_path") in admitted_files):
+                known[_review_occurrence_key(item)] = dict(item)
+    return [known[key] for key in sorted(known)]
 
 
 def _review_carried_absent_paths(finding: dict[str, Any], allowed: set[str]) -> set[str]:
@@ -13229,6 +13248,15 @@ def _retain_review_findings(
     next_id = max((int(fid.removeprefix("RVF-")) for fid in registry), default=0)
     history = list(prior.get("finding_history", []))
     observed: dict[str, dict[str, Any]] = {}
+    admitted_files = (
+        set(admitted["target"].get("context_files", admitted["target"].get("required_files", [])))
+        if admitted is not None else None
+    )
+
+    def _admitted_affected(row: dict[str, Any]) -> set[str]:
+        files = _review_affected_files(row)
+        return files if admitted_files is None else (files & admitted_files)
+
     for finding in ledger["findings_registry"]:
         key = _review_finding_key(finding)
         candidates = [registry[fid] for fid in ids_by_key.get(key, [])]
@@ -13260,7 +13288,7 @@ def _retain_review_findings(
             severity_order = {"minor": 0, "needs_investigation": 1, "important": 2, "critical": 3}
             if severity_order.get(finding["severity"], 1) <= severity_order.get(observed[key]["severity"], 1):
                 _merge_review_evidence(previous, previous, finding)
-                affected = set(previous.get("affected_files", [])) | _review_affected_files(previous)
+                affected = set(previous.get("affected_files", [])) | _admitted_affected(previous)
                 if affected:
                     previous["affected_files"] = sorted(affected)
                 if "remedies" in finding:
@@ -13273,23 +13301,29 @@ def _retain_review_findings(
         if old:
             finding["id"] = old["id"]
             finding["author_reactions"] = old.get("author_reactions", [])
-            unvalidated = _review_has_unvalidated_resolution(old)
-            known = list(old.get("known_sibling_occurrences", [])) if unvalidated else _review_known_occurrences(old)
+            unvalidated = _review_is_unvalidated(old)
+            known = (
+                list(old.get("known_sibling_occurrences", []))
+                if unvalidated
+                else _review_known_occurrences(old)
+            )
             if known:
                 finding["known_sibling_occurrences"] = known
-            affected = (set(old.get("affected_files", []))
-                        | (set() if unvalidated else _review_affected_files(old))
-                        | _review_affected_files(finding))
+            affected = (
+                set(old.get("affected_files", []))
+                | (set() if unvalidated else _review_affected_files(old))
+                | _admitted_affected(finding)
+            )
             if affected:
                 finding["affected_files"] = sorted(affected)
         else:
             next_id += 1
             finding["id"] = f"RVF-{next_id:03d}"
             ids_by_key[key] = [finding["id"]]
-        known = _review_known_occurrences(finding)
+        known = _review_retain_known_occurrences(finding, admitted_files)
         if known:
             finding["known_sibling_occurrences"] = known
-        affected = _review_affected_files(finding) | set(finding.get("affected_files", []))
+        affected = _admitted_affected(finding) | set(finding.get("affected_files", []))
         if affected:
             finding["affected_files"] = sorted(affected)
         registry[finding["id"]] = finding
@@ -13316,7 +13350,7 @@ def _retain_review_findings(
             _reject_review_resolution(rejected, resolution, "Resolution cannot substitute another finding " + " or ".join(mismatched), mismatched)
             continue
         finding.setdefault("identity_key", _review_finding_key(finding))
-        if not _review_has_unvalidated_resolution(finding):
+        if not _review_is_unvalidated(finding):
             known = _review_known_occurrences(finding)
             if known:
                 finding["known_sibling_occurrences"] = known
