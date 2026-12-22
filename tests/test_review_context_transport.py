@@ -371,6 +371,30 @@ def test_source_free_start(repository, monkeypatch, builder, role, field, large)
     assert len(content) == original_size
 
 
+def test_codex_renewal_invalidates_a_rejected_final_response(repository, monkeypatch):
+    from tests.test_review_context_delivery import deliver_all, prepare
+    from tests.test_review_native_readers import _monitor_reply
+
+    entry = prepare()["monitor"]
+    ready = deliver_all(bind(entry))
+
+    def submit(reply):
+        assert not runner.detect_truncated_agent_output(reply, agent_kind="review-monitor")["truncated"]
+        return runner.capture_review_output("monitor", reply, "delivery-round", branch="feature")
+
+    old = _monitor_reply(ready)
+    with monkeypatch.context() as lost:
+        lost.setattr(runner, "_codex_host_observations", lambda *_: None)
+        assert submit(old)["status"] == "error"
+    renewed = runner.bind_review_context("monitor", ready["context_id"], ready["agent_id"],
+                                         "delivery-round", branch="feature")
+    assert renewed["session_id"] == ready["session_id"]
+    assert renewed["status"] == "context_ready" and not renewed["remaining"]
+    assert submit(old)["status"] == "error"
+    assert renewed["finalization_token"] != ready["finalization_token"]
+    assert submit(_monitor_reply(renewed))["status"] == "success"
+
+
 def test_codex_admission_cannot_fall_back_to_raw_prompt_without_bundle(repository):
     admitted = runner.begin_review_run(branch="feature", round_id="delivery-round", provider="codex")
     assert admitted["status"] == "success"

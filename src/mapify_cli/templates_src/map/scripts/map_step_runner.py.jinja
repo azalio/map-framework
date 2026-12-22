@@ -12000,10 +12000,12 @@ def begin_review_run(
     existing_ids = {row["round_id"] for row in prior.get("convergence", {}).get("rounds", [])}
     # Intent: budget and shard planning apply to every NEW round. Only a genuine resume of an existing
     # round, or the already-passed/awaiting-human early returns, reuse a prior admission.
-    reuses_admission = bool(round_id and round_id in existing_ids) or bool(
+    reusable_completion = bool(
         last_round and last_round.get("binding") == dict(payload) and "aborted_at" not in last_round
         and prior.get("convergence", {}).get("outcome") in {"passed", "awaiting_human"}
-        and _review_binding_current(last_round))
+        and _review_binding_current(last_round)
+        and (provider != "codex" or _review_completeness(last_round, branch_dir)["status"] == "COMPLETE"))
+    reuses_admission = bool(round_id and round_id in existing_ids) or reusable_completion
     if "required_files" in target and not open_rounds and not reuses_admission:
         skipped_paths = {item["path"] for item in coverage_skips}
         admitted_paths = [name for name in target["required_files"] if name not in skipped_paths]
@@ -12028,8 +12030,8 @@ def begin_review_run(
     policy_hash = _review_policy(dict(payload), trusted_policy=target["trusted_policy"])
     convergence = prior.get("convergence", {"rounds": [], "started_at": time.time()})
     awaiting_human = False
-    if (last_round and convergence.get("outcome") == "awaiting_human" and last_round["binding"] == dict(payload)
-            and (not round_id or round_id == last_round["round_id"]) and _review_binding_current(last_round, target=target)):
+    if (reusable_completion and last_round and convergence.get("outcome") == "awaiting_human"
+            and (not round_id or round_id == last_round["round_id"])):
         round_id = last_round["round_id"]
         awaiting_human = True
     rounds = convergence["rounds"]
@@ -12052,6 +12054,9 @@ def begin_review_run(
             return {"status": "error", "message": "Round was abandoned. Use a new round ID."}
         if not resuming:
             return {"status": "error", "message": "Round identity already bound to different review inputs; abandon and re-admit the round"}
+        if (provider == "codex" and "completed_at" in existing
+                and _review_completeness(existing, branch_dir)["status"] != "COMPLETE"):
+            raise ValueError("Completed Codex review evidence is no longer verifiable. Start a new round.")
     if awaiting_human:
         return {"status": "success", "resumed": True, "completed": True, "round_id": round_id,
                 **dict(payload), **budget_info, "human_consent": consent, "stop_reason": "human_consent_pending",
@@ -12084,8 +12089,7 @@ def begin_review_run(
                 **_review_shard_summary(existing)}
     if pending:
         return {"status": "error", "message": "Resume the unfinished review round or explicitly abandon_review_round first"}
-    if (convergence.get("outcome") == "passed" and rounds[-1]["binding"] == dict(payload)
-            and _review_binding_current(rounds[-1])):
+    if convergence.get("outcome") == "passed" and reusable_completion:
         return {"status": "error", "message": "Review already passed; retain this completed run"}
     if "evaluator" in payload["scheduled_reviewers"]:
         return {"status": "error", "message": "invalid scheduled reviewer roster"}
@@ -12114,6 +12118,12 @@ def begin_review_run(
                             "rounds_to_pass": None})
         if not prior:
             prior = normalize_review_verdict(monitor_result={"issues": []}, branch=branch)
+        if provider == "codex":
+            # A previous approval cannot describe the pending round, even before its first capture.
+            prior["code_approval"] = {"approved": False}
+            prior["completeness"] = {"status": "INCOMPLETE", "reasons": ["Codex review pending"]}
+            if prior.get("computed_verdict") == "PROCEED":
+                prior["computed_verdict"] = "REVISE"
         prior["convergence"] = convergence
         prior["human_consent"] = consent
         _write_json_file(branch_dir / "review-verdict-ledger.json", prior)
@@ -13118,7 +13128,8 @@ def _review_individual_outputs(
             if digest != witness["sha256"]:
                 continue
             output = json.loads(content)
-            if isinstance(output, dict) and (not sid or not _review_delivery_problem(row, role, output, ordering, sid)):
+            if isinstance(output, dict) and (not sid or not _review_delivery_problem(
+                    row, role, output, ordering, sid, witness=witness)):
                 yield sid, digest, output
         except (OSError, ValueError, TypeError, KeyError):
             continue
@@ -13756,6 +13767,10 @@ def _review_aggregate_inputs(
         entry = report.get("reviewer_status", {}).get(role, {})
         if (not isinstance(entry, dict) or entry.get("raw") != _read_review_shard(directory, witness)):
             raise ValueError(f"{key}: aggregate differs from the current reader report")
+        if row["binding"].get("provider") == "codex":
+            problem = _review_delivery_problem(row, role, entry["raw"], ordering, shard, witness=witness)
+            if problem:
+                raise ValueError(f"{key}: {problem}")
 
 
 def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, reviewer: str) -> list[str]:
@@ -13775,7 +13790,7 @@ def _review_shard_problems(row: dict[str, Any], directory: Path, ordering: str, 
                     if isinstance(entry, dict) and isinstance(entry.get("raw"), dict)}
                    if reviewer == "adversarial" else {reviewer: envelope})
         for name, output in outputs.items():
-            delivery = _review_delivery_problem(row, name, output, ordering, sid)
+            delivery = _review_delivery_problem(row, name, output, ordering, sid, witness=stored[sid])
             if delivery:
                 problems.append(f"{label}:{name}: {delivery}")
             if reviewer == "adversarial" and name not in ROLE_REVIEWER_IDS and "receipt" not in output:
@@ -13832,19 +13847,37 @@ def capture_review_output(
         raise ValueError("Reviewer capture must be a JSON object")
     if data.get("type") in {"context_request", "context_ack"}:
         raise ValueError(f"Handle intermediate {data['type']} before final reviewer capture")
+    isolation: dict[str, str] = {}
+
+    def check_reader(role: str, output: dict[str, Any]) -> None:
+        problem = _review_delivery_problem(row, role, output, ordering, shard)
+        if problem:
+            raise ValueError(f"{role}: {problem}" if reviewer == "adversarial" else problem)
+        if run.get("provider") != "codex":
+            return
+        if role not in run["scheduled_reviewers"]:
+            raise ValueError("Unexpected Codex reader in aggregate")
+        sid = output["context_receipt"]["session_id"]
+        session = _review_delivery_session(row, sid)
+        # A previously captured report is checked against its exact bytes and
+        # original proof in _review_aggregate_inputs. Only new reports need a live reader.
+        role_key = f"{ordering or 'default'}:{role}"
+        previous = (row.get("shard_receipts", {}).get(role_key, {}).get(shard)
+                    if shard else row.get("receipts", {}).get(role_key))
+        if reviewer != "adversarial" or previous is None:
+            _require_review_continuity(directory, ledger, row, sid, session)
+        isolation[sid] = session["isolation"]["binding"]
+
     if reviewer == "adversarial":
         delivery_statuses = data.get("reviewer_status")
         if not isinstance(delivery_statuses, dict):
             raise ValueError("Adversarial reviewer_status must be an object")
         for role, entry in delivery_statuses.items():
-            if isinstance(entry, dict) and entry.get("status") == "ok":
-                problem = _review_delivery_problem(row, role, entry.get("raw", {}), ordering, shard)
-                if problem:
-                    raise ValueError(f"{role}: {problem}")
+            if isinstance(entry, dict) and (entry.get("status") == "ok"
+                                           or (run.get("provider") == "codex" and "raw" in entry)):
+                check_reader(role, entry.get("raw", {}))
     else:
-        problem = _review_delivery_problem(row, reviewer, data, ordering, shard)
-        if problem:
-            raise ValueError(problem)
+        check_reader(reviewer, data)
     if reviewer in ROLE_REVIEWER_IDS:
         receipt_errors = _review_coverage_receipt_errors(data.get("receipt"))
         if receipt_errors:
@@ -13949,12 +13982,17 @@ def capture_review_output(
         captured[shard] = {
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
+        if isolation:
+            captured[shard].update(capability_enforcement="verified", isolation_bindings=isolation)
         shard_state = {"shard": shard, "shards_captured": sorted(captured), "shards_missing": missing, "merged": not missing}
         if missing:
             # Intent: a partial set of shards never produces the canonical capture, so completeness stays INCOMPLETE.
             row.get("receipts", {}).pop(key, None)
             publish()
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
+        if run.get("provider") == "codex":
+            isolation = {sid: binding for item in captured.values()
+                         for sid, binding in item.get("isolation_bindings", {}).items()}
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)
@@ -13963,7 +14001,9 @@ def capture_review_output(
         "artifact": str(artifact.relative_to(root)), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "snapshot_evidence": "tool_witnessed", "coverage_evidence": "self_reported",
         "target": row["target"], "policy_hash": row["policy_hash"],
-        "capability_enforcement": row["capability"].get("runtime_isolation", "unverified"), "capability_reason": row["capability"]["reason"],
+        "capability_enforcement": "verified" if isolation else row["capability"].get("runtime_isolation", "unverified"),
+        "capability_reason": "Host-verified Codex reader isolation" if isolation else row["capability"]["reason"],
+        **({"isolation_bindings": isolation} if isolation else {}),
     }
     publish()
     return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
@@ -14049,6 +14089,10 @@ def _review_security_gate(row: dict[str, Any], directory: Path) -> dict[str, Any
         if not isinstance(output, dict) or not isinstance(output.get("receipt"), dict):
             reasons.append(f"{ordering}: invalid security reviewer envelope")
             continue
+        if row["binding"].get("provider") == "codex":
+            problem = _review_delivery_problem(row, "security", output, ordering, witness=witness)
+            if problem:
+                reasons.append(f"{ordering}:security: {problem}")
         receipt = output["receipt"]
         covered = receipt.get("covered_files")
         if (not isinstance(covered, list) or any(not isinstance(name, str) for name in covered)
@@ -14182,6 +14226,11 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
     if not bundle_path.is_file() or hashlib.sha256(bundle_path.read_bytes()).hexdigest() != bundle.get("sha256"):
         reasons.append("Snapshot-bound review bundle is missing or changed")
     binding = row["binding"]
+    if binding.get("provider") == "codex":
+        # Also cover dispatched advisory readers without making their reports mandatory.
+        for key, session_id in row.get("context_active", {}).items():
+            if not _codex_proof_valid(row, session_id):
+                reasons.append(f"{key}: Codex reader isolation is unverified")
     if set(binding.get("required_checks", [])) - set(binding.get("check_specs", {})):
         reasons.append("Required check command specification is missing")
     orderings = ("default", "reverse") if binding["review_mode"] == "compare_orderings" else ("default",)
@@ -14213,7 +14262,7 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
                 name: envelope.get("reviewer_status", {}).get(name, {}).get("raw", {})
                 for name in binding["scheduled_reviewers"]}
             for name, output in outputs.items():
-                delivery_problem = _review_delivery_problem(row, name, output, ordering)
+                delivery_problem = _review_delivery_problem(row, name, output, ordering, witness=witness)
                 if delivery_problem:
                     reasons.append(f"{ordering}:{name}: {delivery_problem}")
                 receipt = output.get("receipt", {})
@@ -15344,8 +15393,7 @@ def write_stage_gate(
     # contradicts the ledger is refused, and no gate file is written — otherwise
     # the ledger is an advisory note the operator can walk past.
     #
-    # Explicit hatch: MAP_REVIEW_LEDGER_ENFORCE=0 disables the binding. It is ON
-    # by default; there is no calibration period.
+    # The legacy opt-out cannot authorize a Codex review.
     ledger_enforcement = "not_applicable"
     if normalized_stage == "review":
         ledger_enforcement = _check_review_ledger_binding(branch_dir, verdict)
@@ -15374,6 +15422,7 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
     Returns an error dict when the gate must be refused, otherwise a short
     status string describing what was enforced.
     """
+    codex = False
     if verdict == "ready":
         try:
             # Default authority decides whether the pre-admission legacy bypass exists.
@@ -15389,7 +15438,9 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
                 ledger = {}
             rounds = ledger.get("convergence", {}).get("rounds", [])
             if rounds or (branch_dir / "review-mode.json").exists():
-                target = _review_target(_review_admitted_binding(branch_dir.name))
+                binding = _review_admitted_binding(branch_dir.name)
+                codex = binding.get("provider") == "codex"
+                target = _review_target(binding)
             if policy_error := _review_policy_error(target):
                 return {"status": "error", "message": policy_error}
             if ((_review_requires_consent(target) and _review_gates_strict(target))
@@ -15399,7 +15450,7 @@ def _check_review_ledger_binding(branch_dir: Path, verdict: str) -> dict | str:
                         "and verified snapshot-bound human consent; human provenance is unavailable, hold remains pending"}
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return {"status": "error", "message": f"Cannot verify review safety gates: {exc}"}
-    if os.environ.get("MAP_REVIEW_LEDGER_ENFORCE", "1").strip() == "0":
+    if not codex and os.environ.get("MAP_REVIEW_LEDGER_ENFORCE", "1").strip() == "0":
         return "disabled_by_env"
 
     ledger_path = branch_dir / "review-verdict-ledger.json"
@@ -19814,6 +19865,9 @@ def bind_review_context(
         if result["status"] == "verified":
             if _review_reader_admitted(row):
                 session["verified_delivery"] = identity
+                # ACKs survive renewal, but a reply from the previous attempt must not.
+                if session.get("finalization_token"):
+                    session["finalization_token"] = os.urandom(24).hex()
             else:
                 session["isolation"].update(status="failed", failures=["profile"], recovery="host_change")
     _require_review_delivery_current(row, directory.name)
@@ -19940,13 +19994,15 @@ def _review_delivery_guidance(row: dict[str, Any], reviewer: str, ordering: str,
 
 def _review_delivery_problem(
     row: dict[str, Any], reviewer: str, output: dict[str, Any], ordering: str, shard: str = "",
+    *, witness: dict[str, Any] | None = None,
 ) -> str:
     """Fence final envelopes by complete delivery and a nonce unavailable to early responses.
 
     A sharded round proves each shard separately: a shard capture carries its own
     ``context_receipt``; the merged canonical envelope carries ``context_receipts`` per shard.
     """
-    if not any(item.get("reviewer") == reviewer for item in row.get("context_manifests", {}).values()):
+    codex = row.get("binding", {}).get("provider") == "codex"
+    if not codex and not any(item.get("reviewer") == reviewer for item in row.get("context_manifests", {}).values()):
         return ""  # Legacy admission without transport retains its existing capture contract.
     if not isinstance(output, dict):
         return "Invalid final context envelope"
@@ -19956,7 +20012,8 @@ def _review_delivery_problem(
         if not isinstance(receipts, dict) or set(receipts) != set(expected):
             return "Missing per-shard context_receipts; every shard needs a post-delivery proof"
         for sid in expected:
-            problem = _review_delivery_problem(row, reviewer, {"context_receipt": receipts[sid]}, ordering, sid)
+            problem = _review_delivery_problem(row, reviewer, {"context_receipt": receipts[sid]}, ordering, sid,
+                                               witness=witness)
             if problem:
                 return f"shard {sid}: {problem}"
         return ""
@@ -19969,6 +20026,15 @@ def _review_delivery_problem(
     proof = output.get("context_receipt")
     if not isinstance(proof, dict) or not isinstance(proof.get("session_id"), str):
         return refuse("Missing post-delivery context_receipt; finish context delivery before finalization.")
+    if codex:
+        sid = proof["session_id"]
+        if not _codex_proof_valid(row, sid):
+            return "Missing or stale Codex isolation proof"
+        if witness is not None:
+            bindings = witness.get("isolation_bindings")
+            if (witness.get("capability_enforcement") != "verified" or not isinstance(bindings, dict)
+                    or bindings.get(sid) != row["context_sessions"][sid]["isolation"]["binding"]):
+                return "Codex capture lacks its original verified isolation proof"
     try:
         session = _review_delivery_session(row, proof["session_id"])
         state = _review_delivery_state(proof["session_id"], session)

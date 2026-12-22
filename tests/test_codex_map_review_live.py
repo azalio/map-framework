@@ -79,10 +79,12 @@ def test_review_round_cli_restart_preserves_history(tmp_path, provider):
     for number in range(1, 4):
         code, admitted = call("begin_review_run", "--mode", "lightweight", "--round-id", str(number))
         assert code == 0, admitted
-        payload = {"issues": [{"severity": "CRITICAL", "category": "correctness", "description": "loss",
+        payload = {**MONITOR_FINDING, "summary": "Loss in reproducer.", "failed_checks": ["reproducer"],
+                   "issues": [{"severity": "CRITICAL", "category": "correctness", "description": "loss",
                                "reach_evidence": "reproducer", "was_present_before_pr": False}]}
+        _validate_envelope(project_dir, "monitor", payload)
         code, published = call("capture_review_output", "--reviewer", "monitor", "--round-id", str(number),
-                               payload=json.dumps(with_paraphrase(payload)))
+                               payload=json.dumps(payload))
         assert code == 0, published
         code, retry = call("begin_review_run", "--mode", "lightweight", "--round-id", str(number))
         assert code == 0 and retry["resumed"]
@@ -225,8 +227,13 @@ def _native_capture_block() -> str:
     return _bash_blocks(reference.read_text(), "### Step A.2c")[0]
 
 
-MONITOR_CLEAN = with_paraphrase({"verdict": "approved", "issues": []})
+MONITOR_CLEAN = with_paraphrase({
+    "verdict": "approved", "issues": [], "valid": True, "summary": "No findings.",
+    "evidence": [], "passed_checks": ["scope"], "failed_checks": [],
+})
 MONITOR_FINDING = with_paraphrase({
+    "valid": False, "summary": "Query count increases per item.", "evidence": [],
+    "passed_checks": [], "failed_checks": ["query count"],
     "verdict": "needs_revision",
     "issues": [
         {
@@ -239,6 +246,7 @@ MONITOR_FINDING = with_paraphrase({
     ],
 })
 PREDICTOR_LOW_RISK = with_paraphrase({
+    "confidence": 0.9,
     "risk_assessment": "low",
     "evidence": [{"source": "test_coverage", "quote": "100% coverage"}],
     "predicted_state": {"breaking_changes": []},
@@ -291,7 +299,17 @@ ROSTERS = {
 }
 
 
-def _capture_script(capture: str, envelopes: dict[str, dict]) -> str:
+def _validate_envelope(root: Path, role: str, envelope: dict) -> None:
+    kind = "review-monitor" if role == "monitor" else role
+    result = subprocess.run(
+        ["python3", ".map/scripts/map_step_runner.py", "detect_truncated_agent_output", "--agent", kind],
+        cwd=root, input=json.dumps(envelope), text=True, capture_output=True, timeout=LOAD_DEADLINE, check=True,
+    )
+    checked = json.loads(result.stdout)
+    assert checked["status"] == "ok" and checked["truncated"] is False and checked["agent_kind"] == kind, checked
+
+
+def _capture_script(root: Path, capture: str, envelopes: dict[str, dict]) -> str:
     lines = capture.splitlines()
     first_capture = next(i for i, ln in enumerate(lines) if " capture_review_output " in ln)
     header = "\n".join(lines[:first_capture])
@@ -299,6 +317,7 @@ def _capture_script(capture: str, envelopes: dict[str, dict]) -> str:
     assert 'printf \'%s\' "$MONITOR_OUTPUT" |' in template
     parts = [header]
     for role, envelope in envelopes.items():
+        _validate_envelope(root, role, envelope)
         parts.append(f"{role.upper()}_OUTPUT={shlex.quote(json.dumps(envelope))}")
         parts.append(template.replace("monitor", role).replace("MONITOR_OUTPUT", f"{role.upper()}_OUTPUT"))
     return "\n".join(parts)
@@ -322,7 +341,7 @@ def test_envelope_ledger_gate_fresh_shell(project, case):
 
     # Each rendered block runs in its own fresh shell, in order.
     _start_review(project, "", lightweight=case in {"PROCEED", "REVISE"})
-    _run_block(project, _capture_script(capture, envelopes))
+    _run_block(project, _capture_script(project, capture, envelopes))
     branch_dir = project / ".map" / BRANCH_DIR_NAME
     for role in envelopes:
         assert (branch_dir / f"review-agent-{role}.json").is_file(), role
@@ -351,13 +370,12 @@ def test_envelope_ledger_gate_fresh_shell(project, case):
 
 def _adversarial_report(root: Path, findings: list[dict]) -> dict:
     branch_dir = root / ".map" / BRANCH_DIR_NAME
-    clean = with_paraphrase({"all_clear": True, "findings": [], "checks_performed": ["changed paths"],
-                             "receipt": {"covered_files": [], "skipped_files": [], "denied_access": [],
-                                         "check_evidence": []}})
     roles = ("blind", "edge_case", "acceptance", "user_experience", "maintainer")
     flags = []
     for role in roles:
+        clean = _role_clear(role)
         payload = {**clean, "all_clear": False, "findings": findings} if role == "blind" and findings else clean
+        _validate_envelope(root, role, payload)
         path = branch_dir / f"adversarial-{role}.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
         flags.extend([f"--{role.replace('_', '-')}", str(path)])
@@ -374,7 +392,8 @@ def _publish_aggregate(root, report, ordering=""):
     _run_block(root, f"printf '%s' {shlex.quote(json.dumps(report))} | {command}")
 
 
-def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> None:
+def _start_review(root: Path, arguments: str, *, lightweight: bool = False, host: str = "native") -> None:
+    """Exercise generic shell closeout on native. Codex requires verified delivery even for clean reports."""
     branch_dir = root / ".map" / BRANCH_DIR_NAME
     branch_dir.mkdir(parents=True, exist_ok=True)
     (branch_dir / "review-bundle.md").write_text(
@@ -396,7 +415,7 @@ def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> N
     # Admission and the precheck need time in addition to the two serial check deadlines.
     deadlines = {"tests": LOAD_DEADLINE, "lint": LOAD_DEADLINE}
     check_timeouts = json.dumps(deadlines)
-    _run_block(root, f"export MAP_REVIEW_HOST=codex\nARGUMENTS={shlex.quote(arguments)}\n"
+    _run_block(root, f"export MAP_REVIEW_HOST={shlex.quote(host)}\nARGUMENTS={shlex.quote(arguments)}\n"
                f"CHECK_SPECS_JSON={shlex.quote(check_specs)}\n"
                f"CHECK_TIMEOUTS_JSON={shlex.quote(check_timeouts)}\n" + "\n".join(blocks),
                timeout=LOAD_DEADLINE + sum(deadlines.values()))
@@ -410,6 +429,48 @@ def _abandon_incomplete_review(root: Path) -> None:
     ]))
 
 
+@pytest.mark.parametrize("host", ["native", "codex"])
+def test_installed_gate_controls(project, monkeypatch, host):
+    """Admitted Codex cannot use legacy capture or a fresh shell's ledger opt-out."""
+    monkeypatch.delenv("MAP_REVIEW_HOST", raising=False)
+    monkeypatch.delenv("MAP_REVIEW_LEDGER_ENFORCE", raising=False)
+    _start_review(project, "", lightweight=True, host=host)
+    _run_block(project, "python3 .map/scripts/map_step_runner.py create_review_bundle")
+    directory = project / ".map" / BRANCH_DIR_NAME
+    ledger_path = directory / "review-verdict-ledger.json"
+    row = json.loads(ledger_path.read_text())["convergence"]["rounds"][-1]
+    assert row["binding"]["provider"] == host
+    assert not row.get("context_manifests")
+    envelope = {**MONITOR_CLEAN, "receipt": {
+        "covered_files": row["required_files"], "skipped_files": [], "denied_access": [],
+        "check_evidence": row["binding"]["required_checks"],
+    }}
+    text = _skill_text(project)
+    capture = _capture_script(project, _bash_blocks(text, "### Step A.2c")[0], {"monitor": envelope})
+    result = subprocess.run(["bash", "-c", capture], cwd=project, capture_output=True,
+                            text=True, timeout=LOAD_DEADLINE, check=False)
+    _run_block(project, _bash_blocks(text, "## Write Review Verdict Ledger")[0])
+    ledger = json.loads(ledger_path.read_text())
+    gate = subprocess.run(
+        ["python3", ".map/scripts/map_step_runner.py", "write_stage_gate", "review", "ready", "review.md", "ok"],
+        cwd=project, env={**os.environ, "MAP_REVIEW_LEDGER_ENFORCE": "0"},
+        text=True, capture_output=True, timeout=LOAD_DEADLINE, check=False,
+    )
+    report_path = directory / "review-agent-monitor.json"
+    ready_path = directory / "review-gate.json"
+    if host == "native":
+        assert result.returncode == 0 and json.loads(report_path.read_text()) == envelope
+        assert gate.returncode == 0 and json.loads(ready_path.read_text())["verdict"] == "ready"
+        return
+    assert result.returncode == 1 and json.loads(result.stdout)["status"] == "error"
+    assert not report_path.exists()
+    assert ledger["completeness"]["status"] == "INCOMPLETE"
+    assert ledger["code_approval"]["approved"] is False
+    assert ledger["computed_verdict"] != "PROCEED"
+    assert json.loads(gate.stdout)["status"] == "error", gate.stdout
+    assert not ready_path.exists()
+
+
 def test_rendered_resume_keeps_lightweight_mode_after_bundle_creation(project):
     """A real bundle must not change the inferred mode of a pending admission."""
     _start_review(project, "", lightweight=True)
@@ -419,11 +480,11 @@ def test_rendered_resume_keeps_lightweight_mode_after_bundle_creation(project):
     bundle = (directory / "review-bundle.md").read_bytes()
     assert b"##" in bundle
     capture = _native_capture_block()
-    _run_block(project, _capture_script(capture, {"monitor": MONITOR_CLEAN}))
+    _run_block(project, _capture_script(project, capture, {"monitor": MONITOR_CLEAN}))
     captured = (directory / "review-agent-monitor.json").read_bytes()
     _run_block(project, _bash_blocks(_skill_text(project), "## Write Review Verdict Ledger")[0])
     detect = _bash_blocks(_skill_text(project), "### Step A.0b")[0]
-    _run_block(project, "export MAP_REVIEW_HOST=codex\nARGUMENTS=''\n"
+    _run_block(project, "export MAP_REVIEW_HOST=native\nARGUMENTS=''\n"
                f"CHECK_SPECS_JSON={shlex.quote(json.dumps(before['check_specs']))}\n"
                f"CHECK_TIMEOUTS_JSON={shlex.quote(json.dumps(before['check_timeouts']))}\n" + detect)
     assert json.loads((directory / "review-mode.json").read_text()) == before
@@ -455,7 +516,7 @@ def test_current_review_closeout_does_not_consume_previous_run(
     ]}
     minor = [{"severity": "minor", "category": "tests", "claim": "Naming nit"}]
     _start_review(project, "", lightweight=True)
-    _run_block(project, _capture_script(capture, {
+    _run_block(project, _capture_script(project, capture, {
         "monitor": blocked_monitor,
     }))
     _run_block(project, ledger_block)
@@ -481,7 +542,7 @@ def test_current_review_closeout_does_not_consume_previous_run(
             "predictor": PREDICTOR_LOW_RISK,
             "user_experience": _role_clear("user_experience"), "maintainer": _role_clear("maintainer"),
         }
-        _run_block(project, _capture_script(capture, envelopes))
+        _run_block(project, _capture_script(project, capture, envelopes))
     _run_block(project, ledger_block)
     _run_block(project, gate_block)
 
@@ -501,7 +562,7 @@ def test_missing_or_empty_scheduled_monitor_cannot_be_masked_by_clean_peers(proj
     capture = _native_capture_block()
     peers = {role: envelope for role, envelope in ROSTERS["full_roster_PROCEED"][0].items()
              if role != "monitor"}
-    _run_block(project, _capture_script(capture, peers))
+    _run_block(project, _capture_script(project, capture, peers))
     branch_dir = project / ".map" / BRANCH_DIR_NAME
     if content is not None:
         (branch_dir / "review-agent-monitor.json").write_text(content, encoding="utf-8")
@@ -528,7 +589,7 @@ def test_quick_adversarial_capture_uses_persisted_roster_in_a_fresh_shell(projec
     envelopes = {role: _role_clear(role) for role in roles}
     literal = ("reader's $HOME | $(printf literal) " + chr(92) + "\n") * 180
     envelopes["blind"]["all_clear_rationale"] = literal
-    _run_block(project, _capture_script(_native_capture_block(), envelopes))
+    _run_block(project, _capture_script(project, _native_capture_block(), envelopes))
     assert json.loads((branch_dir / "review-agent-blind.json").read_text())["all_clear_rationale"] == literal
     _run_block(project, aggregate)
     assert (branch_dir / "adversarial-edge.json").read_text() == "stale edge"

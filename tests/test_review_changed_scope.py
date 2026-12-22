@@ -861,6 +861,35 @@ def current_row():
     return runner._read_review_ledger(Path(".map/feature"))["convergence"]["rounds"][-1]
 
 
+def test_codex_shard_capture_requires_its_own_isolation(repo, monkeypatch):
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", shard_budget(runner.REVIEW_ROLE_RUBRIC_RESERVE_BYTES + 60_000))
+    write_changes()
+    write_many(6)
+    admitted = runner.begin_review_run(branch="feature", scheduled_reviewers=["monitor"],
+                                      provider="codex", round_id="r", base_ref="main")
+    assert admitted["status"] == "success" and len(admitted["shard_ids"]) > 1, admitted
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    sessions = []
+    for shard in current_row()["shards"]:
+        sid = shard["id"]
+        entry = runner.build_review_prompts(branch="feature", shard=sid)["prompts"]["monitor"]
+        proof = deliver(entry, "monitor", f"reader-{sid}")
+        sessions.append(proof["session_id"])
+        payload = monitor_output(proof, shard["files"])
+        payload.update(passed_checks=shard["files"], failed_checks=[], evidence=[])
+        raw = json.dumps(payload)
+        assert not runner.detect_truncated_agent_output(raw, agent_kind="review-monitor")["truncated"]
+        result = runner.capture_review_output("monitor", raw, "r", branch="feature", shard=sid)
+        assert result["status"] == "success", result
+    directory = repo / ".map/feature"
+    row = current_row()
+    assert runner._review_completeness(row, directory)["status"] == "COMPLETE"
+    # Keep both finalization tokens and every captured byte intact.
+    records = row["context_sessions"]
+    records[sessions[0]]["isolation"] = records[sessions[1]]["isolation"]
+    assert runner._review_completeness(row, directory)["status"] == "INCOMPLETE"
+
+
 def test_shard_captures_merge_into_one_canonical_capture_only_when_complete(sharded_monitor):
     del sharded_monitor
     shards = current_row()["shards"]
