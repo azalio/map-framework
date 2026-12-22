@@ -113,7 +113,8 @@ Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harne
    Keep the same pass label for binding and capture; labels alone do not change the prompt.
 3. Follow [Parent-served context loop](#parent-served-context-loop-step-a2a) including
    binding, `serve_review_context --delivery chunk` starting with `manifest`, ACKs
-   and finalization. Translate `followup_task`
+   and finalization by default. For Codex entries with `context_transport.delivery=file`,
+   start with `*required` instead and follow the file protocol below. Translate `followup_task`
    to the host's continuation API. Never invent receipts or accept early finals.
 4. Pipe each final JSON to `detect_truncated_agent_output --agent <kind>` (monitor:
    `review-monitor`, otherwise the role key). Require valid schema, paraphrase and
@@ -583,7 +584,7 @@ retries, both ordering collections and the advisory complexity lens.
 
 `serve_review_context` has two delivery modes, chosen with `--delivery`; the CLI default `auto` picks `file` for
 rounds admitted with file-aware prompts and `chunk` for rounds admitted by an older runner (3.37.0 and earlier), whose
-frozen prompts only know `context_chunk`, and for Codex:
+frozen prompts only know `context_chunk`, and for Codex without a file reader:
 
 - `file` (for readers with a Read tool such as Claude `review-reader`):
   the whole resource is served as a small pointer, so its bytes never pass through
@@ -623,6 +624,14 @@ frozen prompts only know `context_chunk`, and for Codex:
 
 1. Use `review_context_status` to recover pending work. An existing `pending_chunk`
    takes priority over `remaining`. Skip acknowledged ranges during recovery.
+   For `MAP_CODEX_REVIEW_FILE_READER=1` opt-in, first verify the native reader has
+   a shell-free Read tool and sees the same local workspace. The flag is not proof
+   of isolation. Follow the frozen `context_transport.delivery=file` marker, even
+   on resume without the flag. Serve the reader's `*required` request and optional
+   reads with `--delivery auto`, no adaptive flags. Replay pending `context_file`
+   pointers unchanged to the same agent. Wait for its proof ACK; if the reader cannot
+   read the file, report INCOMPLETE. Never substitute shell, MCP or a different agent.
+   The following byte-range recovery rules apply only to chunks.
    Only with `--adaptive-chunks` in Codex can you retry `ack_review_context` alone.
    You must have the exact JSON and confirmation that the host accepted the
    entire pending chunk for the same agent. The saved JSON by itself proves
@@ -636,7 +645,7 @@ frozen prompts only know `context_chunk`, and for Codex:
    For an agent's `context_request`, call `serve_review_context` with
    its payload on stdin and
    `--reviewer <original-role> --round-id <round> --session-id <session> --agent-id <bound-agent>`
-   `--delivery chunk` for both Codex and native hosts (no file access assumed).
+   `--delivery chunk` for both Codex and native hosts by default (except file entries above).
    Only in Codex (`MAP_REVIEW_HOST=codex`), when the operator has set
    `MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1`, the shell can capture at least
    65536 tokens and the host can relay 50 KiB verbatim, add `--adaptive-chunks`.

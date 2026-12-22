@@ -20,6 +20,9 @@ Existing base lines alone do not prove that a behavioral defect is pre-existing.
 
 When a generated prompt provides parent-served context, first return its exact
 context_request JSON and consume context_chunk continuations in this same session.
+For a runner-issued context_file, use only a native shell-free Read tool on that
+exact view. Read all pages and return the requested proof ACK before finalization.
+If no such tool is available, report missing access. Never substitute shell or MCP.
 Follow next_offset through eof; check offsets, total size and hash metadata against the manifest before using it. Request
 missing permitted resources from the parent, never object paths or extra tools.
 These are intermediate responses, not findings or final review envelopes.

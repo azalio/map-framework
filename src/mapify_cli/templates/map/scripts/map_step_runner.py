@@ -18816,8 +18816,14 @@ def _prepare_review_context(
         metadata = _review_context_store(directory, _review_json_text(manifest, sort_keys=True))
         context_id = metadata["sha256"]
         inline = len(original.encode("utf-8")) <= REVIEW_CONTEXT_INLINE_BYTES
-        # Both shared-skill hosts use chunk delivery, never a batch file request.
-        batch = row["binding"].get("provider") not in {"codex", "native"}
+        previous = row.get("context_manifests", {}).get(context_id)
+        provider = row["binding"].get("provider")
+        batch = provider not in {"codex", "native"}
+        if provider == "codex":
+            # Pin the transport per manifest. A fresh shell must not change an
+            # issued prompt or strand a pending file/chunk on resume.
+            batch = (previous.get("file_delivery") is True if previous is not None
+                     else os.environ.get("MAP_CODEX_REVIEW_FILE_READER") == "1")
         request = {"type": "context_request", "context_id": context_id,
                    "resource_id": REVIEW_CONTEXT_BATCH_RESOURCE if batch else "manifest", "offset": 0}
         ack = {"type": "context_ack", "session_id": "<session_id>", "context_id": context_id,
@@ -18897,9 +18903,9 @@ def _prepare_review_context(
         )
         prepared[reviewer] = {**entry, "prompt": (original if inline else "") + protocol,
                               "context_transport": {"context_id": context_id, "round_id": row["round_id"],
+                                                    **({"delivery": "file"} if batch and provider == "codex" else {}),
                                                     "manifest_bytes": metadata["bytes"],
                                                     "original_prompt_bytes": resources["prompt"]["bytes"]}}
-        previous = row.get("context_manifests", {}).get(context_id)
         # Intent: prompts frozen before file delivery only know context_chunk, so a registry entry that predates
         # the marker keeps chunk delivery even when its prompts are rebuilt; only new Read-capable readers get files.
         file_delivery = batch and (previous is None or previous.get("file_delivery") is True)

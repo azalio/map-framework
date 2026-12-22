@@ -632,6 +632,18 @@ Resume the same round when the snapshot, review instructions and other policy in
 
 **Delivery scaling and protocol (#655-#657).** `denied_access` blocks completeness only for a required file or required resource; other denials are informational (`completeness.informational_denied_access`). Readers that receive sources see an added file's hunks in the `diff` resource as a stub pointing at its `source_*` resource; blind review keeps the full diff. Serving an optional `repo:`/`artifact:`/`base:`/`current:` resource after the finalization token keeps that token valid. A `context_request` may carry the previous `ack`; the runner applies it first. When a final is refused, the error says exactly what to send the reviewer (the `context_ack` JSON, the next `context_request`, or the `context_receipt`). A reviewer's handback must be only the JSON envelope. Snapshot reuse follows the observation and fallback rules below.
 
+### Codex with a native file reader
+
+On a host that provides the native subagent a shell-free Read tool and a shared
+local workspace, set `MAP_CODEX_REVIEW_FILE_READER=1` before building new prompts.
+Do not enable it for a shell-only Codex installation. Verify the tool on the actual
+reader, not just its parent. This switch neither installs tools nor changes sandbox
+permissions. For entries marked `context_transport.delivery=file`, pass the
+`*required` request to `serve_review_context --delivery auto` without adaptive flags.
+Only the pointer crosses the parent. The same reviewer must read the view, supply
+its proof and wait for finalization. Missing access leaves the review incomplete.
+Existing manifests retain their original route. To change it, start a new round.
+
 ### Adaptive Codex delivery
 
 Run `export MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` before starting Codex to opt in.
