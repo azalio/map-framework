@@ -105,6 +105,16 @@ def artifacts() -> dict[str, bytes]:
             if p.is_file() and not p.name.endswith(".lock")}
 
 
+@pytest.mark.parametrize("provider_dir", ["", "codex"])
+def test_rendered_tip_movement_guidance_defers_to_runner(provider_dir):
+    skill = ROOT / "src/mapify_cli/templates" / provider_dir / "skills/map-review/SKILL.md"
+    step = skill.read_text().split("### Step A.1:", 1)[1].split("### Step A.1b:", 1)[0]
+    assert "Target tip movement requires abandonment" not in step
+    assert "resume the same round only if the runner verifies" in step
+    assert "rejects the admission or cannot verify equivalence" in step
+    assert "fresh admission" in step
+
+
 def test_default_control_retains_parent_diff_and_main_policy(stack):
     admission = admit()
     assert admission["target"]["base"] == stack["main"]

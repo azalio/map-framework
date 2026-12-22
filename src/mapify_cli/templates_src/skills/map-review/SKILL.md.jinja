@@ -313,7 +313,7 @@ Mode semantics:
 
 ### Step A.1: Gather changes
 
-Use the runner's admitted **merge-base**, not `HEAD` or a separate shell-selected base. For stacked branches, `<% cmd %>map-review --base-ref runtime` (also `--base-ref=runtime`) selects the parent's code scope; omission preserves defaults. Invalid explicit refs/ancestry are fatal, never fallback. Repeat the flag on admission retry. Target tip movement requires abandonment/re-admission even with unchanged merge-base. Trusted `REVIEW.md` remains default-branch authoritative.
+Use the runner's admitted **merge-base**, not `HEAD` or a separate shell-selected base. For stacked branches, `<% cmd %>map-review --base-ref runtime` (also `--base-ref=runtime`) selects the parent's code scope; omission preserves defaults. Invalid explicit refs/ancestry are fatal, never fallback. Repeat the flag on admission retry. If the target tip moves, resume the same round only if the runner verifies that the review inputs and effective policy are equivalent. If it rejects the admission or cannot verify equivalence, abandon the round and request fresh admission. Trusted `REVIEW.md` remains default-branch authoritative.
 Read Step A.1b's canonical bundle: `code_state` records committed/dirty changes, `attribution.base` is the full baseline SHA, and `attribution.diff` includes working-tree changes. Prompts include both committed and dirty work; never substitute empty `git diff HEAD` for a committed branch (#426) or omit dirty work.
 
 ### Step A.1b: Load canonical review context (bundle + handoff)
