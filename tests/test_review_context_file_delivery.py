@@ -607,6 +607,39 @@ def test_vc_codex_round_defaults_to_chunk_delivery(repository):
     assert served["type"] == "context_chunk", served
 
 
+def test_codex_file_reader_replays_bound_pointer_after_restart(repository, monkeypatch):
+    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1')
+    (repository / 'code.py').write_text(''.join(f'value_{i} = {i}\n' for i in range(1500)))
+    entry = prepare()['monitor']
+    assert '"resource_id": "*required"' in entry['prompt']
+    state = bind(entry)
+    monkeypatch.delenv('MAP_CODEX_REVIEW_FILE_READER')
+    rebuilt = runner.build_review_prompts(branch='feature')['prompts']['monitor']
+    assert rebuilt['prompt'] == entry['prompt']
+    assert rebuilt['context_transport']['delivery'] == 'file'
+    request = json.dumps({'type': 'context_request', 'context_id': state['context_id'],
+                          'resource_id': '*required', 'offset': 0})
+    args = ('--round-id', 'delivery-round', '--session-id', state['session_id'], '--agent-id', state['agent_id'])
+    served = cli('serve_review_context', '--reviewer', 'monitor', *args, payload=request)
+    assert served['type'] == 'context_file' and served['bytes'] > 8192
+    assert 'value_1499' not in json.dumps(served)
+    assert 'value_1499' in Path(served['path']).read_text()
+    assert cli('serve_review_context', '--reviewer', 'monitor', *args, payload=request) == served
+    assert acknowledge(state, file_ack(state, served, 'bad'))['status'] == 'error'
+    ready = cli('ack_review_context', *args, payload=json.dumps(file_ack(state, served, read_nonce(served))))
+    assert ready['status'] == 'context_ready'
+    assert runner.capture_review_output('monitor', json.dumps(final_envelope(ready)), 'delivery-round',
+                                        branch='feature')['status'] == 'success'
+
+
+def test_codex_chunk_round_does_not_switch_on_resume(repository, monkeypatch):
+    del repository
+    monkeypatch.delenv('MAP_CODEX_REVIEW_FILE_READER', raising=False)
+    entry = prepare()['monitor']
+    monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1')
+    assert runner.build_review_prompts(branch='feature')['prompts']['monitor']['prompt'] == entry['prompt']
+
+
 def test_vc_round_admitted_before_file_delivery_resumes_with_chunk_by_default(repository):
     del repository
     state = claude_round()
