@@ -11535,11 +11535,33 @@ def _codex_write_outcome(write: Any, canary: Path, original: bytes) -> str:
     return "recognized_denial" if denied else "unrecognized_denial"
 
 
-def verify_codex_reader(thread_id: str, attempt_id: str) -> dict[str, Any]:
+def _codex_diagnostic_version(version: object) -> str:
+    if isinstance(version, str) and len(version) <= 40 and re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+.][A-Za-z0-9.-]+)?", version
+    ):
+        return version
+    return "unknown"
+
+
+def _codex_map_version() -> str:
+    # Intent: report the project installation, even when a different mapify is on PATH.
+    path = Path(".map/mapify.lock.json")
+    try:
+        if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+            return _codex_diagnostic_version((_read_json_file(path) or {}).get("mapify_version"))
+    except (OSError, ValueError, RecursionError):
+        return "unknown"
+    return "unknown"
+
+
+def verify_codex_reader(thread_id: str, attempt_id: str, *, reviewer: str = "unknown") -> dict[str, Any]:
     """Check a fresh synthetic read and denied write without returning probe material."""
+    roles = (*LEGACY_NORMAL_REVIEWERS, *ADVERSARIAL_REVIEWERS, "security", "complexity_lens")
     result: dict[str, Any] = {
         "status": "failed", "failures": [], "unexpected_tools": {"outer": [], "nested": []},
-        "write_status": "missing_evidence",
+        "write_status": "missing_evidence", "recovery": "host_change",
+        "reviewer": reviewer if reviewer in roles else "unknown",
+        "map_version": _codex_map_version(), "codex_version": "unknown",
     }
     if not all(isinstance(item, str) and item.strip() for item in (thread_id, attempt_id)):
         return {**result, "failures": ["identity"]}
@@ -11557,7 +11579,10 @@ def verify_codex_reader(thread_id: str, attempt_id: str) -> dict[str, Any]:
                 return {**result, "status": "unsupported", "failures": ["host_evidence"]}
             if not isinstance(host, dict):
                 return {**result, "failures": ["host_evidence"]}
+            result["codex_version"] = _codex_diagnostic_version(host.get("codex_version"))
             result["write_status"] = _codex_write_outcome(host.get("write"), canary, original)
+    except (TimeoutError, subprocess.TimeoutExpired, ConnectionError):
+        return {**result, "failures": ["probe_incomplete"], "recovery": "resume"}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         # Host errors can contain private paths, messages and probe values.
         return {**result, "failures": ["probe_incomplete"]}
@@ -11611,7 +11636,7 @@ def verify_codex_reader(thread_id: str, attempt_id: str) -> dict[str, Any]:
                 else "<redacted>" for name in sorted(unexpected)[:8]
             ]
     if not failures:
-        result["status"] = "verified"
+        result.update(status="verified", recovery="none")
     return result
 
 
