@@ -498,3 +498,581 @@ def test_sibling_prompt_and_diagnostics_expose_required_same_file_sites(evidence
         invalid = {**search, field: value}
         assert not runner._review_sibling_search_checked(invalid, target, finding)
         assert diagnostic in runner._review_sibling_search_error(invalid, target, finding)
+
+
+def _new_branch_file_issue(rel_path: str) -> dict[str, Any]:
+    current = {"file_path": rel_path, "revision": "current", "quote": "return 10 / value"}
+    baseline = {"file_path": rel_path, "revision": "baseline", "absent": True}
+    return {
+        "severity": "HIGH",
+        "category": "correctness",
+        "description": "divide(0) raises ZeroDivisionError",
+        "reach_evidence": "public divide accepts zero",
+        "was_present_before_pr": False,
+        "bug_class": "zero_division",
+        "cause": "missing zero guard",
+        "failure_scenario": "call divide(0)",
+        "evidence_refs": [current],
+        "reachability": {
+            "status": "reachable",
+            "reason": "divide accepts value=0 without a guard before division",
+            "evidence_refs": [current],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "file did not exist on baseline",
+            "evidence_refs": [current, baseline],
+        },
+        "sibling_search": {
+            "searched_scope": [rel_path],
+            "method": "inspect every division in the added file",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{
+                "file_path": rel_path,
+                "symbol": "divide",
+                "disposition": "unresolved",
+                "evidence_refs": [current],
+            }],
+        },
+    }
+
+
+def _git_commit_all(message: str) -> None:
+    subprocess.run(["git", "add", "-A"], check=True)
+    subprocess.run(["git", "commit", "-m", message], check=True, capture_output=True)
+
+
+def test_renamed_new_file_can_be_resolved_with_absent_old_path(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+    assert original["affected_files"] == [old_path]
+    assert original["known_sibling_occurrences"][0]["file_path"] == old_path
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    Path(new_path).write_text(
+        "package pkg\nfunc divide(value int) int {\n    if value == 0 { return 0 }\n    return 10 / value\n}\n"
+    )
+    _git_commit_all("rename validator and add zero guard")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "if value == 0 { return 0 }"}
+    resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "renamed file now guards zero before division and old path is gone",
+        "evidence_refs": [old_absent_cur, new_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "old path is absent and new path returns 0 when value == 0",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path did not exist on baseline and is now absent",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [old_path, new_path],
+            "method": "verified old path is deleted and new path guards zero",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {
+                    "file_path": old_path,
+                    "symbol": "divide",
+                    "disposition": "fixed",
+                    "evidence_refs": [old_absent_cur],
+                },
+                {
+                    "file_path": new_path,
+                    "symbol": "divide",
+                    "disposition": "fixed",
+                    "evidence_refs": [new_cur],
+                },
+            ],
+        },
+    }
+    _round(runner, "round-2", [], [resolution])
+    ledger = json.loads(evidence_review.read_text())
+    row = ledger["findings_registry"][0]
+    assert row["validation"]["verdict"] == "refuted", row["validation"]
+    assert row["status"] == "tombstoned"
+    assert ledger["findings_verdict"] == "PROCEED", ledger["not_verified"]
+
+
+def test_renamed_new_file_omitting_old_path_still_fails(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    Path(new_path).write_text(
+        "package pkg\nfunc divide(value int) int {\n    if value == 0 { return 0 }\n    return 10 / value\n}\n"
+    )
+    _git_commit_all("rename validator and add zero guard")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "if value == 0 { return 0 }"}
+    resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "new path guards zero",
+        "evidence_refs": [old_absent_cur, new_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "new path returns 0 when value == 0",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path did not exist on baseline",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [new_path],
+            "method": "checked new path only",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{
+                "file_path": new_path,
+                "symbol": "divide",
+                "disposition": "fixed",
+                "evidence_refs": [new_cur],
+            }],
+        },
+    }
+    _round(runner, "round-2", [], [resolution])
+    row = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert row["validation"]["verdict"] == "insufficient_evidence"
+    assert f"sibling_search.searched_scope missing {old_path}" in row["validation"]["reasons"]
+
+
+def test_deleted_new_file_can_be_resolved_without_replacement(evidence_review):
+    runner = cast(Any, map_step_runner)
+    deleted_path = "pkg/temp_helper.go"
+    Path("pkg").mkdir()
+    Path(deleted_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add temp helper")
+
+    _round(runner, "round-1", [_new_branch_file_issue(deleted_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "rm", deleted_path], check=True, capture_output=True)
+    _git_commit_all("remove temp helper")
+
+    absent_cur = {"file_path": deleted_path, "revision": "current", "absent": True}
+    absent_base = {"file_path": deleted_path, "revision": "baseline", "absent": True}
+    resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "deleted helper file; no replacement exists",
+        "evidence_refs": [absent_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "file containing divide was removed",
+            "evidence_refs": [absent_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "file was absent on baseline and removed from branch",
+            "evidence_refs": [absent_cur, absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [deleted_path],
+            "method": "verified deleted helper is absent",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{
+                "file_path": deleted_path,
+                "symbol": "divide",
+                "disposition": "fixed",
+                "evidence_refs": [absent_cur],
+            }],
+        },
+    }
+    _round(runner, "round-2", [], [resolution])
+    ledger = json.loads(evidence_review.read_text())
+    row = ledger["findings_registry"][0]
+    assert row["validation"]["verdict"] == "refuted", row["validation"]
+    assert row["status"] == "tombstoned"
+    assert ledger["findings_verdict"] == "PROCEED", ledger["not_verified"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unrelated_nonexistent",
+        "new_finding_unadmitted",
+        "carried_recreated_on_disk",
+        "carried_broken_symlink",
+        "carried_quote_instead_of_absent",
+        "carried_baseline_only_occurrence",
+    ],
+)
+def test_absent_carried_path_boundaries_fail_closed(evidence_review, case):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    if case == "new_finding_unadmitted":
+        fake = "pkg/made_up.go"
+        issue = _new_branch_file_issue(fake)
+        absent_cur = {"file_path": fake, "revision": "current", "absent": True}
+        issue["evidence_refs"] = [absent_cur]
+        issue["reachability"]["evidence_refs"] = [absent_cur]
+        issue["baseline_attribution"]["evidence_refs"] = [
+            absent_cur,
+            {"file_path": fake, "revision": "baseline", "absent": True},
+        ]
+        _round(runner, "round-1", [issue])
+        row = json.loads(evidence_review.read_text())["findings_registry"][0]
+        assert row["validation"]["verdict"] == "insufficient_evidence"
+        return
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    Path(new_path).write_text(
+        "package pkg\nfunc divide(value int) int {\n    if value == 0 { return 0 }\n    return 10 / value\n}\n"
+    )
+    _git_commit_all("rename validator and add zero guard")
+
+    if case == "carried_recreated_on_disk":
+        Path(".gitignore").write_text(".map/\npkg/old_validator.go\n")
+        _git_commit_all("ignore old validator")
+        Path(old_path).write_text("stale untracked copy\n")
+    elif case == "carried_broken_symlink":
+        Path(old_path).symlink_to("missing-target")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "if value == 0 { return 0 }"}
+    search_scope = [old_path, new_path]
+    old_occ_refs = [old_absent_cur]
+    ev_refs = [old_absent_cur, new_cur]
+    if case == "unrelated_nonexistent":
+        fake = "pkg/made_up.go"
+        fake_absent = {"file_path": fake, "revision": "current", "absent": True}
+        search_scope = [old_path, new_path, fake]
+        ev_refs = [old_absent_cur, new_cur, fake_absent]
+    elif case == "carried_quote_instead_of_absent":
+        old_occ_refs = [{"file_path": old_path, "revision": "current", "quote": "return 10 / value"}]
+    elif case == "carried_baseline_only_occurrence":
+        old_occ_refs = [old_absent_base]
+
+    resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "checked renamed validator",
+        "evidence_refs": ev_refs,
+        "reachability": {
+            "status": "unreachable",
+            "reason": "old path absent and new path guards zero",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path absent on baseline and current",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": search_scope,
+            "method": "checked old and new paths",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {
+                    "file_path": old_path,
+                    "symbol": "divide",
+                    "disposition": "fixed",
+                    "evidence_refs": old_occ_refs,
+                },
+                {
+                    "file_path": new_path,
+                    "symbol": "divide",
+                    "disposition": "fixed",
+                    "evidence_refs": [new_cur],
+                },
+            ],
+        },
+    }
+    _round(runner, "round-2", [], [resolution])
+    row = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert row["validation"]["verdict"] == "insufficient_evidence", (case, row["validation"])
+    assert row["status"] != "tombstoned"
+
+
+def test_failed_resolution_cannot_promote_bogus_path_into_absent_allowlist(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    bogus_path = "pkg/bogus.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    Path(new_path).write_text(
+        "package pkg\nfunc divide(value int) int {\n    if value == 0 { return 0 }\n    return 10 / value\n}\n"
+    )
+    _git_commit_all("rename validator and add zero guard")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    bogus_absent_cur = {"file_path": bogus_path, "revision": "current", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "if value == 0 { return 0 }"}
+    bogus_resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "attempt with bogus path",
+        "evidence_refs": [old_absent_cur, new_cur, bogus_absent_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "old path absent and new path guards zero",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path absent on baseline and current",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [old_path, new_path, bogus_path],
+            "method": "checked old, new, and bogus paths",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": old_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [old_absent_cur]},
+                {"file_path": new_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [new_cur]},
+                {"file_path": bogus_path, "symbol": "nope", "disposition": "not_affected", "evidence_refs": [bogus_absent_cur]},
+            ],
+        },
+    }
+    _round(runner, "round-2", [], [bogus_resolution])
+    after_r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r2["validation"]["verdict"] == "insufficient_evidence"
+
+    # Re-submit the same bogus path on round 3: it must not have been promoted.
+    _round(runner, "round-3", [], [bogus_resolution])
+    after_r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r3["validation"]["verdict"] == "insufficient_evidence"
+    assert bogus_path not in after_r3.get("affected_files", [])
+    assert all(
+        item.get("file_path") != bogus_path
+        for item in after_r3.get("known_sibling_occurrences", [])
+    )
+
+
+def test_failed_resolution_re_report_cannot_promote_bogus_path(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    bogus_path = "pkg/bogus.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    _git_commit_all("rename validator without fixing defect")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    bogus_absent_cur = {"file_path": bogus_path, "revision": "current", "absent": True}
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "return 10 / value"}
+    bogus_resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "failed attempt referencing bogus path",
+        "evidence_refs": [old_absent_cur, new_cur, bogus_absent_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "claimed fixed with bogus path",
+            "evidence_refs": [old_absent_cur, new_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path absent on baseline and current",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [old_path, new_path, bogus_path],
+            "method": "checked old, new, and bogus paths",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": old_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [old_absent_cur]},
+                {"file_path": new_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [new_cur]},
+                {"file_path": bogus_path, "symbol": "nope", "disposition": "not_affected", "evidence_refs": [bogus_absent_cur]},
+            ],
+        },
+    }
+    _round(runner, "round-2", [], [bogus_resolution])
+    after_r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r2["validation"]["verdict"] == "insufficient_evidence"
+
+    # Re-report the same finding in round 3 via the reuse branch.
+    re_reported = _new_branch_file_issue(new_path)
+    re_reported["evidence_refs"] = [new_cur]
+    re_reported["reachability"]["evidence_refs"] = [new_cur]
+    re_reported["baseline_attribution"]["evidence_refs"] = [
+        new_cur,
+        {"file_path": new_path, "revision": "baseline", "absent": True},
+    ]
+    _round(runner, "round-3", [re_reported])
+    after_r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r3["id"] == original["id"]
+    assert bogus_path not in after_r3.get("affected_files", [])
+    assert all(
+        item.get("file_path") != bogus_path
+        for item in after_r3.get("known_sibling_occurrences", [])
+    )
+
+    # Round 4 resolution citing bogus_path with absent: true must still be rejected.
+    _round(runner, "round-4", [], [bogus_resolution])
+    after_r4 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r4["validation"]["verdict"] == "insufficient_evidence"
+    assert any(bogus_path in reason for reason in after_r4["validation"]["reasons"]), after_r4["validation"]
+
+
+def test_rejected_re_report_cannot_promote_unadmitted_path(evidence_review):
+    runner = cast(Any, map_step_runner)
+    old_path = "pkg/old_validator.go"
+    new_path = "pkg/new_validator.go"
+    bogus_path = "pkg/bogus.go"
+    Path("pkg").mkdir()
+    Path(old_path).write_text("package pkg\nfunc divide(value int) int {\n    return 10 / value\n}\n")
+    _git_commit_all("add old validator")
+
+    _round(runner, "round-1", [_new_branch_file_issue(old_path)])
+    original = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert original["validation"]["verdict"] == "confirmed"
+
+    subprocess.run(["git", "mv", old_path, new_path], check=True, capture_output=True)
+    _git_commit_all("rename validator without fixing defect")
+
+    new_cur = {"file_path": new_path, "revision": "current", "quote": "return 10 / value"}
+    bogus_absent_cur = {"file_path": bogus_path, "revision": "current", "absent": True}
+    re_reported = _new_branch_file_issue(new_path)
+    re_reported["evidence_refs"] = [new_cur, bogus_absent_cur]
+    re_reported["reachability"]["evidence_refs"] = [new_cur]
+    re_reported["baseline_attribution"]["evidence_refs"] = [
+        new_cur,
+        {"file_path": new_path, "revision": "baseline", "absent": True},
+    ]
+    re_reported["sibling_search"]["searched_scope"] = [new_path, bogus_path]
+    re_reported["sibling_search"]["occurrences"].append({
+        "file_path": bogus_path,
+        "symbol": "nope",
+        "disposition": "unresolved",
+        "evidence_refs": [bogus_absent_cur],
+    })
+    _round(runner, "round-2", [re_reported])
+    after_r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r2["id"] == original["id"]
+    assert after_r2["validation"]["verdict"] == "insufficient_evidence"
+    assert bogus_path not in after_r2.get("affected_files", [])
+    assert all(
+        item.get("file_path") != bogus_path
+        for item in after_r2.get("known_sibling_occurrences", [])
+    )
+
+    Path(new_path).write_text(
+        "package pkg\nfunc divide(value int) int {\n    if value == 0 { return 0 }\n    return 10 / value\n}\n"
+    )
+    _git_commit_all("fix zero guard in renamed validator")
+
+    old_absent_cur = {"file_path": old_path, "revision": "current", "absent": True}
+    old_absent_base = {"file_path": old_path, "revision": "baseline", "absent": True}
+    new_fixed_cur = {"file_path": new_path, "revision": "current", "quote": "if value == 0 { return 0 }"}
+    bogus_resolution = {
+        "finding_id": original["id"],
+        "bug_class": original["bug_class"],
+        "cause": original["cause"],
+        "evidence": "attempt citing bogus path from rejected re-report",
+        "evidence_refs": [old_absent_cur, new_fixed_cur, bogus_absent_cur],
+        "reachability": {
+            "status": "unreachable",
+            "reason": "old path absent and new path guards zero",
+            "evidence_refs": [old_absent_cur, new_fixed_cur],
+        },
+        "baseline_attribution": {
+            "status": "introduced",
+            "reason": "old path absent on baseline and current",
+            "evidence_refs": [old_absent_cur, old_absent_base],
+        },
+        "sibling_search": {
+            "searched_scope": [old_path, new_path, bogus_path],
+            "method": "checked old, new, and bogus paths",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": old_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [old_absent_cur]},
+                {"file_path": new_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [new_fixed_cur]},
+                {"file_path": bogus_path, "symbol": "nope", "disposition": "not_affected", "evidence_refs": [bogus_absent_cur]},
+            ],
+        },
+    }
+    _round(runner, "round-3", [], [bogus_resolution])
+    after_r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert after_r3["validation"]["verdict"] == "insufficient_evidence"
+    assert any(bogus_path in reason for reason in after_r3["validation"]["reasons"]), after_r3["validation"]
+
+    clean_resolution = {
+        **bogus_resolution,
+        "evidence": "old path absent and new path guards zero",
+        "evidence_refs": [old_absent_cur, new_fixed_cur],
+        "sibling_search": {
+            "searched_scope": [old_path, new_path],
+            "method": "checked old path is absent and new path guards zero",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": old_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [old_absent_cur]},
+                {"file_path": new_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [new_fixed_cur]},
+            ],
+        },
+    }
+    _round(runner, "round-4", [], [clean_resolution])
+    ledger4 = json.loads(evidence_review.read_text())
+    after_r4 = ledger4["findings_registry"][0]
+    assert after_r4["validation"]["verdict"] == "refuted", after_r4["validation"]
+    assert after_r4["status"] == "tombstoned"
+    assert ledger4["findings_verdict"] == "PROCEED", ledger4["not_verified"]
