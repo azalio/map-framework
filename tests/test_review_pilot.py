@@ -9,6 +9,7 @@ import pytest
 
 from mapify_cli.skills_eval import review_corpus
 from mapify_cli.skills_eval.review_pilot import prepare
+from tests.load_tolerance import LOAD_DEADLINE
 from tests.review_pilot_git_cache import GitRead, historical_git_cache
 
 
@@ -347,10 +348,13 @@ run(Path(sys.argv[1]), execute)
 """
     child = subprocess.Popen([sys.executable, "-c", script, str(directory)], cwd=REPO)
     try:
-        deadline = time.monotonic() + 30
-        while not (directory / "raw/0.stdout").exists() and time.monotonic() < deadline:
+        # Two uncached history validations precede the executor under the lock.
+        deadline = time.monotonic() + LOAD_DEADLINE
+        entered = directory / "raw/0.stdout"
+        while not entered.exists() and time.monotonic() < deadline:
+            assert child.poll() is None, f"Pilot exited before entering the executor ({child.returncode})"
             time.sleep(0.05)
-        assert (directory / "raw/0.stdout").exists()
+        assert entered.exists(), "Pilot timed out before entering the executor"
         with pytest.raises(ValueError, match="already running"):
             run(directory, lambda _: pytest.fail("concurrent invocation"))
     finally:

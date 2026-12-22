@@ -19685,6 +19685,65 @@ def _review_session_id(round_id: str, context_id: str, reviewer: str, ordering: 
     return hashlib.sha256(json.dumps([round_id, context_id, reviewer, ordering, agent_id]).encode()).hexdigest()
 
 
+def _codex_proof_binding(row: dict[str, Any], session_id: str, session: dict[str, Any], attempt: str) -> str:
+    """Bind the host attempt to the admitted snapshot without serializing its inventory."""
+    context_id = session["context_id"]
+    registered = row["context_manifests"][context_id]
+    shard = session.get("shard", "")
+    if (not re.fullmatch("[0-9a-f]{32}", attempt)
+            or session_id != _review_session_id(row["round_id"], context_id, session["reviewer"],
+                                         session["ordering"], session["agent_id"])
+            or registered["sha256"] != context_id or registered["reviewer"] != session["reviewer"]
+            or registered.get("shard", "") != shard or registered["bundle_sha256"] != row["bundle_receipt"]["sha256"]):
+        raise ValueError("Codex reader identity does not match the admitted context")
+    target = row["target"]
+    return _review_candidate_digest([session_id, attempt, shard, registered["bundle_sha256"], row["policy_hash"],
+                                     target["head"], target["base"], target["local_digest"], target["diff_digest"]])
+
+
+def _codex_proof_valid(row: dict[str, Any], session_id: str, *, progress_only: bool = False) -> bool:
+    """Validate a durable record. Live delivery additionally requires host continuity."""
+    try:
+        session = _review_delivery_session(row, session_id)
+        proof = session["isolation"]
+        if (row["binding"]["provider"] != "codex" or not _review_reader_admitted(row)
+                or not isinstance(proof, dict) or session["isolation_attempt"] != proof["attempt_id"]
+                or proof["binding"] != _codex_proof_binding(row, session_id, session, proof["attempt_id"])):
+            return False
+        # A failed or interrupted renewal retains the earlier ACKs, never live authority.
+        prior = session["verified_delivery"]
+        if proof["status"] != "verified":
+            return (progress_only and proof["status"] in {"pending", "unsupported", "failed"}
+                    and prior["binding"] == _codex_proof_binding(row, session_id, session, prior["attempt_id"]))
+        return (prior == {"attempt_id": proof["attempt_id"], "binding": proof["binding"]}
+                and proof["reviewer"] == session["reviewer"] and proof["failures"] == []
+                and proof["write_status"] == "recognized_denial"
+                and proof["unexpected_tools"] == {"outer": [], "nested": []})
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _check_codex_rebind(row: dict[str, Any], key: str, session_id: str, context_id: str, agent_id: str) -> None:
+    """Resume only the active reader. A replacement needs an unused thread."""
+    sessions = row.get("context_sessions", {})
+    previous_id = row.get("context_active", {}).get(key)
+    if previous_id == session_id:
+        previous = sessions[session_id]
+        # A fresh probe cannot certify evidence delivered before isolation was enforced.
+        if ((previous.get("offsets") or previous.get("pending") or previous.get("finalization_token"))
+                and not _codex_proof_valid(row, session_id, progress_only=True)):
+            raise ValueError("Unverified Codex delivery history requires a replacement reader")
+        return
+    if session_id in sessions or any(saved["agent_id"] == agent_id for saved in sessions.values()):
+        raise ValueError("A Codex replacement must use a fresh reader thread")
+    if previous_id is not None:
+        previous_context = sessions[previous_id]["context_id"]
+        if previous_context != context_id:
+            schema = row["context_manifests"][previous_context].get("runner_schema", 0)
+            if type(schema) is not int or not 0 <= schema < REVIEW_CONTEXT_RUNNER_SCHEMA:
+                raise ValueError("Codex context changed. Resume with the admitted reviewer inputs")
+
+
 @_review_transaction
 def bind_review_context(
     reviewer: str, context_id: str, agent_id: str, round_id: str, *,
@@ -19706,16 +19765,45 @@ def bind_review_context(
     ordering = ordering or "default"
     session_id = _review_session_id(round_id, context_id, reviewer, ordering, agent_id)
     shard = registered.get("shard", "")
+    key = _review_session_key(ordering, reviewer, shard)
+    codex = row["binding"].get("provider") == "codex"
+    if codex:
+        if (manifest["round_id"] != round_id or manifest["reviewer"] != reviewer
+                or manifest.get("shard", "") != shard or manifest["bundle_sha256"] != row["bundle_receipt"]["sha256"]):
+            raise ValueError("Codex manifest does not match the admitted review")
+        _check_codex_rebind(row, key, session_id, context_id, agent_id)
     session = row.setdefault("context_sessions", {}).setdefault(session_id, {
         **({"shard": shard} if shard else {}),
         "context_id": context_id, "reviewer": reviewer, "agent_id": agent_id, "ordering": ordering,
-        "required": required, "available": available, "offsets": ({"prompt": required["prompt"]["bytes"]} if registered["prompt_inline"] else {}),
+        "required": required, "available": available,
+        "offsets": ({"prompt": required["prompt"]["bytes"]} if not codex and registered["prompt_inline"] else {}),
         "pending": None,
     })
-    row.setdefault("context_active", {})[_review_session_key(ordering, reviewer, shard)] = session_id
+    row.setdefault("context_active", {})[key] = session_id
+    if codex:
+        attempt = os.urandom(16).hex()
+        identity = {"attempt_id": attempt, "binding": _codex_proof_binding(row, session_id, session, attempt)}
+        # Intent: revoke even if interrupted during the host call. The ledger lock
+        # serializes replacements and renewals until the checked result is published.
+        session["isolation_attempt"] = attempt
+        session["isolation"] = {"status": "pending", **identity}
+        _require_review_delivery_current(row, directory.name)
+        _write_json_file(directory / "review-verdict-ledger.json", ledger)
+        result = verify_codex_reader(agent_id, attempt, reviewer=reviewer)
+        session["isolation"] = {**result, **identity}
+        if result["status"] == "verified":
+            if _review_reader_admitted(row):
+                session["verified_delivery"] = identity
+            else:
+                session["isolation"].update(status="failed", failures=["profile"], recovery="host_change")
     _require_review_delivery_current(row, directory.name)
     _write_json_file(directory / "review-verdict-ledger.json", ledger)
-    return _review_delivery_state(session_id, session)
+    state = _review_delivery_state(session_id, session)
+    if codex:
+        state["isolation"] = session["isolation"]
+        if session["isolation"]["status"] != "verified":
+            state.pop("finalization_token", None)
+    return state
 
 
 @_review_transaction

@@ -3,15 +3,18 @@
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
 from tests.review_paraphrase_helpers import with_paraphrase
+from tests.test_codex_review_isolation import observations
 from tests.test_review_trusted_policy import SCRIPTS, git, runner
 
 
@@ -22,7 +25,11 @@ def repository(tmp_path, monkeypatch):
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
-    Path(".gitignore").write_text(".map/\n")
+    Path(".gitignore").write_text(".map/\n.codex/\n")
+    profile = Path(".codex/agents/review-reader.toml")
+    profile.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / profile, profile)
+    monkeypatch.setattr(runner, "_codex_host_observations", observations)
     Path("code.py").write_text("value = 1\n")
     git("add", ".")
     git("commit", "-qm", "base")
@@ -32,9 +39,9 @@ def repository(tmp_path, monkeypatch):
     return tmp_path
 
 
-def prepare(mode="normal", *, base_ref=None):
+def prepare(mode="normal", *, base_ref=None, provider="codex"):
     """Admit one snapshot and build its role-scoped immutable resources."""
-    admitted = runner.begin_review_run(review_mode=mode, arguments="--adversarial --compare-orderings" if mode == "compare_orderings" else "", round_id="delivery-round", provider="codex", branch="feature", base_ref=base_ref)
+    admitted = runner.begin_review_run(review_mode=mode, arguments="--adversarial --compare-orderings" if mode == "compare_orderings" else "", round_id="delivery-round", provider=provider, branch="feature", base_ref=base_ref)
     assert admitted["status"] == "success", admitted
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     builder = runner.build_adversarial_review_prompts if mode != "normal" else runner.build_review_prompts
@@ -150,6 +157,149 @@ def cli(*args, payload=None):
     return json.loads(result.stdout)
 
 
+def delivery_round():
+    return runner._read_review_ledger(Path(".map/feature"))["convergence"]["rounds"][-1]
+
+
+def test_concurrent_proof_binding(repository, monkeypatch):
+    """A delayed result and a saved proof must never authorize the wrong active binding."""
+    entry = prepare()["monitor"]
+    first = bind(entry)
+    sid = first["session_id"]
+    assert first.get("isolation", {}).get("status") == "verified", first
+    valid = runner._codex_proof_valid
+    row = delivery_round()
+    assert valid(row, sid)
+    for location, key in (
+        ("round", "round_id"), ("round", "policy_hash"), ("target", "head"),
+        ("session", "agent_id"), ("session", "context_id"), ("session", "reviewer"),
+        ("session", "ordering"), ("session", "shard"), ("session", "isolation"),
+        ("proof", "attempt_id"),
+    ):
+        changed = copy.deepcopy(row)
+        session = changed["context_sessions"][sid]
+        containers = {"round": changed, "target": changed["target"], "session": session, "proof": session["isolation"]}
+        containers[location][key] = "changed"
+        assert not valid(changed, sid), (location, key)
+
+    started, release = Event(), Event()
+
+    def delayed(thread, attempt, value, canary):
+        if thread == first["agent_id"]:
+            started.set()
+            assert release.wait(30)
+        return observations(thread, attempt, value, canary)
+
+    monkeypatch.setattr(runner, "_codex_host_observations", delayed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        renewal = pool.submit(runner.bind_review_context, "monitor", first["context_id"],
+                              first["agent_id"], "delivery-round", branch="feature")
+        try:
+            assert started.wait(30)
+            assert not valid(delivery_round(), sid), "Revocation must survive interruption mid-probe"
+            replacement = pool.submit(bind, entry, agent="new-thread")
+        finally:
+            release.set()
+        renewal.result()
+        new_sid = replacement.result()["session_id"]
+    latest = delivery_round()
+    assert not valid(latest, sid) and valid(latest, new_sid)
+    latest["context_sessions"][new_sid]["isolation"] = row["context_sessions"][sid]["isolation"]
+    assert not valid(latest, new_sid)
+
+
+def test_resume_and_replacement(repository, monkeypatch):
+    """Recheck a compatible thread and keep its acknowledged prefix, pending range and peer report."""
+    prompts = prepare()
+    monitor = deliver_all(bind(prompts["monitor"]))
+    capture = runner.capture_review_output("monitor", json.dumps(final_envelope(monitor)), "delivery-round", branch="feature")
+    assert capture["status"] == "success", capture
+    entry = prompts["predictor"]
+    first = bind(entry, role="predictor", agent="reader")
+    sid = first["session_id"]
+    advanced = acknowledge(first, serve(first, chunk_bytes=64))
+    pending = serve(advanced, chunk_bytes=64)
+    before = delivery_round()
+    proof = before["context_sessions"][sid].get("isolation")
+    assert proof and proof["status"] == "verified"
+    peer = before["receipts"]["default:monitor"]
+    assert pending["offset"] == 64
+    resumed = bind(entry, role="predictor", agent="reader")
+    assert resumed["session_id"] == sid
+    assert resumed["isolation"]["attempt_id"] != proof["attempt_id"]
+    assert resumed["remaining"] == advanced["remaining"]
+    assert resumed["pending_chunk"]["chunk_sha256"] == pending["chunk_sha256"]
+    assert serve(resumed, chunk_bytes=64) == pending
+    assert acknowledge(resumed, pending)["remaining"][0]["offset"] == pending["next_offset"]
+    renewed = delivery_round()
+    renewed["context_sessions"][sid]["isolation"] = proof
+    assert not runner._codex_proof_valid(renewed, sid)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_codex_host_observations", lambda *_: None)
+        refused = bind(entry, role="predictor", agent="reader")
+        assert refused["isolation"]["status"] == "unsupported"
+        failed = delivery_round()
+        assert not runner._codex_proof_valid(failed, sid)
+        assert failed["context_sessions"][sid]["offsets"][pending["resource_id"]] == pending["next_offset"]
+    replacement = bind(entry, role="predictor", agent="replacement")
+    assert replacement["session_id"] != sid
+    assert replacement["remaining"][0]["offset"] == 0
+    assert replacement["pending_chunk"] is None and "finalization_token" not in replacement
+    after = delivery_round()
+    assert runner._codex_proof_valid(after, replacement["session_id"])
+    assert after["receipts"]["default:monitor"] == peer
+    assert runner._codex_proof_valid(after, monitor["session_id"])
+
+
+def test_policy_and_delivery_drift(repository):
+    """A delivery-only edit resumes the same round. A changed provider instruction invalidates it."""
+    state = bind(prepare()["monitor"])
+    installed = Path(".map/scripts")
+    shutil.copytree(SCRIPTS, installed, dirs_exist_ok=True)
+    script = installed / "map_step_runner.py"
+    old = "max(256, resource_bytes // (4 * _review_fragment_count(resource_bytes)))"
+    content = script.read_text()
+    assert old in content
+    script.write_text(content.replace(old, old.replace("256", "128"), 1))
+    command = [sys.executable, str(script), "begin_review_run", "--branch", "feature",
+               "--provider", "codex", "--round-id", "delivery-round"]
+    resumed = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert json.loads(resumed.stdout)["resumed"]
+    saved = delivery_round()
+    profile = Path(".codex/agents/review-reader.toml")
+    profile.write_text(profile.read_text().replace('developer_instructions = """',
+                                                  'developer_instructions = """\nCheck the new contract.'))
+    rejected = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert rejected.returncode == 1 and "different review inputs" in rejected.stdout, rejected.stdout
+    assert state.get("isolation", {}).get("status") == "verified"
+    assert runner._codex_proof_valid(saved, state["session_id"])
+
+
+def test_legacy_manifest_replacement(repository):
+    """An incompatible older manifest requires a fresh reader. Current context drift is an error."""
+    first = deliver_all(bind(prepare()["monitor"]))
+    new = runner.build_review_prompts(branch="feature", review_preferences="Check the changed contract.")["prompts"]["monitor"]
+    new_context = new["context_transport"]["context_id"]
+    assert new_context != first["context_id"]
+    drift = runner.bind_review_context("monitor", new_context, "new-reader", "delivery-round", branch="feature")
+    assert drift["status"] == "error", drift
+    directory = Path(".map/feature")
+    ledger = runner._read_review_ledger(directory)
+    row = ledger["convergence"]["rounds"][-1]
+    original = row["context_manifests"][first["context_id"]]
+    original["runner_schema"] = runner.REVIEW_CONTEXT_RUNNER_SCHEMA - 1
+    runner._write_json_file(directory / "review-verdict-ledger.json", ledger)
+    reused = runner.bind_review_context("monitor", new_context, first["agent_id"], "delivery-round", branch="feature")
+    assert reused["status"] == "error"
+    fresh = bind(new, agent="new-reader")
+    assert fresh["remaining"][0]["offset"] == 0 and "finalization_token" not in fresh
+    current = delivery_round()
+    assert not runner._codex_proof_valid(current, first["session_id"])
+    assert runner._codex_proof_valid(current, fresh["session_id"])
+    assert deliver_all(fresh)["finalization_token"] != first["finalization_token"]
+
+
 def test_chunk_pair_fingerprints_once_per_publication(repository, monkeypatch):
     """Serve and ACK each re-check cheap signals without recomputing the target or trusted policy."""
     # A source timestamp ahead of the Git index makes optional status refreshes repeatable.
@@ -247,7 +397,7 @@ def test_early_final_stays_rejected_after_delivery_until_new_finalization_token(
 def test_restart_after_issue_and_after_ack_preserves_pending_prefix_and_token(repository):
     """Crash before ACK redelivers; crash after ACK resumes from durable progress."""
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     chunk = serve(state, chunk_bytes=512)
     recovered = cli("review_context_status", "--session-id", state["session_id"], "--round-id", "delivery-round")
     assert recovered["pending_chunk"]["chunk_sha256"] == chunk["chunk_sha256"]
@@ -337,7 +487,7 @@ def test_compare_orderings_and_adversarial_aggregate_require_each_session(reposi
 def test_concurrent_ack_replays_advance_once_in_fresh_processes(repository):
     """The existing ledger transaction serializes two host-delivery acknowledgments."""
     del repository
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     chunk = serve(state, chunk_bytes=512)
 
     def ack():
@@ -353,7 +503,7 @@ def test_concurrent_ack_replays_advance_once_in_fresh_processes(repository):
 
 def test_existing_capture_cannot_bypass_delivery_after_transport_is_issued(repository):
     """The completeness gate independently rejects an earlier capture without a delivery receipt."""
-    assert runner.begin_review_run(round_id="delivery-round", provider="codex", branch="feature")["status"] == "success"
+    assert runner.begin_review_run(round_id="delivery-round", provider="native", branch="feature")["status"] == "success"
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     envelope = with_paraphrase({"verdict": "approved", "issues": [],
                 "receipt": {"covered_files": [".gitignore", "code.py"], "skipped_files": [], "denied_access": [], "check_evidence": []}})
