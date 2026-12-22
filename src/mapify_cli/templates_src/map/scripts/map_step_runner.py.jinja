@@ -13986,8 +13986,8 @@ def _review_denied_split(row: dict[str, Any], denied: list[str]) -> tuple[list[s
                     # Free text can quote a required path, but a directory prefix or backup suffix
                     # makes it a different file. Allow a sentence-ending period, not an extension.
                     mentioned = path in whole and re.search(
-                        r'''(?:^|[\s`'"(\[<:=,])(?:\./)?''' + re.escape(path)
-                        + r'''(?=$|[\s`'"\])>:,;!?]|\.(?:\s|$))''', whole)
+                        r'''(?:^|[\s`'"‘“(\[<:=,;])(?:\./)?''' + re.escape(path)
+                        + r'''(?=$|[\s`'"’”\])>:,;!?]|\.(?:\s|$))''', whole)
                     if (mentioned or any(
                             path == text or fnmatch.fnmatchcase(path, text)
                             or path.startswith(text.rstrip("/") + "/") for text in texts)):

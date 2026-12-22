@@ -119,3 +119,9 @@ def test_denied_paths_match_complete_mentions_not_substrings():
     blocking = ["README.md", "src/", "src/*.py", "denied: `src/a.py`", "cannot read README.md."]
     optional = ["docs/README.md", "repo:src/a.py.bak", "old-README.md", "denied: `docs/README.md`"]
     assert runner._review_denied_split(row, blocking + optional) == (blocking, optional)
+
+
+@pytest.mark.parametrize("mention", ["cannot read “src/a.py”", "denied ‘src/a.py’", "denied:README.md;src/a.py"])
+def test_required_path_in_punctuated_denial_blocks(mention):
+    row = {"required_files": ["src/a.py"]}
+    assert runner._review_denied_split(row, [mention]) == ([mention], [])
