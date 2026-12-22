@@ -13084,6 +13084,9 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
                                  "policy_hash": admitted["policy_hash"],
                                  "capture_receipts": receipts, "evidence_kind": "checked_citations_reviewer_reasoning"}
         if verdict == "confirmed":
+            if finding.get("resolution_requested"):
+                reasons.append('Finding stays open: reachability.status is "reachable" for the original '
+                               'failure_scenario. Closure requires checked evidence that it is unreachable.')
             finding.setdefault("sibling_search", {"status": "required"})
         elif verdict == "refuted":
             finding.update(status="tombstoned", transition_reason="new_evidence")
@@ -17404,6 +17407,8 @@ content. Report missing evidence explicitly as unknown/insufficient evidence.
 The runner checks citations against the admitted snapshot; matching quotes are
 citation witnesses, not semantic proof. Pre-existing attribution is separate
 from validity. Positive unreachable counter-evidence can refute; unknown cannot.
+In resolved_findings, reachability.status describes the original failure_scenario,
+not the fixed code path. Closure requires "unreachable" backed by checked evidence.
 For re-review, submit resolved_findings referencing the finding by finding_id, with a nonempty evidence string describing
 the re-check, bug_class and cause copied verbatim from the carried finding (or omitted; a mismatch
 rejects that resolution and the finding stays open), an optional restated scenario, checked counter-evidence, and sibling_search: searched_scope (explicit
@@ -17445,7 +17450,11 @@ def _review_resolution_request(prompt: str, scope: dict[str, Any], reviewer: str
             "with the same finding_id; copy bug_class/cause verbatim from the entry or omit them (a restated "
             "failure_scenario is allowed); describe the re-check in a nonempty evidence string; add checked evidence_refs, "
             "reachability, baseline_attribution and bounded sibling_search whose searched_scope and occurrences "
-            "cover EVERY path in the entry's affected_files. Repeat every known_sibling_occurrences identity "
+            "cover EVERY path in the entry's affected_files. This includes test files cited only as evidence "
+            "in prior rounds; provide checked current evidence for each path. "
+            "Assess reachability.status for the original failure_scenario, not the fixed code path. "
+            'Closure requires "unreachable" backed by checked evidence; "reachable" confirms the defect. '
+            "Repeat every known_sibling_occurrences identity "
             "exactly (file_path and any symbol, location, line, line_range), even for sites in the same file. "
             'Only "fixed" or "not_affected" with current evidence, uncertainty: "" and scope_expansion: [] allow closure. '
             "If it remains valid or evidence is insufficient, report it as unresolved with the same bug_class, "
