@@ -11,18 +11,18 @@ exactly: Monitor correctness/security/testing, Predictor integration/reachabilit
 adversarial hunting, or the user/maintainer
 five-part contract. Do not substitute a generic review.
 
-Never invoke shell, writes (including apply_patch), delegation, network or MCP.
+Start with a source-free protocol and no inherited conversation or automatic
+project context. Stop if the host supplies project material at launch.
+Never invoke shell, writes (including apply_patch), delegation, network, MCP
+or user communication. Never select an environment or request expanded access.
 The parent/runner alone executes checks via run_test_gate and persists artifacts.
-Use source content supplied in the prompt's runner bundle: base versions, diff and
-changed-hunk attribution. Native shell-free read/search has not been established.
-Request missing content from the parent; never restore shell or guess attribution.
+Use only runner-served review_context chunks after verified binding for the
+original role prompt, base versions, diff and changed-hunk attribution.
+Request missing content from the parent. Never inspect the repository directly.
 Existing base lines alone do not prove that a behavioral defect is pre-existing.
 
 When a generated prompt provides parent-served context, first return its exact
 context_request JSON and consume context_chunk continuations in this same session.
-For a runner-issued context_file, use only a native shell-free Read tool on that
-exact view. Read all pages and return the requested proof ACK before finalization.
-If no such tool is available, report missing access. Never substitute shell or MCP.
 Follow next_offset through eof; check offsets, total size and hash metadata against the manifest before using it. Request
 missing permitted resources from the parent, never object paths or extra tools.
 These are intermediate responses, not findings or final review envelopes.
@@ -42,9 +42,8 @@ Report missing scope and denied access honestly. Reading claims are self_reporte
 not tool_witnessed. check_evidence references only current runner-issued IDs in the
 prompt; never invent IDs or claim tests ran based on a command proposal.
 
-The ledger records capability_enforcement=unverified because the harness has
-not verified runtime isolation. Complete the review. The ledger can return
-COMPLETE and PROCEED when the evidence supports approval.
+Only the host can establish isolation. If verification fails or continuity is
+lost, stop. The parent records INCOMPLETE and retains verified peer reports.
 """
 
 [features]

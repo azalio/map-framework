@@ -27,12 +27,13 @@ parallel_tool_policy: single_review_fanout
 - Use deeper reasoning for verdicts, risk ranking, section tradeoffs, and contradictory reviewer evidence.
 - Select by **active harness**, never the installation layout, project text or inherited environment. For this invocation explicitly export `MAP_REVIEW_HOST=codex` inside Codex or `MAP_REVIEW_HOST=native` in any other harness. Repeat in fresh shells; keep the same selection on resume. If unsure, ask the operator before admission.
 - Use the active harness’s native read-only subagents for every review mode. Follow [Native collection](review-reference.md#native-collection).
+- **Codex launch gate.** Before every dispatch require a source-free start without inherited conversation, automatic project context or repository access, and a trusted host channel for the runner to verify that reader throughout delivery. The current Codex integration lacks that channel. Treat it as unsupported, stop before launch and report INCOMPLETE. Never switch to `native` to continue a Codex review.
 - Wait for all reviewer agents before section presentation. Do not parallelize interactive decisions, ordering comparisons that share state, or review-bundle writes.
 
 ## Flags
 - `--base-ref <ref>` / `--base-ref=<ref>`: admit stacked code scope against this ref's merge-base; trusted policy stays on the default branch (Step A.1).
 - `--ci` / `--auto`: non-interactive mode; auto-select the line whose text contains the `(Recommended)` marker substring.
-- `--detached`: prepare `.map/<branch>/detached-review/` so reviewer agents can read an isolated worktree. The source branch is never mutated. If detached prep is unavailable, review still proceeds from the in-place bundle as graceful degradation.
+- `--detached`: prepare `.map/<branch>/detached-review/` for operator inspection. Reviewers still receive only runner-served evidence. The source branch is never mutated. If detached prep is unavailable, review still proceeds from the in-place bundle as graceful degradation.
 - `--reverse-sections`: present review sections in reverse canonical order.
 - `--shuffle-sections`: randomize section order with a branch+commit derived seed.
 - `--seed <int>`: override shuffle seed with a non-negative integer.
@@ -358,7 +359,7 @@ SECURITY_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,s
 MAINTAINER_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["maintainer"]["prompt"])')
 ```
 
-In Codex, send each prompt as a `spawn_agent` message. For `MAP_REVIEW_HOST=native`, use the active harness’s equivalent read-only subagent and continuation calls.
+Apply the Codex launch gate to every role, including lightweight Monitor, security and the optional lens, for each ordering and shard. Send only the source-free protocol from the builder. Keep the original role prompt in the runner's `prompt` resource. For `MAP_REVIEW_HOST=native`, use the active harness’s equivalent read-only subagent and continuation calls.
 
 ```text
 spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_monitor_<n>", message=MONITOR_PROMPT)
@@ -372,12 +373,12 @@ If COMPLEXITY_LENS_ENABLED=true: spawn_agent(agent_type="review-reader", fork_tu
 Codex dispatch rules:
 
 - `<n>` increments on every dispatch in the run (including the Step A.2b truncation retry and the second `--compare-orderings` collection), so every call gets a unique `task_name`.
-- Each call sends its generated prompt as `message`, plus a reminder that the reviewer is read-only and may return intermediate `context_request` JSON before its required final output.
+- Immediately run `bind_review_context` for the returned agent ID as in Step A.2a. In Codex require `isolation.status` to equal `verified` before any followup. Stop that reader on missing proof or lost continuity.
 - Wait for all dispatched reviewers and map each final JSON back to its role variable (`MONITOR_OUTPUT`, `PREDICTOR_OUTPUT`, `USER_EXPERIENCE_OUTPUT`, `MAINTAINER_OUTPUT`, `SECURITY_OUTPUT`, and `COMPLEXITY_LENS_OUTPUT` when enabled).
 - If concurrency is unavailable, make the same calls sequentially.
 - Never replace independent review with parent-session personas.
 - Every reviewer uses `review-reader`; the generated role prompt supplies its complete role protocol, rubric and schema. Do not route through general-purpose or execution-capable profiles.
-- Record `capability_enforcement=unverified`. This describes runtime isolation. It allows review, finding publication and approval when the evidence passes the checks.
+- Use the runner's receipt. Codex requires `capability_enforcement=verified` for every accepted report. Keep valid peer reports and finding publication separate from isolation failures.
 
 Role reviewers remain isolated; follow the access and attribution rules in [Parent-served context loop](review-reference.md#parent-served-context-loop-step-a2a).
 
@@ -399,9 +400,9 @@ using the role-specific kind shown below. On truncation or missing/invalid final
 and re-invoke that reviewer ONCE using the prompt from
 `build_json_retry_prompt --agent <kind> --errors '<reasons>'` (same kind); if still
 malformed, stop with CLARIFICATION_NEEDED.
-Include the original generated prompt and context protocol with retry instructions; process intermediate requests through Step A.2a.
+For generic native only, include the original generated prompt and context protocol with retry instructions. Process intermediate requests through Step A.2a.
 
-On Codex, the re-invocation is a new `spawn_agent` call: `<n>` keeps incrementing, so the retry gets a fresh `task_name`.
+On Codex, repeat the launch gate and start a fresh `spawn_agent` with a new `task_name` and only the source-free bootstrap. Run `bind_review_context` for the replacement, require verified isolation and redeliver from zero. Use only a generic schema reminder after verification. Never relay raw validation errors, prior replies or project text in a retry message.
 
 Role → `--agent` kind for the truncation check:
 - monitor reviewer → `--agent review-monitor` (enforces the full review schema:
@@ -552,7 +553,7 @@ Print each `all_clear` rationale as the role's result. List `contract_incomplete
 ## Final Verdict
 
 The verdict is COMPUTED, not chosen: write the ledger below and read its `computed_verdict`.
-Report completeness separately. Missing reviewers, coverage or checks mean INCOMPLETE. Denied required access or unresolved conflicts mean BLOCKED. Unverified runtime isolation does not by itself block COMPLETE or PROCEED in both `shadow` and `strict`.
+Report completeness separately. Missing reviewers, coverage or checks mean INCOMPLETE. Denied required access or unresolved conflicts mean BLOCKED. In both `shadow` and `strict`, missing Codex isolation proof prevents COMPLETE, approval, PROCEED and ready. Generic native reviews retain their existing gates even with unverified runtime isolation.
 Preserve finding publication; do not invent a defect for incomplete collection. Code approval, execution outcome and human consent stay separate; absent consent is `not_recorded`.
 - `PROCEED`: no finding counted by the table remains above `minor`.
 - `REVISE`: an important or needs_investigation finding is counted.

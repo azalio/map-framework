@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from mapify_cli import app
 from mapify_cli.delivery.managed_file_copier import extract_metadata
+from tests.load_tolerance import LOAD_DEADLINE
 
 
 @pytest.fixture(params=["claude", "codex"])
@@ -48,7 +49,10 @@ def test_installed_reader_capability_configuration(installed_reader):
         assert profile["features"]["shell_tool"] is False
         assert profile["features"]["multi_agent_v2"] is False
         assert profile["agents"]["enabled"] is False
-        assert "unverified" in text and "PROCEED" in text
+        instructions = profile["developer_instructions"]
+        assert "source-free" in instructions and "review_context" in instructions
+        assert "user communication" in instructions.lower()
+        assert "capability_enforcement=unverified" not in instructions
         assert not (root / ".claude").exists()
     for field in ("covered_files", "skipped_files", "denied_access", "check_evidence"):
         assert field in text
@@ -150,9 +154,77 @@ def test_all_installed_review_dispatches_use_reader(installed_reader):
     assert "make -k test" not in skill
     assert "receipt" in skill and "self_reported" in skill
     if provider == "codex":
-        assert "capability_enforcement=unverified" in skill
+        assert "isolation.status" in skill and "verified" in skill
         assert "INCOMPLETE" in skill
         assert "finding publication" in skill
+
+
+@pytest.mark.parametrize("installed_reader", ["codex"], indirect=True)
+@pytest.mark.parametrize("case", ["lightweight", "security", "adversarial"])
+def test_installed_isolation_dispatch(installed_reader, case, monkeypatch):
+    """Resolve each installed spawn message without launching any real agent."""
+    root, _ = installed_reader
+    directory = root / ".agents/skills/map-review"
+    adversarial = case == "adversarial"
+    guide = (directory / ("adversarial-reference.md" if adversarial else "SKILL.md")).read_text()
+    marker = "PRIVATE_DISPATCH_MARKER"
+    monkeypatch.setenv("MAP_REVIEW_HOST", "codex")
+
+    def run(*argv):
+        return subprocess.run(argv, check=True, capture_output=True, text=True, timeout=LOAD_DEADLINE).stdout
+
+    run("git", "init", "-b", "main")
+    run("git", "config", "user.email", "test@example.invalid")
+    run("git", "config", "user.name", "Test")
+    (root / ".map/config.yaml").write_text("minimality: lite\nreview:\n  security_gates: strict\n")
+    (root / "writer.py").write_text("VALUE = 1\n")
+    run("git", "add", "-A")
+    run("git", "add", "-f", ".map/config.yaml")
+    run("git", "commit", "-m", "base")
+    run("git", "checkout", "-b", "feature")
+    args = ["--mode", "lightweight"] if case == "lightweight" else []
+    if adversarial:
+        args = ["--arguments=--adversarial --compare-orderings"]
+        monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", "125536")
+        for index in range(6):
+            (root / f"part{index}.py").write_text("".join(f"value_{i} = {i}\n" for i in range(900)))
+    code = "import subprocess\nsubprocess.run('true', shell=True)\n" if case == "security" else "VALUE = 2\n"
+    (root / "writer.py").write_text(code + f"# {marker}\n")
+    run("git", "add", "-A")
+    run("git", "commit", "-m", "change")
+    runner = [sys.executable, ".map/scripts/map_step_runner.py"]
+    admitted = json.loads(run(*runner, "begin_review_run", "--provider", "codex", *args))
+    roles = set(admitted["scheduled_reviewers"])
+    if adversarial:
+        assert admitted["review_mode"] == "compare_orderings" and len(admitted["shard_ids"]) > 1
+        assert {"blind", "edge_case", "acceptance"} <= roles
+    elif case == "security":
+        assert "security" in roles
+        roles.add("complexity_lens")
+    else:
+        assert roles == {"monitor"}
+    assert json.loads(run(*runner, "create_review_bundle"))["status"] == "success"
+    launches = re.findall(r'spawn_agent\(agent_type="review-reader", fork_turns="none", '
+                          r'task_name="map_review_(\w+)_<n>", message=(\w+)\)', guide)
+    assert len(launches) == guide.count("spawn_agent(")
+    variables = dict(launches)
+    assert roles <= variables.keys()
+    builder = "build_adversarial_review_prompts" if adversarial else "build_review_prompts"
+    block = next(b for b in re.findall(r"```bash\n(.*?)\n```", guide, re.DOTALL) if f".py {builder} " in b)
+    block = block.replace("[paste Review Preferences section above]", marker)
+    names = " ".join(f'"${name}"' for name in variables.values())
+    for shard in admitted.get("shard_ids") or [""]:
+        monkeypatch.setenv("SHARD", shard)
+        messages = run("bash", "-ec", block + "\nprintf '%s\\0' " + names)
+        by_role = dict(zip(variables, messages.split("\0")[:-1], strict=True))
+        for role in roles:
+            assert marker not in by_role[role] and "writer.py" not in by_role[role]
+            assert '"context_request"' in by_role[role] and '"manifest"' in by_role[role]
+            context_id, = re.findall(r'"context_id": "([a-f0-9]{64})"', by_role[role])
+            manifest = json.loads((root / ".map/feature/review-context-objects" / context_id).read_text())
+            assert manifest["reviewer"] == role and manifest.get("shard", "") == shard
+    before_launch = guide.split("spawn_agent(", 1)[0].lower()
+    assert "source-free" in before_launch and "unsupported" in before_launch
 
 
 @pytest.mark.skipif(
