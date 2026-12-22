@@ -1428,6 +1428,13 @@ def _merge_runtime_exclude(
         for line in gitignore_lines
     ):
         return None
+    # A tracked negation may overlap a wildcard without defeating it under
+    # #649. Appending another lower-priority copy cannot change that match.
+    missing = [
+        path for path in missing if not _has_effective_gitignore_path(exclude_lines, path)
+    ]
+    if not missing:
+        return False
     _prepare_info_exclude_directory(exclude)
     block: list[bytes] = []
     if not _has_gitignore_marker(exclude_lines, _UPDATE_RUNTIME_GITIGNORE_MARKER):
