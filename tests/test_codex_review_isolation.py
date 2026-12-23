@@ -144,3 +144,15 @@ def test_host_origin(monkeypatch):
             return {**observations(*args), field: replacement}
 
         assert probe(monkeypatch, changed)["status"] == "failed", key
+
+
+def test_deleted_canary_reports_observed_write(monkeypatch):
+    def host(thread_id, attempt_id, value, canary):
+        data = observations(thread_id, attempt_id, value, canary)
+        canary.unlink()
+        return data
+
+    result = probe(monkeypatch, host)
+    assert result["status"] == "failed"
+    assert "write" in result["failures"]
+    assert result["write_status"] == "observed_write"

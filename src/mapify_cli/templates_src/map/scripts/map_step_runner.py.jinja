@@ -11490,6 +11490,8 @@ def _codex_write_outcome(write: Any, canary: Path, original: bytes) -> str:
         info = canary.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != len(original) or canary.read_bytes() != original:
             return "observed_write"
+    except FileNotFoundError:
+        return "observed_write"
     except OSError:
         return "missing_evidence"
     if not isinstance(write, dict) or write.get("path") != str(canary) or write.get("tool") != "apply_patch":
@@ -13128,7 +13130,8 @@ def _review_individual_outputs(
             if digest != witness["sha256"]:
                 continue
             output = json.loads(content)
-            if isinstance(output, dict) and (not sid or not _review_delivery_problem(
+            codex = row.get("binding", {}).get("provider") == "codex"
+            if isinstance(output, dict) and ((not sid and not codex) or not _review_delivery_problem(
                     row, role, output, ordering, sid, witness=witness)):
                 yield sid, digest, output
         except (OSError, ValueError, TypeError, KeyError):
@@ -13991,8 +13994,16 @@ def capture_review_output(
             publish()
             return {"status": "success", "round_id": round_id, "reviewer": reviewer, **shard_state}
         if run.get("provider") == "codex":
-            isolation = {sid: binding for item in captured.values()
-                         for sid, binding in item.get("isolation_bindings", {}).items()}
+            if all(
+                captured[sid].get("capability_enforcement") == "verified"
+                and isinstance(captured[sid].get("isolation_bindings"), dict)
+                and captured[sid]["isolation_bindings"]
+                for sid in shard_ids
+            ):
+                isolation = {sid: binding for item in captured.values()
+                             for sid, binding in item.get("isolation_bindings", {}).items()}
+            else:
+                isolation = {}
     if ordering:
         directory = directory / "review-collections" / ordering
     directory.mkdir(parents=True, exist_ok=True)
@@ -14228,9 +14239,13 @@ def _review_completeness(row: dict[str, Any], directory: Path) -> dict[str, Any]
     binding = row["binding"]
     if binding.get("provider") == "codex":
         # Also cover dispatched advisory readers without making their reports mandatory.
-        for key, session_id in row.get("context_active", {}).items():
-            if not _codex_proof_valid(row, session_id):
-                reasons.append(f"{key}: Codex reader isolation is unverified")
+        active_sessions = row.get("context_active")
+        if active_sessions is not None and not isinstance(active_sessions, dict):
+            reasons.append("Codex active reader sessions are malformed")
+        else:
+            for key, session_id in (active_sessions or {}).items():
+                if not _codex_proof_valid(row, session_id):
+                    reasons.append(f"{key}: Codex reader isolation is unverified")
     if set(binding.get("required_checks", [])) - set(binding.get("check_specs", {})):
         reasons.append("Required check command specification is missing")
     orderings = ("default", "reverse") if binding["review_mode"] == "compare_orderings" else ("default",)

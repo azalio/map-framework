@@ -3919,3 +3919,75 @@ def test_named_readers_require_static_read_only_profiles(review_git_workspace, p
     final = runner.write_review_verdict_ledger(current_run=True)
     assert final["completeness"]["status"] == "INCOMPLETE", final["completeness"]
     assert not final["code_approval"]["approved"]
+
+
+def test_unverified_codex_individual_capture_cannot_supply_validation_provenance(review_git_workspace, monkeypatch):
+    runner = cast(Any, map_step_runner)
+    monkeypatch.setattr(runner, "_codex_host_observations", observations)
+    admission = _admit_receipt_review(runner, provider="codex")
+    assert admission["status"] == "success", admission
+    prompts = runner.build_review_prompts()["prompts"]
+    _capture_full_roster_clean(runner, admission, prompts, "receipt", monitor_payload=_codex_monitor())
+    ledger_path = review_git_workspace / "review-verdict-ledger.json"
+    original = json.loads(ledger_path.read_text())
+    row = original["convergence"]["rounds"][-1]
+    assert len(list(runner._review_individual_outputs(review_git_workspace, row, "default", "monitor"))) == 1
+
+    unverified = json.loads(json.dumps(row))
+    unverified["receipts"]["default:monitor"]["capability_enforcement"] = "unverified"
+    assert list(runner._review_individual_outputs(review_git_workspace, unverified, "default", "monitor")) == []
+
+    missing_iso = json.loads(json.dumps(row))
+    (active_sid,) = missing_iso["context_active"].values()
+    del missing_iso["context_sessions"][active_sid]["isolation"]
+    assert list(runner._review_individual_outputs(review_git_workspace, missing_iso, "default", "monitor")) == []
+
+    malformed = json.loads(json.dumps(row))
+    malformed["context_active"] = []
+    completeness = runner._review_completeness(malformed, review_git_workspace)
+    assert completeness["status"] == "INCOMPLETE"
+    assert any("malformed" in reason for reason in completeness["reasons"]), completeness["reasons"]
+
+
+def test_sharded_codex_merge_requires_every_shard_verified(tmp_path, monkeypatch):
+    from tests import test_review_changed_scope as scope
+    from tests.review_context_helpers import install_test_codex_host
+
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], check=True)
+    Path(".gitignore").write_text(".map/\n.codex/\n")
+    install_test_codex_host(scope.runner, monkeypatch)
+    Path("base.py").write_text("value = 1\n")
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], check=True)
+    subprocess.run(["git", "checkout", "-qb", "feature"], check=True)
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES",
+                       scope.shard_budget(scope.runner.REVIEW_ROLE_RUBRIC_RESERVE_BYTES + 60_000))
+    scope.write_changes()
+    scope.write_many(6)
+    admitted = scope.runner.begin_review_run(branch="feature", scheduled_reviewers=["monitor"],
+                                             provider="codex", round_id="r", base_ref="main")
+    assert admitted["status"] == "success" and len(admitted["shard_ids"]) > 1, admitted
+    assert scope.runner.create_review_bundle(branch="feature")["status"] == "success"
+    ledger_path = tmp_path / ".map/feature/review-verdict-ledger.json"
+    shards = scope.runner._read_review_ledger(tmp_path / ".map/feature")["convergence"]["rounds"][-1]["shards"]
+    for index, shard in enumerate(shards):
+        sid = shard["id"]
+        entry = scope.runner.build_review_prompts(branch="feature", shard=sid)["prompts"]["monitor"]
+        proof = scope.deliver(entry, "monitor", f"reader-{sid}")
+        payload = scope.monitor_output(proof, shard["files"])
+        payload.update(passed_checks=shard["files"], failed_checks=[], evidence=[])
+        raw = json.dumps(payload)
+        assert not scope.runner.detect_truncated_agent_output(raw, agent_kind="review-monitor")["truncated"]
+        if index == len(shards) - 1:
+            ledger = scope.runner._read_review_ledger(tmp_path / ".map/feature")
+            prior_shard = ledger["convergence"]["rounds"][-1]["shard_receipts"]["default:monitor"][shards[0]["id"]]
+            prior_shard["capability_enforcement"] = "unverified"
+            scope.runner._write_json_file(ledger_path, ledger)
+        result = scope.runner.capture_review_output("monitor", raw, "r", branch="feature", shard=sid)
+        assert result["status"] == "success", result
+    merged = scope.runner._read_review_ledger(tmp_path / ".map/feature")["convergence"]["rounds"][-1]["receipts"]["default:monitor"]
+    assert merged["capability_enforcement"] != "verified"
+    assert "isolation_bindings" not in merged
