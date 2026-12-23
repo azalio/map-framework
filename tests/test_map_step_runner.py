@@ -10447,7 +10447,7 @@ class TestCreateReviewBundle:
         self, monkeypatch, branch_workspace, tmp_path, capsys
     ):
         import mapify_cli
-        import mapify_cli.schemas as schemas
+        from mapify_cli import schemas
         from mapify_cli.delivery.managed_file_copier import inject_metadata
 
         report = map_step_runner.build_prior_stage_consumption_report
