@@ -14417,7 +14417,11 @@ def _audit_discarded_candidates(
 ) -> None:
     """Retain rejected hypotheses; the parent checks semantics, the runner checks binding/citations."""
     registry = {row["id"]: dict(row) for row in prior.get("discarded_candidates", [])}
-    legacy_ids = {row_id for row_id, row in registry.items() if "admitted_evidence_files" not in row}
+    legacy_rows = {
+        row_id: dict(row)
+        for row_id, row in registry.items()
+        if "admitted_evidence_files" not in row
+    }
     admitted_files = (
         set(admitted["target"].get("context_files", admitted["target"].get("required_files", [])))
         if admitted is not None else None
@@ -14457,26 +14461,61 @@ def _audit_discarded_candidates(
             if admitted_files is not None or admitted_evidence_files:
                 entry["admitted_evidence_files"] = admitted_evidence_files
             registry[identifier] = entry
-    if admitted_files is not None and legacy_ids:
+    if admitted_files is not None and legacy_rows:
         prior_rounds = prior.get("convergence", {}).get("rounds", [])
-        historical_admitted: set[str] = set()
+        round_snapshots: list[tuple[bytes, set[str]]] = []
+        seen_suffixes: set[bytes] = set()
         if isinstance(prior_rounds, list):
-            for round_row in prior_rounds:
-                if isinstance(round_row, dict) and isinstance(round_row.get("target"), dict):
-                    target = round_row["target"]
-                    historical_admitted.update(
-                        p for p in target.get("context_files", target.get("required_files", []))
-                        if isinstance(p, str) and p
-                    )
-        for row_id in legacy_ids:
+            for round_row in reversed(prior_rounds):
+                if (not isinstance(round_row, dict)
+                        or not isinstance(round_row.get("target"), dict)
+                        or "policy_hash" not in round_row):
+                    continue
+                target = round_row["target"]
+                ctx = {"target": target, "policy_hash": round_row["policy_hash"]}
+                ctx_suffix = ("," + json.dumps(ctx, sort_keys=True, separators=(",", ":")) + "]").encode()
+                if ctx_suffix in seen_suffixes:
+                    continue
+                seen_suffixes.add(ctx_suffix)
+                round_files = {
+                    p for p in target.get("context_files", target.get("required_files", []))
+                    if isinstance(p, str) and p
+                }
+                round_snapshots.append((ctx_suffix, round_files))
+        for row_id, prior_row in legacy_rows.items():
             row = registry[row_id]
             existing = {p for p in row.get("admitted_evidence_files", []) if isinstance(p, str)}
-            raw_refs = row.get("candidate", {}).get("evidence_refs", []) if isinstance(row.get("candidate"), dict) else []
-            backfilled = {
-                ref["file_path"] for ref in raw_refs
-                if isinstance(ref, dict) and isinstance(ref.get("file_path"), str)
-                and ref["file_path"] in historical_admitted
-            } if isinstance(raw_refs, list) else set()
+            prior_audit = prior_row.get("audit")
+            bindings = {
+                b for b in (
+                    prior_row.get("binding"),
+                    prior_audit.get("binding") if isinstance(prior_audit, dict) else None,
+                )
+                if isinstance(b, str) and b
+            }
+            backfilled: set[str] = set()
+            prior_cand = prior_row.get("candidate")
+            if bindings and isinstance(prior_cand, dict) and round_snapshots:
+                cand_prefix = ("[" + json.dumps(prior_cand, sort_keys=True, separators=(",", ":"))).encode()
+                base_hash = hashlib.sha256(cand_prefix)
+                remaining = set(bindings)
+                matched_files: set[str] = set()
+                for ctx_suffix, round_files in round_snapshots:
+                    digest_check = base_hash.copy()
+                    digest_check.update(ctx_suffix)
+                    digest = digest_check.hexdigest()
+                    if digest in remaining:
+                        matched_files.update(round_files)
+                        remaining.discard(digest)
+                        if not remaining:
+                            break
+                raw_refs = prior_cand.get("evidence_refs", [])
+                if matched_files and isinstance(raw_refs, list):
+                    backfilled = {
+                        ref["file_path"] for ref in raw_refs
+                        if isinstance(ref, dict) and isinstance(ref.get("file_path"), str)
+                        and ref["file_path"] in matched_files
+                    }
             row["admitted_evidence_files"] = sorted(existing | backfilled)
     binding_context = {key: admitted[key] for key in ("target", "policy_hash")} if admitted else None
     for row in registry.values():
@@ -14499,7 +14538,7 @@ def _audit_discarded_candidates(
     # An unchanged candidate does not imply its confirming finding is still valid.
     # Recheck retained decisions too; an explicit replacement audit takes precedence.
     audits = [row["audit"] for row in registry.values() if row["id"] not in supplied
-              and row.get("audit", {}).get("verdict") in {"refuted", "restored"}] + audits
+              and row.get("audit", {}).get("verdict") in ("refuted", "restored")] + audits
     seen_audits = set()
     for audit in audits:
         identifier = audit.get("candidate_id") if isinstance(audit, dict) else None
@@ -14517,7 +14556,7 @@ def _audit_discarded_candidates(
             reason_detail = "no admitted review round"
         elif audit.get("binding") != row["binding"]:
             reason_detail = "binding mismatch (stale candidate audit)"
-        elif audit.get("verdict") not in {"refuted", "restored", "unresolved"}:
+        elif not isinstance(audit.get("verdict"), str) or audit["verdict"] not in {"refuted", "restored", "unresolved"}:
             reason_detail = "verdict must be 'refuted', 'restored', or 'unresolved'"
         elif not isinstance(audit.get("reason"), str) or not audit["reason"].strip():
             reason_detail = "reason must be a nonempty string"
@@ -14551,7 +14590,7 @@ def _audit_discarded_candidates(
             row["audit"] = {"verdict": "pending"}
             errors.append(f"{identifier}: {reason_detail}")
     pending = [row["id"] for row in registry.values() if row.get("audit", {}).get("verdict")
-               not in {"refuted", "restored"}]
+               not in ("refuted", "restored")]
     ledger["discarded_candidates"] = list(registry.values())
     ledger["candidate_audit"] = {"pending": pending, "errors": errors,
                                  "status": "incomplete" if pending or errors else "complete"}

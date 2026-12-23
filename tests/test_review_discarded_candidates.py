@@ -439,6 +439,7 @@ def test_carried_candidate_allows_absent_proof_for_renamed_new_file_and_rejects_
     ({"evidence_refs": [
         {"file_path": "divide.py", "revision": ["current"], "quote": "return 10 / value"},
     ]}, "revision must be 'current' or 'baseline'"),
+    ({"verdict": ["refuted"]}, "verdict must be 'refuted', 'restored', or 'unresolved'"),
 ])
 def test_candidate_audit_errors_report_specific_failure_reason(evidence_review, change, expected):
     runner = cast(Any, map_step_runner)
@@ -453,13 +454,20 @@ def test_candidate_audit_errors_report_specific_failure_reason(evidence_review, 
 def test_legacy_candidate_row_backfills_admitted_evidence_files_from_prior_rounds(evidence_review):
     runner = cast(Any, map_step_runner)
     Path("pkg").mkdir()
+    Path("pkg/only_round0.py").write_text("def temp():\n    return 0\n")
+    subprocess.run(["git", "add", "divide.py", "pkg/only_round0.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add round-0 only file"], check=True, capture_output=True)
+    _capture(runner, [], round_id="round-0")
+    subprocess.run(["git", "rm", "pkg/only_round0.py"], check=True, capture_output=True)
+    Path("pkg").mkdir(exist_ok=True)
     Path("pkg/old_helper.py").write_text("def helper():\n    return 1\n")
-    subprocess.run(["git", "add", "divide.py", "pkg/old_helper.py"], check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "add helper"], check=True, capture_output=True)
+    subprocess.run(["git", "add", "pkg/old_helper.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "replace with helper"], check=True, capture_output=True)
     legacy_candidate = {
         **_candidate(),
         "evidence_refs": [
             {"file_path": "pkg/old_helper.py", "revision": "current", "quote": "return 1"},
+            {"file_path": "pkg/only_round0.py", "revision": "current", "quote": "return 0"},
             {"file_path": "pkg/bogus.py", "revision": "current", "quote": "nope"},
         ],
     }
@@ -511,6 +519,17 @@ def test_legacy_candidate_row_backfills_admitted_evidence_files_from_prior_round
     for row in (legacy_row, new_row):
         assert any(row["id"] in err and "not in the admitted snapshot inventory" in err
                    for err in res["candidate_audit"]["errors"]), res["candidate_audit"]["errors"]
+
+    res = _run_audits([
+        _refuted(legacy_row, [
+            {"file_path": "pkg/only_round0.py", "revision": "current", "absent": True},
+            {"file_path": "pkg/only_round0.py", "revision": "baseline", "absent": True},
+        ]),
+        _refuted(new_row, _issue()["baseline_attribution"]["evidence_refs"]),
+    ])
+    assert res["candidate_audit"]["status"] == "incomplete"
+    assert any(legacy_row["id"] in err and "not in the admitted snapshot inventory" in err
+               for err in res["candidate_audit"]["errors"]), res["candidate_audit"]["errors"]
 
     res = _run_audits([
         _refuted(legacy_row, [
