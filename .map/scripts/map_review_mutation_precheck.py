@@ -327,6 +327,16 @@ def _witnesses(run: dict[str, Any]) -> set[tuple[Any, Any]]:
     return {(node, line) for node, line, _ in run.get("assertions", [])}
 
 
+def _review_verdict(run, nodes, baseline_skips):
+    # Never remove a new skip, a missing test or a skip that changed to a pass.
+    items = run.get("items", {})
+    if {n for n, state in items.items() if state == "skipped"} != baseline_skips:
+        return "inconclusive"
+    if baseline_skips:
+        run = {**run, "items": {n: v for n, v in items.items() if n not in baseline_skips}}
+    return mutation_check.verdict(run, nodes - baseline_skips)
+
+
 def _baseline_summary(run: dict[str, Any]) -> dict[str, Any]:
     return {
         "execution": run.get("execution"),
@@ -432,7 +442,10 @@ def _execute_group_trials(
 
     group["baseline"] = _baseline_summary(baseline)
     nodes = set(baseline.get("items", {}).keys())
-    if mutation_check.verdict(baseline, nodes) != "passed":
+    skips = {n for n in nodes if baseline["items"][n] == "skipped"} if go_locations is None else set()
+    if skips:
+        group["baseline"]["skipped_nodeids"] = sorted(skips)
+    if _review_verdict(baseline, nodes, skips) != "passed":
         try:
             mutation_check.remaining(deadline)
         except TimeoutError:
@@ -494,7 +507,7 @@ def _execute_group_trials(
             entry["reason"] = str(exc)
             continue
 
-        result = mutation_check.verdict(first, nodes)
+        result = _review_verdict(first, nodes, skips)
         if result == "passed":
             if equivalent:
                 entry["outcome"] = "equivalent"
@@ -527,8 +540,8 @@ def _execute_group_trials(
 
             confirmed = (
                 not equivalent
-                and mutation_check.verdict(clean, nodes) == "passed"
-                and mutation_check.verdict(again, nodes) == "detected"
+                and _review_verdict(clean, nodes, skips) == "passed"
+                and _review_verdict(again, nodes, skips) == "detected"
                 and _witnesses(first) == _witnesses(again)
             )
             if confirmed:

@@ -65,7 +65,9 @@ class Evidence:
         report = result.get_result()
         if report.when == "call":
             self.items[item.nodeid] = report.outcome
-        if report.skipped or hasattr(report, "wasxfail"):
+        if report.skipped and report.when in ("setup", "call") and not hasattr(report, "wasxfail"):
+            self.items[item.nodeid] = "skipped"
+        elif report.skipped or hasattr(report, "wasxfail"):
             self.problems.append([item.nodeid, report.when, "skipped or marked xfail"])
         elif report.failed:
             error = call.excinfo

@@ -290,6 +290,18 @@ def _bin_dir_without(tmp_path: Path, excluded: set[str]) -> str:
     return str(bin_dir)
 
 
+def test_review_verdict_requires_stable_skips_and_passing_evidence():
+    verdict = map_review_mutation_precheck._review_verdict
+    run = {"execution": "success", "items": {"a": "passed", "b": "skipped"},
+           "exit_code": 0, "problems": [], "assertions": []}
+    assert verdict(run, {"a", "b"}, {"b"}) == "passed"
+    assert verdict(run, {"a", "b"}, set()) == "inconclusive"
+    assert verdict(run, {"a", "b", "c"}, {"b"}) == "inconclusive"
+    assert verdict(run, {"a", "b"}, {"a"}) == "inconclusive"
+    run["items"] = {"b": "skipped"}
+    assert verdict(run, {"b"}, {"b"}) == "inconclusive"
+
+
 @pytest.mark.skipif(not PYTEST_AVAILABLE, reason="pytest executable unavailable")
 def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -331,7 +343,13 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
                 "    assert has_free_shipping(49) is False\n\n"
                 "def test_promo_smoke():\n"
                 "    result = check_promo_code('NONE')\n"
-                "    assert result is not None\n"
+                "    assert result is not None\n\n"
+                "import pytest, unittest\n"
+                "@pytest.mark.skipif(True, reason='optional')\n"
+                "def test_optional(): pass\n"
+                "class Extra(unittest.TestCase):\n"
+                "    @unittest.skipUnless(False, 'optional')\n"
+                "    def test_db(self): pass\n"
             ),
         },
     )
