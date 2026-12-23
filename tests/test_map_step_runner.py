@@ -10443,6 +10443,26 @@ class TestCreateReviewBundle:
         assert isinstance(stages, dict)
         assert stages["review"]["status"] == "warn"
 
+    def test_create_review_bundle_skips_stale_ambient_schema(
+        self, monkeypatch, branch_workspace, tmp_path, capsys
+    ):
+        import mapify_cli
+        import mapify_cli.schemas as schemas
+        from mapify_cli.delivery.managed_file_copier import inject_metadata
+
+        report = map_step_runner.build_prior_stage_consumption_report
+        monkeypatch.setattr(map_step_runner, "build_prior_stage_consumption_report",
+                            lambda *a, **kw: dict(report(*a, **kw), valid=True))
+        runner = tmp_path / "installed.py"
+        runner.write_text(inject_metadata("#!/usr/bin/env python3\n", ".py", "5.1.1", "abc"))
+        monkeypatch.setattr(map_step_runner, "__file__", str(runner))
+        monkeypatch.setattr(mapify_cli, "__version__", "3.38.0")
+        monkeypatch.setattr(schemas, "validate_artifact", lambda *a: (False, ["stale"]))
+        result = map_step_runner.create_review_bundle()
+        assert "schema_validation_error" not in result
+        assert result["manifest_status"]["status"] == "ready"
+        assert "3.38.0" in capsys.readouterr().err
+
     def test_create_review_bundle_warns_on_schema_drift(
         self, monkeypatch, branch_workspace
     ):
