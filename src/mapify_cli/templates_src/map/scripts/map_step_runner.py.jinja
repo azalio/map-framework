@@ -12856,6 +12856,57 @@ def _review_carried_absent_paths(finding: dict[str, Any], allowed: set[str]) -> 
     return carried - allowed
 
 
+def _review_refs_error(
+    refs: Any,
+    target: dict[str, Any],
+    revisions: set[str],
+    *,
+    absent_paths: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Return an empty string when every ref passes verification, else the first concrete reason."""
+    if not isinstance(refs, list) or not refs:
+        return "evidence_refs must be a nonempty array"
+    allowed = set(target.get("context_files", target.get("required_files", [])))
+    seen: set[str] = set()
+    try:
+        for index, ref in enumerate(refs):
+            prefix = f"evidence_refs[{index}]"
+            if not isinstance(ref, dict):
+                return f"{prefix} must be an object"
+            name, revision, quote = ref.get("file_path"), ref.get("revision"), ref.get("quote")
+            if not isinstance(name, str) or not name:
+                return f"{prefix}.file_path must be a nonempty string"
+            if revision not in {"current", "baseline"}:
+                return f"{prefix}.revision must be 'current' or 'baseline'"
+            if name not in allowed and not (name in absent_paths and ref.get("absent") is True):
+                return f"{prefix}.file_path {name!r} is not in the admitted snapshot inventory"
+            path = Path(name)
+            if (path.is_absolute() or ".." in path.parts
+                    or path.is_symlink() or not path.resolve().is_relative_to(Path.cwd().resolve())):
+                return f"{prefix}.file_path {name!r} is outside the repository or a symlink"
+            if ref.get("absent") is True:
+                # Intent: an empty successful tree query proves absence; a Git failure never does.
+                absent = (not path.exists() if revision == "current" else not _review_git_bytes(
+                    "ls-tree", "-z", target["base"], "--", name))
+                if not absent:
+                    return f"{prefix}.file_path {name!r} is present at {revision} (expected absent)"
+                seen.add(revision)
+                continue
+            if not isinstance(quote, str) or not quote.strip():
+                return f"{prefix}.quote must be a nonempty string"
+            text = (path.read_text(encoding="utf-8") if revision == "current"
+                    else _review_git_bytes("show", f"{target['base']}:{name}").decode("utf-8"))
+            if quote not in text:
+                return f"{prefix}: quote not found in {name!r} at {revision}"
+            seen.add(revision)
+        missing = sorted(revisions - seen)
+        if missing:
+            return f"missing required revision(s): {', '.join(missing)}"
+        return ""
+    except (OSError, UnicodeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        return f"cannot verify evidence_refs: {exc}"
+
+
 def _review_refs_checked(
     refs: Any,
     target: dict[str, Any],
@@ -12863,41 +12914,7 @@ def _review_refs_checked(
     *,
     absent_paths: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    if not isinstance(refs, list) or not refs:
-        return False
-    allowed = set(target.get("context_files", target.get("required_files", [])))
-    seen = set()
-    try:
-        for ref in refs:
-            if not isinstance(ref, dict):
-                return False
-            name, revision, quote = ref.get("file_path"), ref.get("revision"), ref.get("quote")
-            if not isinstance(name, str) or not name or revision not in {"current", "baseline"}:
-                return False
-            if name not in allowed and not (name in absent_paths and ref.get("absent") is True):
-                return False
-            path = Path(name)
-            if (path.is_absolute() or ".." in path.parts
-                    or path.is_symlink() or not path.resolve().is_relative_to(Path.cwd().resolve())):
-                return False
-            if ref.get("absent") is True:
-                # Intent: an empty successful tree query proves absence; a Git failure never does.
-                absent = (not path.exists() if revision == "current" else not _review_git_bytes(
-                    "ls-tree", "-z", target["base"], "--", name))
-                if not absent:
-                    return False
-                seen.add(revision)
-                continue
-            if not isinstance(quote, str) or not quote.strip():
-                return False
-            text = (path.read_text(encoding="utf-8") if revision == "current"
-                    else _review_git_bytes("show", f"{target['base']}:{name}").decode("utf-8"))
-            if quote not in text:
-                return False
-            seen.add(revision)
-        return revisions.issubset(seen)
-    except (OSError, UnicodeError, ValueError, KeyError, subprocess.TimeoutExpired):
-        return False
+    return not _review_refs_error(refs, target, revisions, absent_paths=absent_paths)
 
 
 def _review_occurrence_identity(occurrence: dict[str, Any]) -> dict[str, Any]:
@@ -14400,6 +14417,10 @@ def _audit_discarded_candidates(
 ) -> None:
     """Retain rejected hypotheses; the parent checks semantics, the runner checks binding/citations."""
     registry = {row["id"]: dict(row) for row in prior.get("discarded_candidates", [])}
+    admitted_files = (
+        set(admitted["target"].get("context_files", admitted["target"].get("required_files", [])))
+        if admitted is not None else None
+    )
     errors = []
     for reviewer, envelope in envelopes.items():
         candidates = envelope.get("discarded_candidates", [] if admitted is None else None)
@@ -14422,8 +14443,19 @@ def _audit_discarded_candidates(
             identity = [reviewer, *(candidate[key] for key in fields[:4]), candidate["evidence_refs"]]
             identifier = "RVC-" + _review_candidate_digest(identity)[:20]
             previous = registry.get(identifier, {})
-            registry[identifier] = {**previous, "id": identifier, "source_reviewer": reviewer,
-                                    "candidate": candidate}
+            prior_files = {p for p in previous.get("admitted_evidence_files", []) if isinstance(p, str)}
+            if admitted_files is not None:
+                cand_files = {
+                    ref["file_path"] for ref in candidate["evidence_refs"]
+                    if isinstance(ref, dict) and isinstance(ref.get("file_path"), str) and ref["file_path"]
+                } & admitted_files
+                admitted_evidence_files = sorted(prior_files | cand_files)
+            else:
+                admitted_evidence_files = sorted(prior_files)
+            entry = {**previous, "id": identifier, "source_reviewer": reviewer, "candidate": candidate}
+            if admitted_evidence_files:
+                entry["admitted_evidence_files"] = admitted_evidence_files
+            registry[identifier] = entry
     binding_context = {key: admitted[key] for key in ("target", "policy_hash")} if admitted else None
     for row in registry.values():
         binding = _review_candidate_digest([row["candidate"], binding_context])
@@ -14458,27 +14490,44 @@ def _audit_discarded_candidates(
             errors.append(f"{identifier}: duplicate audit")
             continue
         seen_audits.add(identifier)
-        valid = (admitted is not None and audit.get("binding") == row["binding"]
-                 and audit.get("verdict") in {"refuted", "restored", "unresolved"}
-                 and isinstance(audit.get("reason"), str) and bool(audit["reason"].strip()))
-        if valid and admitted is not None and audit["verdict"] == "refuted":
-            valid = (isinstance(audit.get("invariant"), str) and bool(audit["invariant"].strip())
-                     and _review_refs_checked(audit.get("evidence_refs"), admitted["target"], {"current", "baseline"}))
-        if valid and audit["verdict"] == "restored":
+        reason_detail = ""
+        if admitted is None:
+            reason_detail = "no admitted review round"
+        elif audit.get("binding") != row["binding"]:
+            reason_detail = "binding mismatch (stale candidate audit)"
+        elif audit.get("verdict") not in {"refuted", "restored", "unresolved"}:
+            reason_detail = "verdict must be 'refuted', 'restored', or 'unresolved'"
+        elif not isinstance(audit.get("reason"), str) or not audit["reason"].strip():
+            reason_detail = "reason must be a nonempty string"
+        elif audit["verdict"] == "refuted":
+            if not isinstance(audit.get("invariant"), str) or not audit["invariant"].strip():
+                reason_detail = "refuted audit requires a nonempty invariant"
+            else:
+                absent_paths = (
+                    {p for p in row.get("admitted_evidence_files", []) if isinstance(p, str)} - admitted_files
+                    if admitted_files is not None else frozenset()
+                )
+                reason_detail = _review_refs_error(
+                    audit.get("evidence_refs"), admitted["target"], {"current", "baseline"},
+                    absent_paths=absent_paths,
+                )
+        elif audit["verdict"] == "restored":
             # Restoration must reach the ordinary evidence gate, including adversarial quorum.
-            valid = any(finding.get("id") == audit.get("finding_id")
-                        and finding.get("validation", {}).get("verdict") == "confirmed"
-                        and not finding.get("contract_gaps")
-                        and _review_candidate_witnesses_retained(row["candidate"], finding)
-                        and all(finding.get(key) == row["candidate"][key]
-                                for key in ("bug_class", "cause", "failure_scenario"))
-                        for finding in ledger["findings_registry"])
-        if valid:
+            matched = any(finding.get("id") == audit.get("finding_id")
+                          and finding.get("validation", {}).get("verdict") == "confirmed"
+                          and not finding.get("contract_gaps")
+                          and _review_candidate_witnesses_retained(row["candidate"], finding)
+                          and all(finding.get(key) == row["candidate"][key]
+                                  for key in ("bug_class", "cause", "failure_scenario"))
+                          for finding in ledger["findings_registry"])
+            if not matched:
+                reason_detail = "restored audit does not match a confirmed finding retaining candidate witnesses"
+        if not reason_detail:
             row["audit"] = {**audit, "checked_by": "parent_step_a3",
                             "evidence_kind": "checked_citations_parent_reasoning"}
         else:
             row["audit"] = {"verdict": "pending"}
-            errors.append(f"{identifier}: stale, incomplete or unsupported candidate audit")
+            errors.append(f"{identifier}: {reason_detail}")
     pending = [row["id"] for row in registry.values() if row.get("audit", {}).get("verdict")
                not in {"refuted", "restored"}]
     ledger["discarded_candidates"] = list(registry.values())

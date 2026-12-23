@@ -319,3 +319,129 @@ def test_retained_restoration_is_rechecked_after_recapture(evidence_review, repl
     assert entry["binding"] == binding
     assert entry["audit"]["verdict"] == "pending"
     assert identifier in ledger["candidate_audit"]["pending"]
+
+
+def _add_committed_file_on_main(rel_path: str, content: str) -> None:
+    subprocess.run(["git", "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "wip change"], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+    target = Path(rel_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    subprocess.run(["git", "add", rel_path], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", f"add {rel_path}"], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", "main"], check=True, capture_output=True)
+
+
+def test_compacted_snapshot_ledger_allows_refuting_with_untouched_repo_file(evidence_review):
+    runner = cast(Any, map_step_runner)
+    _add_committed_file_on_main("scripts/run_tests.sh", "#!/bin/sh\necho ok\n")
+    _capture(runner, [_candidate()])
+    raw = json.loads(evidence_review.read_text())
+    round_entry = raw["convergence"]["rounds"][-1]
+    assert "review_snapshot_sha256" in round_entry["target"]
+    assert "context_files" not in round_entry["target"]
+    assert "scripts/run_tests.sh" not in round_entry["target"]["required_files"]
+    refs = [
+        {"file_path": "scripts/run_tests.sh", "revision": "current", "quote": "echo ok"},
+        {"file_path": "scripts/run_tests.sh", "revision": "baseline", "quote": "echo ok"},
+    ]
+    runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=_audit_file(
+        evidence_review, evidence_refs=refs))
+    ledger = json.loads(evidence_review.read_text())
+    assert ledger["candidate_audit"]["status"] == "complete"
+    assert ledger["findings_verdict"] == "PROCEED"
+
+
+def test_carried_candidate_allows_refuting_file_merged_to_base(evidence_review):
+    runner = cast(Any, map_step_runner)
+    _add_committed_file_on_main("scripts/run_tests.sh", "#!/bin/sh\necho v1\n")
+    Path("scripts/run_tests.sh").write_text("#!/bin/sh\necho v2\n")
+    _capture(runner, [_candidate()], round_id="before-merge")
+    assert runner.abandon_review_round("before-merge", "sync script to main")["status"] == "success"
+    subprocess.run(["git", "add", "scripts/run_tests.sh"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "update script"], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+    Path("scripts/run_tests.sh").write_text("#!/bin/sh\necho v2\n")
+    subprocess.run(["git", "add", "scripts/run_tests.sh"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "sync script to main"], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", "main"], check=True, capture_output=True)
+    _capture(runner, [], round_id="after-merge")
+    raw = json.loads(evidence_review.read_text())
+    assert "scripts/run_tests.sh" not in raw["convergence"]["rounds"][-1]["target"]["required_files"]
+    refs = [
+        {"file_path": "scripts/run_tests.sh", "revision": "current", "quote": "echo v2"},
+        {"file_path": "scripts/run_tests.sh", "revision": "baseline", "quote": "echo v2"},
+    ]
+    runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=_audit_file(
+        evidence_review, evidence_refs=refs))
+    ledger = json.loads(evidence_review.read_text())
+    assert ledger["candidate_audit"]["status"] == "complete"
+    assert ledger["findings_verdict"] == "PROCEED"
+
+
+def test_carried_candidate_allows_absent_proof_for_renamed_new_file_and_rejects_bogus(evidence_review):
+    runner = cast(Any, map_step_runner)
+    Path("pkg").mkdir()
+    Path("pkg/old_helper.py").write_text("def helper():\n    return 1\n")
+    subprocess.run(["git", "add", "divide.py", "pkg/old_helper.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add helper"], check=True, capture_output=True)
+    candidate = {
+        **_candidate(),
+        "evidence_refs": [
+            {"file_path": "pkg/old_helper.py", "revision": "current", "quote": "return 1"},
+            {"file_path": "pkg/bogus.py", "revision": "current", "quote": "nope"},
+        ],
+    }
+    _capture(runner, [candidate], round_id="round-1")
+    row = json.loads(evidence_review.read_text())["discarded_candidates"][0]
+    assert row["admitted_evidence_files"] == ["pkg/old_helper.py"]
+    assert runner.abandon_review_round("round-1", "rename helper")["status"] == "success"
+    subprocess.run(["git", "mv", "pkg/old_helper.py", "pkg/new_helper.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "rename helper"], check=True, capture_output=True)
+    _capture(runner, [], round_id="round-2")
+    bogus_refs = [
+        {"file_path": "pkg/bogus.py", "revision": "current", "absent": True},
+        {"file_path": "pkg/bogus.py", "revision": "baseline", "absent": True},
+    ]
+    runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=_audit_file(
+        evidence_review, evidence_refs=bogus_refs))
+    ledger = json.loads(evidence_review.read_text())
+    assert ledger["candidate_audit"]["status"] == "incomplete"
+    assert any("not in the admitted snapshot inventory" in err for err in ledger["candidate_audit"]["errors"])
+    valid_refs = [
+        {"file_path": "pkg/old_helper.py", "revision": "current", "absent": True},
+        {"file_path": "pkg/old_helper.py", "revision": "baseline", "absent": True},
+        {"file_path": "pkg/new_helper.py", "revision": "current", "quote": "return 1"},
+    ]
+    runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=_audit_file(
+        evidence_review, evidence_refs=valid_refs))
+    ledger = json.loads(evidence_review.read_text())
+    assert ledger["candidate_audit"]["status"] == "complete"
+    assert ledger["findings_verdict"] == "PROCEED"
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ({"binding": "old"}, "binding mismatch"),
+    ({"invariant": ""}, "nonempty invariant"),
+    ({"evidence_refs": [{"file_path": "divide.py", "revision": "current", "quote": "return 10 / value"}]},
+     "missing required revision(s): baseline"),
+    ({"evidence_refs": [
+        {"file_path": "divide.py", "revision": "current", "quote": "invented guard"},
+        {"file_path": "divide.py", "revision": "baseline", "quote": "if value == 0:\n        return 0"},
+    ]}, "quote not found"),
+    ({"evidence_refs": [
+        {"file_path": "no_such_file.py", "revision": "current", "quote": "x"},
+        {"file_path": "divide.py", "revision": "baseline", "quote": "if value == 0:\n        return 0"},
+    ]}, "not in the admitted snapshot inventory"),
+])
+def test_candidate_audit_errors_report_specific_failure_reason(evidence_review, change, expected):
+    runner = cast(Any, map_step_runner)
+    _capture(runner, [_candidate()])
+    runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=_audit_file(evidence_review, **change))
+    ledger = json.loads(evidence_review.read_text())
+    assert ledger["candidate_audit"]["status"] == "incomplete"
+    assert ledger["findings_verdict"] != "PROCEED"
+    assert any(expected in err for err in ledger["candidate_audit"]["errors"]), ledger["candidate_audit"]["errors"]
