@@ -436,6 +436,9 @@ def test_carried_candidate_allows_absent_proof_for_renamed_new_file_and_rejects_
         {"file_path": "no_such_file.py", "revision": "current", "quote": "x"},
         {"file_path": "divide.py", "revision": "baseline", "quote": "if value == 0:\n        return 0"},
     ]}, "not in the admitted snapshot inventory"),
+    ({"evidence_refs": [
+        {"file_path": "divide.py", "revision": ["current"], "quote": "return 10 / value"},
+    ]}, "revision must be 'current' or 'baseline'"),
 ])
 def test_candidate_audit_errors_report_specific_failure_reason(evidence_review, change, expected):
     runner = cast(Any, map_step_runner)
@@ -445,3 +448,80 @@ def test_candidate_audit_errors_report_specific_failure_reason(evidence_review, 
     assert ledger["candidate_audit"]["status"] == "incomplete"
     assert ledger["findings_verdict"] != "PROCEED"
     assert any(expected in err for err in ledger["candidate_audit"]["errors"]), ledger["candidate_audit"]["errors"]
+
+
+def test_legacy_candidate_row_backfills_admitted_evidence_files_from_prior_rounds(evidence_review):
+    runner = cast(Any, map_step_runner)
+    Path("pkg").mkdir()
+    Path("pkg/old_helper.py").write_text("def helper():\n    return 1\n")
+    subprocess.run(["git", "add", "divide.py", "pkg/old_helper.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add helper"], check=True, capture_output=True)
+    legacy_candidate = {
+        **_candidate(),
+        "evidence_refs": [
+            {"file_path": "pkg/old_helper.py", "revision": "current", "quote": "return 1"},
+            {"file_path": "pkg/bogus.py", "revision": "current", "quote": "nope"},
+        ],
+    }
+    _capture(runner, [legacy_candidate], round_id="round-1")
+    raw = json.loads(evidence_review.read_text())
+    raw["discarded_candidates"][0].pop("admitted_evidence_files", None)
+    evidence_review.write_text(json.dumps(raw, indent=2) + "\n")
+    assert runner.abandon_review_round("round-1", "rename helper")["status"] == "success"
+    subprocess.run(["git", "mv", "pkg/old_helper.py", "pkg/new_helper.py"], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "rename helper"], check=True, capture_output=True)
+    new_candidate = {
+        **_candidate(),
+        "candidate_id": "C-2",
+        "cause": "new round hypothesis citing removed file",
+        "evidence_refs": [
+            {"file_path": "pkg/old_helper.py", "revision": "current", "quote": "return 1"},
+        ],
+    }
+    _capture(runner, [new_candidate], round_id="round-2")
+    ledger = json.loads(evidence_review.read_text())
+    by_id = {row["id"]: row for row in ledger["discarded_candidates"]}
+    legacy_row = next(row for row in ledger["discarded_candidates"] if row["candidate"]["candidate_id"] == "C-1")
+    new_row = next(row for row in ledger["discarded_candidates"] if row["candidate"]["candidate_id"] == "C-2")
+    assert legacy_row["admitted_evidence_files"] == ["pkg/old_helper.py"]
+    assert new_row["admitted_evidence_files"] == []
+
+    audit_path = evidence_review.parent / "candidate-audit-legacy.json"
+
+    def _run_audits(audits):
+        audit_path.write_text(json.dumps({"schema_version": 1, "audits": audits}))
+        runner.write_review_verdict_ledger(current_run=True, candidate_audit_file=str(audit_path))
+        return json.loads(evidence_review.read_text())
+
+    def _refuted(row, refs):
+        return {"candidate_id": row["id"], "binding": row["binding"], "verdict": "refuted",
+                "reason": "Checked", "invariant": "Checked invariant", "evidence_refs": refs}
+
+    res = _run_audits([
+        _refuted(legacy_row, [
+            {"file_path": "pkg/bogus.py", "revision": "current", "absent": True},
+            {"file_path": "pkg/bogus.py", "revision": "baseline", "absent": True},
+        ]),
+        _refuted(new_row, [
+            {"file_path": "pkg/old_helper.py", "revision": "current", "absent": True},
+            {"file_path": "pkg/old_helper.py", "revision": "baseline", "absent": True},
+        ]),
+    ])
+    assert res["candidate_audit"]["status"] == "incomplete"
+    for row in (legacy_row, new_row):
+        assert any(row["id"] in err and "not in the admitted snapshot inventory" in err
+                   for err in res["candidate_audit"]["errors"]), res["candidate_audit"]["errors"]
+
+    res = _run_audits([
+        _refuted(legacy_row, [
+            {"file_path": "pkg/old_helper.py", "revision": "current", "absent": True},
+            {"file_path": "pkg/old_helper.py", "revision": "baseline", "absent": True},
+            {"file_path": "pkg/new_helper.py", "revision": "current", "quote": "return 1"},
+        ]),
+        _refuted(new_row, _issue()["baseline_attribution"]["evidence_refs"]),
+    ])
+    assert by_id.keys() == {row["id"] for row in res["discarded_candidates"]}
+    assert res["candidate_audit"]["status"] == "complete"
+    assert res["findings_verdict"] == "PROCEED"
+    legacy_after = next(row for row in res["discarded_candidates"] if row["id"] == legacy_row["id"])
+    assert legacy_after["audit"]["verdict"] == "refuted"
