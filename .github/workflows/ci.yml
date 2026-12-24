@@ -5,8 +5,9 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
-    # "labeled" lets the ci:extended label start a run with every test.
-    types: [opened, synchronize, reopened, labeled]
+    # Adding ci:extended starts a run with every test; removing it goes back to
+    # the usual selection. GitHub sends these events for every label.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_call:
 
 permissions:

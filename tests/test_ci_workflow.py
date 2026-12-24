@@ -141,8 +141,7 @@ def test_every_lane_reports_its_results(job):
 
 def test_vc6_permissions_and_triggers():
     assert set(CI["on"]) == {"push", "pull_request", "workflow_call"}
-    assert "labeled" in CI["on"]["pull_request"]["types"]
-    assert {"opened", "synchronize", "reopened"} <= set(CI["on"]["pull_request"]["types"])
+    assert set(CI["on"]["pull_request"]["types"]) == {"opened", "synchronize", "reopened", "labeled", "unlabeled"}
     assert CI["permissions"] == {"contents": "read"}
     assert all("permissions" not in job for job in JOBS.values())
     assert "secrets." not in TEXT
@@ -157,6 +156,17 @@ def test_vc6_only_pull_request_runs_are_cancelled():
         r"ci-\$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.number \|\| github\.run_id \}\}",
         concurrency["group"],
     )
+
+
+def test_adding_and_removing_the_label_start_equivalent_runs():
+    """Both events replace the running checks and read the labels that remain."""
+    assert {"labeled", "unlabeled"} <= set(CI["on"]["pull_request"]["types"])
+    # Nothing may depend on which event started the run or which label changed.
+    assert "github.event.action" not in TEXT
+    assert "github.event.label" not in TEXT
+    assert TEXT.count("contains(github.event.pull_request.labels.*.name, 'ci:extended')") == 2
+    assert ci_lanes.is_full_run("pull_request", True)
+    assert not ci_lanes.is_full_run("pull_request", False)
 
 
 def test_select_and_gate_agree_on_the_label():

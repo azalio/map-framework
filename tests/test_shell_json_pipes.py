@@ -175,7 +175,10 @@ def _bearer_literals(targets: list[Path]) -> str:
         text=True,
         check=False,
     )
-    return result.stdout.strip() if result.returncode == 0 else ""
+    # grep exits with 1 when nothing matches. Anything above means it could not scan.
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"credential scan failed: grep exit {result.returncode}: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def test_vc4_no_bearer_literals_in_shipped_trees() -> None:
@@ -197,3 +200,9 @@ def test_vc4_bearer_scan_detects_a_token(tmp_path: Path) -> None:
     assert _bearer_literals([tmp_path]) == ""
     (tmp_path / "leak.py").write_text(f'headers = "Bearer {"a1B2" * 5}"\n')
     assert "leak.py" in _bearer_literals([tmp_path])
+
+
+def test_vc4_bearer_scan_reports_a_grep_error(tmp_path: Path) -> None:
+    """A scan that cannot read its target must not look like a clean one."""
+    with pytest.raises(RuntimeError, match="grep exit 2"):
+        _bearer_literals([tmp_path / "missing"])
