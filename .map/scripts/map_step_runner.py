@@ -31644,6 +31644,52 @@ def _review_overhead_fields(measured: dict[str, Any], budget: int, scope: str, *
             "capacity": budget - (max(REVIEW_CONTEXT_RESERVE_BYTES, total) if reserve_floor else total)}
 
 
+def _review_colocate_findings(
+    shards: list[list[str]], sizes: dict[str, int], carried: list[dict[str, Any]],
+    fits: Callable[[set[str]], bool], limit: int,
+) -> list[list[str]]:
+    """Repair split findings without expanding coverage or relaxing admission."""
+    owner = {name: index for index, files in enumerate(shards) for name in files}
+    groups = {tuple(sorted(set(_review_finding_files(row)))) for row in carried}
+    eligible = [group for group in sorted(groups) if len(group) > 1 and all(name in owner for name in group)]
+    if not any(len({owner[name] for name in group}) > 1 for group in eligible):
+        return shards
+
+    # Overlapping findings must move together. Preserve already-local groups first
+    # when the entire connected component cannot fit a single reviewer context.
+    linked: dict[str, set[str]] = {}
+    for group in sorted(eligible, key=lambda paths: len({owner[name] for name in paths}) > 1):
+        merged = set(group)
+        for name in group:
+            if name in linked:
+                merged.update(linked[name])
+        if fits(merged):
+            for name in merged:
+                linked[name] = merged
+    components = {id(group): group for group in linked.values()}
+    units = {tuple(sorted(group)) for group in components.values()}
+    if not any(len({owner[name] for name in unit}) > 1 for unit in units):
+        return shards
+
+    # Keep unrelated directory fragments intact. Re-measure every new combination:
+    # moving files also changes the carried trailer and per-role prompt overhead.
+    for files in shards:
+        rest = tuple(name for name in files if name not in linked)
+        if rest:
+            units.add(rest)
+    packed: list[set[str]] = []
+    for unit in sorted(units, key=lambda paths: (-sum(sizes[name] for name in paths), paths)):
+        for batch in packed:
+            if fits(batch.union(unit)):
+                batch.update(unit)
+                break
+        else:
+            if len(packed) >= limit or not fits(set(unit)):
+                return shards
+            packed.append(set(unit))
+    return [sorted(batch) for batch in packed]
+
+
 def _review_plan_admission(
     target: dict[str, Any], sizes: dict[str, int], budget: int, review_config: dict[str, Any],
     measure: Callable[[list[dict[str, Any]], set[str] | None], dict[str, Any]], carried: list[dict[str, Any]],
@@ -31705,6 +31751,16 @@ def _review_plan_admission(
             oversized_causes=_review_oversized_causes(target, sorted(oversized)),
             **_review_overhead_fields(overflow_overhead, budget, overflow_scope)), []
     max_shards = _review_max_shards(review_config)
+
+    def fits(paths: set[str]) -> bool:
+        source_bytes = sum(sizes[name] for name in paths)
+        if source_bytes > capacity:
+            return False
+        fixed = max(REVIEW_CONTEXT_RESERVE_BYTES, measure(carried, paths)["total"])
+        return source_bytes + fixed <= budget
+
+    if carried and len(final) > 1:
+        final = _review_colocate_findings(final, sizes, carried, fits, max_shards)
     if len(final) > max_shards:
         return _review_context_budget_error(
             sizes, budget, reserve=max(REVIEW_CONTEXT_RESERVE_BYTES, worst_overhead["total"]),

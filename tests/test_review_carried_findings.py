@@ -48,6 +48,57 @@ def seed_carried(count: int = FINDING_COUNT, files: list[str] | None = None) -> 
     return rows
 
 
+def test_colocation_preserves_overlaps_scope_and_limits():
+    shards = [["a", "b"], ["c", "d"], ["e", "f"]]
+    sizes = dict.fromkeys("abcdef", 1)
+    rows = [{"affected_files": paths} for paths in (["a", "c"], ["e", "c", "e"], ["d", "outside"])]
+
+    def fits(paths):
+        return len(paths) <= 3
+
+    plan = runner._review_colocate_findings(shards, sizes, rows, fits, 2)
+    assert plan == [["a", "c", "e"], ["b", "d", "f"]]
+    assert runner._review_colocate_findings(shards, sizes, rows[::-1], fits, 2) == plan
+    assert runner._review_colocate_findings(shards, sizes, rows, lambda paths: len(paths) == 1, 3) == shards
+    # Two big residual files cannot share a shard after moving their small siblings.
+    weights = {"a": 1, "b": 3, "c": 1, "d": 3}
+
+    def within_budget(paths):
+        return sum(weights[name] for name in paths) <= 4
+
+    assert runner._review_colocate_findings(shards[:2], weights, rows, within_budget, 2) == shards[:2]
+
+
+def test_cross_directory_finding_has_one_required_context(repo, monkeypatch):
+    del repo
+    budget = int(shard_budget(80_000))
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", str(budget))
+    write_changes()
+    write_many(6)
+    directory = Path(".map/feature")
+    rows = seed_carried(3)
+    affected = [FILES[0], FILES[-1]]
+    rows[0]["affected_files"] = affected
+    ledger = runner._read_review_ledger(directory)
+    ledger["findings_registry"] = rows
+    runner._write_json_file(directory / "review-verdict-ledger.json", ledger)
+    admitted = runner.begin_review_run(branch="feature", provider="claude", round_id="carry", base_ref="main")
+    assert admitted["status"] == "success", admitted
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    row = runner._read_review_ledger(directory)["convergence"]["rounds"][-1]
+    shards = row["shards"]
+    assert len(shards) > 1
+    assert sorted(name for shard in shards for name in shard["files"]) == sorted(row["required_files"])
+    owners = [s for s in shards if set(affected).intersection(s["files"])]
+    assert len(owners) == 1, owners
+    built = runner.build_review_prompts(branch="feature", shard=owners[0]["id"])
+    entry = built["prompts"]["maintainer"]
+    assert required_bytes(entry) <= budget
+    sources = {item["path"] for key, item in shard_manifest(entry)["resources"].items() if key.startswith("source_")}
+    assert set(affected) <= sources
+    assert "RVF-000" in read_resource(directory, entry, "prompt")
+
+
 @pytest.fixture
 def carried_shards(repo, monkeypatch):
     """A sharded adversarial round admitted on top of 132 carried findings."""
