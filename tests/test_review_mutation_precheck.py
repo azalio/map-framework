@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -311,6 +312,63 @@ def test_subtest_skip_cannot_be_overwritten_by_parent(tmp_path: Path) -> None:
     assert {problem[0] for problem in run["problems"]} == {
         "test_nested.py::test_nested", "test_nested.py::Nested::test_nested"
     }
+
+
+@pytest.mark.parametrize("skip_at", ["trial", "clean_replay", "mutant_replay"])
+def test_new_skip_invalidates_python_trial_or_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_at: str
+) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "limit.py").write_text("LIMIT = 5\n")
+    (seed / "test_limit.py").write_text(
+        "import os, pytest\n"
+        "from limit import LIMIT\n"
+        "def test_smoke(): assert LIMIT > 0\n"
+        "def test_optional(): pytest.skip('offline')\n"
+        "def test_boundary():\n"
+        "    if LIMIT == 6 and os.environ['SKIP_AT'] == 'trial': pytest.skip('mutated')\n"
+        "    assert LIMIT == 5\n"
+        "def test_extra():\n"
+        "    if os.environ['PHASE'] == os.environ['SKIP_AT'] and os.environ['PHASE'] != 'trial':\n"
+        "        pytest.skip('replay')\n"
+    )
+    runtime = precheck_mod.mutation_check
+    trial = runtime.trial
+    phases = iter(["baseline", "trial", "clean_replay", "mutant_replay"])
+    observed = {}
+    monkeypatch.setenv("SKIP_AT", skip_at)
+
+    def record_trial(*args, **kwargs):
+        phase = next(phases)
+        monkeypatch.setenv("PHASE", phase)
+        run = trial(*args, **kwargs)
+        observed[phase] = run
+        return run
+
+    monkeypatch.setattr(runtime, "trial", record_trial)
+    (rows,) = precheck_mod._execute_group_trials(
+        seed=seed, root=tmp_path / "original",
+        group={"runner": "pytest", "package": ".", "tests": ["test_limit.py"]},
+        candidates=[{"path": "limit.py", "line": 1, "before": "LIMIT = 5",
+                     "after": "LIMIT = 6", "effect": "raise limit"}],
+        go_locations=None, py_exe=sys.executable, trial_timeout=LOAD_DEADLINE,
+        deadline=time.monotonic() + LOAD_DEADLINE, next_id_fn=lambda: "m1",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert rows[0]["outcome"] == "inconclusive", rows
+    assert len(observed) == (2 if skip_at == "trial" else 4)
+    # Without the original skip set these runs would falsely survive or confirm.
+    for phase, run in observed.items():
+        skips = {n for n, state in run["items"].items() if state == "skipped"}
+        expected = {"test_limit.py::test_optional"}
+        if phase == skip_at:
+            expected.add("test_limit.py::test_boundary" if phase == "trial" else "test_limit.py::test_extra")
+        assert skips == expected
+        detected = phase in ("trial", "mutant_replay") and skip_at != "trial"
+        assert precheck_mod._review_verdict(run, set(observed["baseline"]["items"]), skips) == (
+            "detected" if detected else "passed"
+        )
 
 
 def test_review_verdict_requires_stable_skips_and_passing_evidence():
