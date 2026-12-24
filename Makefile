@@ -1,4 +1,4 @@
-.PHONY: help test install clean build release dev-install lint format check check-render render-templates test-e2e test-e2e-sdk test-integration
+.PHONY: help test test-fast test-extended install clean build release dev-install lint format check check-render render-templates test-e2e test-e2e-sdk test-integration
 
 # Default target
 help:
@@ -6,6 +6,8 @@ help:
 	@echo "  install      Install the package"
 	@echo "  dev-install  Install for development (with test dependencies)"
 	@echo "  test         Run test suite"
+	@echo "  test-fast    Run only the tests required on every pull request"
+	@echo "  test-extended Run only the extended tests (see CONTRIBUTING.md)"
 	@echo "  test-cov     Run tests with coverage"
 	@echo "  lint         Run linters"
 	@echo "  format       Format code with black"
@@ -32,6 +34,12 @@ dev-install:
 # producing phantom failures that disappear under `uv run`.
 test:
 	uv run --extra test --extra ssl pytest -n auto
+
+test-fast:
+	uv run --extra test --extra ssl pytest tests/ -n auto -m "not extended and not slow"
+
+test-extended:
+	uv run --extra test --extra ssl pytest tests/ -n auto -m "extended and not slow"
 
 test-cov:
 	uv run --extra test --extra ssl pytest -n auto --cov=mapify_cli --cov-report=html --cov-report=term

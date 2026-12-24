@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -6397,14 +6398,13 @@ class TestCodexProvider:
     ):
         """SessionStart and Stop memory work without importing from the project."""
         hooks_dir = codex_project / ".codex" / "hooks"
-        mapify_executable = (
-            Path(__file__).resolve().parents[1] / ".venv" / "bin" / "mapify"
-        )
-        assert mapify_executable.is_file()
+        # The command installed next to the Python that runs the tests.
+        mapify_executable = shutil.which("mapify", path=str(Path(sys.executable).parent))
+        assert mapify_executable, f"mapify is not installed next to {sys.executable}"
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
         env["CLAUDE_PROJECT_DIR"] = str(codex_project)
-        env["MAPIFY_CLI"] = str(mapify_executable)
+        env["MAPIFY_CLI"] = mapify_executable
         env["MAP_MEMORY_FINALIZE_TIMEOUT"] = "1"
 
         capture = subprocess.run(

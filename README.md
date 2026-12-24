@@ -371,7 +371,7 @@ mapify init . --no-autonomy     # remove the autonomy posture
 
 ## Contributing
 
-Improvements welcome: prompts for specific languages, new agents, provider integrations, and CI/CD workflow support.
+Improvements welcome: prompts for specific languages, new agents, provider integrations, and CI/CD workflow support. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the tests and what CI runs on a pull request.
 
 ## License
 

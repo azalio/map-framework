@@ -164,3 +164,45 @@ def test_map_review_has_no_echo_arguments() -> None:
 def test_map_review_echo_arguments_detection(line: str, banned: bool) -> None:
     """Negative check: the detector flags a reintroduced echo line, not printf."""
     assert bool(ECHO_ARGUMENTS_RE.search(line)) is banned
+
+
+def _bearer_literals(targets: list[Path]) -> str:
+    # We allow "Bearer {" (template), "Bearer <" (placeholder), "Bearer {api_key}" etc.
+    # but reject "Bearer [A-Za-z0-9_-]{20,}" that looks like an actual token.
+    result = subprocess.run(
+        ["grep", "-rnIE", r"Bearer [A-Za-z0-9_\-]{20,}", *map(str, targets)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # grep exits with 1 when nothing matches. Anything above means it could not scan.
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"credential scan failed: grep exit {result.returncode}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def test_vc4_no_bearer_literals_in_shipped_trees() -> None:
+    """No real API key literal in the repo source or generated trees.
+
+    Lives here, not with the SOFA client tests, because it reads every shipped
+    file and so has to run on every pull request.
+    """
+    found = _bearer_literals([
+        REPO_ROOT / "src" / "mapify_cli" / "templates_src",
+        REPO_ROOT / "src" / "mapify_cli" / "templates",
+        REPO_ROOT / ".map" / "scripts",
+    ])
+    assert not found, f"Possible secret literal found in source trees:\n{found}"
+
+
+def test_vc4_bearer_scan_detects_a_token(tmp_path: Path) -> None:
+    (tmp_path / "client.py").write_text('headers = "Bearer {api_key}"\n')
+    assert _bearer_literals([tmp_path]) == ""
+    (tmp_path / "leak.py").write_text(f'headers = "Bearer {"a1B2" * 5}"\n')
+    assert "leak.py" in _bearer_literals([tmp_path])
+
+
+def test_vc4_bearer_scan_reports_a_grep_error(tmp_path: Path) -> None:
+    """A scan that cannot read its target must not look like a clean one."""
+    with pytest.raises(RuntimeError, match="grep exit 2"):
+        _bearer_literals([tmp_path / "missing"])

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import ci_lanes
+
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
@@ -37,6 +39,40 @@ if _REPO_SRC.is_dir():
 # fail every init test for an environment reason. Default the documented opt-out ON
 # for the suite; tests that exercise the gate set it explicitly via monkeypatch.
 os.environ.setdefault("MAPIFY_SKIP_PYTHON_CHECK", "1")
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    group = parser.getgroup("lanes")
+    group.addoption("--shard", metavar="K/N", help="run only shard K of N")
+    group.addoption(
+        "--lane-areas", metavar="A,B", help="run extended tests only from these lanes.toml areas"
+    )
+
+
+# Runs first so that pytest's own -m filter sees the marker.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard_option = config.getoption("--shard")
+    areas_option = config.getoption("--lane-areas")
+    try:
+        lanes = ci_lanes.load_lanes()
+        shard = None if shard_option is None else ci_lanes.parse_shard(shard_option)
+        areas = None if areas_option is None else ci_lanes.parse_areas(areas_option)
+    except ci_lanes.LaneError as error:
+        raise pytest.UsageError(str(error)) from error
+
+    kept: list[pytest.Item] = []
+    dropped: list[pytest.Item] = []
+    for item in items:
+        area = lanes.area_of(item.nodeid.partition("::")[0])
+        if area is not None:
+            item.add_marker(pytest.mark.extended)
+        outside_areas = areas is not None and area is not None and area not in areas
+        outside_shard = shard is not None and ci_lanes.shard_of(lanes, item.nodeid, shard[1]) != shard[0]
+        (dropped if outside_areas or outside_shard else kept).append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = kept
 
 
 @pytest.fixture(autouse=True)
