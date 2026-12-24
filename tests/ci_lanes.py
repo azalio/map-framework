@@ -3,11 +3,23 @@
 ``lanes.toml`` is the single source for the split. ``conftest.py`` uses this
 module to mark and filter tests. Standard library only, so CI jobs can run it
 without installing the project.
+
+CI commands, configured through environment variables:
+
+    python tests/ci_lanes.py select   # EVENT_NAME, EXTENDED_LABEL, BASE_SHA
+    python tests/ci_lanes.py gate     # EVENT_NAME, EXTENDED_LABEL, NEEDS_JSON
+
+``select`` writes the extended areas that this run must test. ``gate`` fails
+unless every job ended the way this event requires.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import subprocess
+import sys
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -17,7 +29,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LANES_FILE = ROOT / "tests" / "lanes.toml"
+NO_AREAS = "none"
 AREA_NAMES = ("review", "evals", "memory-sofa", "wayfind", "update-install", "mutation")
+# CI jobs that ci-gate checks.
+ALWAYS_JOBS = ("validate-version", "select", "static", "required", "build")
+SELECTED_JOB = "extended-311"  # may be skipped when no area is selected
+FULL_JOBS = ("extended-312", "macos")  # may be skipped on a pull request without the label
 
 
 class LaneError(ValueError):
@@ -121,3 +138,87 @@ def shard_of(lanes: Lanes, node_id: str, count: int) -> int:
     key = test_file if test_file in lanes.one_shard else node_id
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()
     return int.from_bytes(digest[:8], "big") % count + 1
+
+
+def is_full_run(event: str, labelled: bool) -> bool:
+    """Everything except a pull request without the ci:extended label runs all tests."""
+    return event != "pull_request" or labelled
+
+
+def changed_paths(root: Path, base: str) -> list[str]:
+    """List changed paths. A rename counts as its old and its new path."""
+    if not base:
+        raise LaneError("no base commit")
+    result = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", f"{base}...HEAD"],
+        cwd=root, capture_output=True, timeout=120, check=False,
+    )
+    if result.returncode:
+        raise LaneError(f"git diff failed: {result.stderr.decode(errors='replace').strip()}")
+    paths = [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+    if not paths:
+        raise LaneError("the diff is empty")
+    return paths
+
+
+def select_areas(event: str, labelled: bool, base: str, root: Path = ROOT) -> tuple[frozenset[str], str]:
+    """Return the areas to test and why. Any doubt selects every area."""
+    if is_full_run(event, labelled):
+        return frozenset(AREA_NAMES), "this event runs every area"
+    try:
+        lanes = load_lanes(root / "tests" / "lanes.toml")
+        areas = frozenset[str]().union(*(lanes.areas_for(path) for path in changed_paths(root, base)))
+    except (LaneError, OSError, subprocess.SubprocessError) as error:
+        return frozenset(AREA_NAMES), f"cannot tell what changed, so running every area: {error}"
+    return areas, "areas whose inputs changed"
+
+
+def unexpected_results(needs: Any, event: str, labelled: bool) -> list[str]:
+    """Return every job whose result this event does not allow."""
+    if not isinstance(needs, dict):
+        return ["the job results are not a JSON object"]
+    full = is_full_run(event, labelled)
+    jobs = {name: job if isinstance(job, dict) else {} for name, job in needs.items()}
+    outputs = jobs.get("select", {}).get("outputs")
+    selected = outputs.get("areas") if isinstance(outputs, dict) else None
+    may_skip = {
+        **dict.fromkeys(ALWAYS_JOBS, False),
+        SELECTED_JOB: not full and selected == NO_AREAS,
+        **dict.fromkeys(FULL_JOBS, not full),
+    }
+    found = [f"{name}: missing from the job results" for name in may_skip if name not in jobs]
+    for name, job in jobs.items():
+        result = job.get("result")
+        if name not in may_skip:
+            found.append(f"{name}: unknown job, add it to tests/ci_lanes.py")
+        elif result != "success" and not (result == "skipped" and may_skip[name]):
+            found.append(f"{name}: {result}")
+    return sorted(found)
+
+
+def main(argv: list[str]) -> int:
+    event = os.environ.get("EVENT_NAME", "")
+    labelled = os.environ.get("EXTENDED_LABEL") == "true"
+    if argv == ["select"]:
+        areas, reason = select_areas(event, labelled, os.environ.get("BASE_SHA", ""))
+        value = ",".join(sorted(areas)) or NO_AREAS
+        # Only fixed area names go to the output file; the reason may quote a file name.
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            stream.write(f"areas={value}\nfull={str(is_full_run(event, labelled)).lower()}\n")
+        print(f"Extended areas: {value}\nReason: {reason!a}")
+        return 0
+    if argv == ["gate"]:
+        try:
+            needs = json.loads(os.environ.get("NEEDS_JSON", ""))
+        except ValueError as error:
+            needs = None
+            print(f"cannot read job results: {error}")
+        problems = unexpected_results(needs, event, labelled)
+        print("\n".join(["Unexpected job results:", *problems]) if problems else "All required jobs passed.")
+        return 1 if problems else 0
+    print("usage: ci_lanes.py select|gate", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
