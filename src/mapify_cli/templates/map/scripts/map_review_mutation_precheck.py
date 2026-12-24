@@ -464,7 +464,8 @@ def _execute_group_trials(
 
     test_files = list(baseline.get("test_files", []))
     # A passing verdict requires the same non-skipped nodes on the mutant.
-    passed_files = sorted({node.partition("::")[0] for node in nodes - skips}) if skips else tests
+    # A module skipped during collection has no node IDs, even when skips is empty.
+    passed_files = tests if go_locations is not None else sorted({node.partition("::")[0] for node in nodes - skips})
     for idx, case in enumerate(candidates):
         if idx:
             yield entries

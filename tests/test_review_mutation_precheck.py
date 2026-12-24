@@ -358,7 +358,8 @@ def test_new_skip_invalidates_python_trial_or_replay(
     )
     assert rows[0]["outcome"] == "inconclusive", rows
     assert len(observed) == (2 if skip_at == "trial" else 4)
-    # Without the original skip set these runs would falsely survive or confirm.
+    baseline = observed["baseline"]["items"]
+    baseline_skips = {node for node, state in baseline.items() if state == "skipped"}
     for phase, run in observed.items():
         skips = {n for n, state in run["items"].items() if state == "skipped"}
         expected = {"test_limit.py::test_optional"}
@@ -366,9 +367,31 @@ def test_new_skip_invalidates_python_trial_or_replay(
             expected.add("test_limit.py::test_boundary" if phase == "trial" else "test_limit.py::test_extra")
         assert skips == expected
         detected = phase in ("trial", "mutant_replay") and skip_at != "trial"
-        assert precheck_mod._review_verdict(run, set(observed["baseline"]["items"]), skips) == (
-            "detected" if detected else "passed"
-        )
+        otherwise = "detected" if detected else "passed"
+        verdict = precheck_mod._review_verdict(run, set(baseline), baseline_skips)
+        assert verdict == ("inconclusive" if phase == skip_at else otherwise)
+        if phase == skip_at:
+            # Negative control: accepting the new skips would falsely survive or confirm.
+            assert precheck_mod._review_verdict(run, set(baseline), skips) == otherwise
+
+
+def test_module_skip_is_not_passing_survivor_evidence(tmp_path: Path) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "limit.py").write_text("LIMIT = 5\n")
+    (seed / "test_limit.py").write_text("from limit import LIMIT\ndef test_positive(): assert LIMIT > 0\n")
+    (seed / "test_db.py").write_text("import pytest\npytest.skip('offline', allow_module_level=True)\n")
+    (rows,) = precheck_mod._execute_group_trials(
+        seed=seed, root=tmp_path / "original",
+        group={"runner": "pytest", "package": ".", "tests": ["test_limit.py", "test_db.py"]},
+        candidates=[{"path": "limit.py", "line": 1, "before": "LIMIT = 5",
+                     "after": "LIMIT = 6", "effect": "raise limit"}],
+        go_locations=None, py_exe=sys.executable, trial_timeout=LOAD_DEADLINE,
+        deadline=time.monotonic() + LOAD_DEADLINE, next_id_fn=lambda: "m1",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert rows[0]["outcome"] == "survived", rows
+    assert "tests passed: test_limit.py)" in rows[0]["reach_evidence"]
 
 
 def test_review_verdict_requires_stable_skips_and_passing_evidence():
