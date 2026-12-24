@@ -112,7 +112,19 @@ def test_vc5_full_events_cover_every_lane():
         assert JOBS[job].get("if") == condition
         assert not {"-k", "--ignore", "--deselect", "--maxfail", "-x"} & set(args)
         assert option(args, "--lane-areas") == ("$AREAS" if job == "extended-311" else None)
-        assert (option(args, "--shard") == "$SHARD") is (job in {"required", "macos"})
+        assert (option(args, "--shard") == "$PYTEST_SHARD") is (job in {"required", "macos"})
+
+
+@pytest.mark.parametrize("job", sorted(TEST_JOBS))
+def test_pytest_environment_does_not_reach_shipped_commands(job):
+    """Tests run shipped shell commands, which inherit the variables of the pytest step."""
+    step = next(step for step in JOBS[job]["steps"] if "-m pytest" in step.get("run", ""))
+    names = {*CI.get("env", {}), *JOBS[job].get("env", {}), *step.get("env", {})}
+    templates = WORKFLOW.parents[2] / "src/mapify_cli/templates_src"
+    shipped = "\n".join(path.read_text(encoding="utf-8") for path in templates.rglob("*") if path.is_file())
+    read = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", shipped))
+    assert "SHARD" in read, "the scan no longer finds the variable that map-review reads"
+    assert not names & read
 
 
 @pytest.mark.parametrize("job", ["required", "macos"])

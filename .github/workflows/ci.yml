@@ -158,11 +158,12 @@ jobs:
 
     - name: Run required tests
       env:
-        SHARD: ${{ matrix.shard }}
+        # Not SHARD: tests inherit this, and the map-review commands read SHARD.
+        PYTEST_SHARD: ${{ matrix.shard }}
         # Coverage comes from Python 3.11 only; skip tracing elsewhere.
         COV_ARGS: ${{ matrix.python-version == '3.11' && '--cov=mapify_cli --cov-report=xml' || '' }}
       run: |
-        python -m pytest tests/ -n auto --dist load -m "not extended and not slow" --shard "$SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml $COV_ARGS
+        python -m pytest tests/ -n auto --dist load -m "not extended and not slow" --shard "$PYTEST_SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml $COV_ARGS
 
     - name: Report results
       if: ${{ !cancelled() }}
@@ -277,10 +278,11 @@ jobs:
 
     - name: Run all tests
       env:
-        SHARD: ${{ matrix.shard }}
+        # Not SHARD: tests inherit this, and the map-review commands read SHARD.
+        PYTEST_SHARD: ${{ matrix.shard }}
       # Let idle workers take pending subprocess-heavy tests from their peers.
       run: |
-        python -m pytest tests/ -n auto --dist worksteal -m "not slow" --shard "$SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml
+        python -m pytest tests/ -n auto --dist worksteal -m "not slow" --shard "$PYTEST_SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml
 
     - name: Report results
       if: ${{ !cancelled() }}
