@@ -16498,7 +16498,6 @@ def _review_bundle_state(branch_name: str, code_state: dict | None = None) -> di
                 "review", branch_name, code_state=code_state)}
 
 
-@_review_transaction
 def _installed_runner_version() -> str | None:
     # Installed scripts have a MAP-MANAGED header; repository copies do not.
     try:
@@ -16515,6 +16514,7 @@ def _installed_runner_version() -> str | None:
     return None
 
 
+@_review_transaction
 def create_review_bundle(branch: str | None = None) -> dict:
     """Write a durable reviewer-facing bundle under .map/<branch>/.
 

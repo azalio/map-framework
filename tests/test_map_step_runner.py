@@ -10443,6 +10443,32 @@ class TestCreateReviewBundle:
         assert isinstance(stages, dict)
         assert stages["review"]["status"] == "warn"
 
+    def test_create_review_bundle_locks_ledger(self, branch_workspace, monkeypatch):
+        import fcntl
+
+        original = map_step_runner._read_review_ledger
+        checked = []
+
+        def read_locked(directory):
+            with (
+                (directory / ".review-ledger.lock").open("a") as handle,
+                pytest.raises(BlockingIOError),
+            ):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checked.append(directory)
+            return original(directory)
+
+        monkeypatch.setattr(map_step_runner, "_read_review_ledger", read_locked)
+        assert map_step_runner.create_review_bundle()["status"] == "success"
+        assert checked
+
+    def test_create_review_bundle_corrupt_ledger(self, branch_workspace):
+        ledger = Path(".map/test-branch/review-verdict-ledger.json")
+        ledger.write_text("{", encoding="utf-8")
+        result = map_step_runner.create_review_bundle()
+        assert result["status"] == "error"
+        assert "Review transaction failed" in result["message"]
+
     def test_create_review_bundle_skips_stale_ambient_schema(
         self, monkeypatch, branch_workspace, tmp_path, capsys
     ):
