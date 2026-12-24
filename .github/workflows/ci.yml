@@ -5,8 +5,22 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
+    # "labeled" lets the ci:extended label start a run with every test.
+    types: [opened, synchronize, reopened, labeled]
   workflow_call:
 
+permissions:
+  contents: read
+
+# A new push replaces the running checks of the same pull request. Every other
+# run gets its own group: a shared group would also cancel older pending runs.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Which tests run where is defined in tests/lanes.toml; see CONTRIBUTING.md.
+# Release workflows call this file and rely on it running every test, so only a
+# pull request without the ci:extended label may skip anything.
 jobs:
   validate-version:
     runs-on: ubuntu-latest
@@ -62,34 +76,45 @@ jobs:
         print(f"✅ Version format valid: {version}")
         EOF
 
-  test:
-    needs: validate-version
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]  # Skip Windows for now
-        python-version: ["3.11", "3.12"]
-        exclude:
-          # macOS runners are ~4x slower on this subprocess-heavy suite; one
-          # macOS interpreter covers the platform, Ubuntu covers both versions.
-          - os: macos-latest
-            python-version: "3.11"
-
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      areas: ${{ steps.select.outputs.areas }}
+      full: ${{ steps.select.outputs.full }}
     steps:
     - uses: actions/checkout@v6
       with:
-        # Corpus tests verify pinned introducing/base/fixing Git objects.
+        # The diff needs the merge base with the target branch.
         fetch-depth: 0
 
-    - name: Set up Python ${{ matrix.python-version }}
+    - name: Set up Python
       uses: actions/setup-python@v6
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: "3.11"
+
+    - name: Select extended test areas
+      id: select
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        EXTENDED_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:extended') }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: python tests/ci_lanes.py select
+
+  static:
+    needs: validate-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.11"
 
     - name: Install dependencies
       run: |
-        python -m pip install --upgrade pip
+        python -m pip install --upgrade pip uv
         pip install -e ".[test,ssl,dev]"
 
     - name: Run linters
@@ -100,33 +125,167 @@ jobs:
         mypy src/
         pyright src/
 
-    - name: Install uv
-      run: pip install uv
-
     - name: Render parity check
       run: make check-render
 
-    - name: Run Codex provider regression checks
-      run: |
-        python -m pytest -v --timeout=300 --timeout-method=thread \
-          tests/test_template_render.py::TestRenderRepoTreesCodex \
-          tests/test_mapify_cli.py::TestCodexProvider
+  # Runs on every pull request. If a shard gets slower than 10 minutes, add a
+  # shard instead of moving tests out of this lane.
+  required:
+    needs: validate-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+        shard: ["1/2", "2/2"]
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Corpus tests verify pinned introducing/base/fixing Git objects.
+        fetch-depth: 0
 
-    - name: Run tests
-      env:
-        # On macOS, let idle workers take pending subprocess-heavy tests from their peers.
-        XDIST_MODE: ${{ runner.os == 'macOS' && 'worksteal' || 'load' }}
-        # Coverage is uploaded only from ubuntu/3.11; skip tracing elsewhere.
-        COV_ARGS: ${{ (matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11') && '--cov=mapify_cli --cov-report=xml' || '' }}
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install dependencies
       run: |
-        python -m pytest -n auto --dist "$XDIST_MODE" -v -m "not slow" --timeout=300 --timeout-method=thread --durations=20 $COV_ARGS
+        python -m pip install --upgrade pip uv
+        pip install -e ".[test,ssl,dev]"
+
+    - name: Run required tests
+      env:
+        SHARD: ${{ matrix.shard }}
+        # Coverage comes from Python 3.11 only; skip tracing elsewhere.
+        COV_ARGS: ${{ matrix.python-version == '3.11' && '--cov=mapify_cli --cov-report=xml' || '' }}
+      run: |
+        python -m pytest tests/ -n auto --dist load -m "not extended and not slow" --shard "$SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml $COV_ARGS
+
+    - name: Report results
+      if: ${{ !cancelled() }}
+      env:
+        LANE: required ${{ matrix.python-version }} (${{ matrix.shard }})
+      run: python tests/ci_lane_report.py results.xml "$LANE"
 
     - name: Upload coverage to Codecov
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+      if: matrix.python-version == '3.11'
       uses: codecov/codecov-action@v7
       with:
         files: ./coverage.xml
         fail_ci_if_error: false
+
+  # On a pull request: only the areas whose inputs changed. Otherwise: all areas.
+  extended-311:
+    needs: [validate-version, select]
+    if: needs.select.outputs.areas != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Corpus tests verify pinned introducing/base/fixing Git objects.
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.11"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip uv
+        pip install -e ".[test,ssl,dev]"
+
+    - name: Run extended tests
+      env:
+        AREAS: ${{ needs.select.outputs.areas }}
+      run: |
+        python -m pytest tests/ -n auto --dist load -m "extended and not slow" --lane-areas "$AREAS" --timeout=300 --timeout-method=thread --junitxml=results.xml --cov=mapify_cli --cov-report=xml
+
+    - name: Report results
+      if: ${{ !cancelled() }}
+      env:
+        LANE: "extended 3.11: ${{ needs.select.outputs.areas }}"
+      run: python tests/ci_lane_report.py results.xml "$LANE"
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v7
+      with:
+        files: ./coverage.xml
+        fail_ci_if_error: false
+
+  extended-312:
+    needs: [validate-version, select]
+    if: needs.select.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Corpus tests verify pinned introducing/base/fixing Git objects.
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip uv
+        pip install -e ".[test,ssl,dev]"
+
+    - name: Run extended tests
+      run: |
+        python -m pytest tests/ -n auto --dist load -m "extended and not slow" --timeout=300 --timeout-method=thread --junitxml=results.xml
+
+    - name: Report results
+      if: ${{ !cancelled() }}
+      env:
+        LANE: extended 3.12
+      run: python tests/ci_lane_report.py results.xml "$LANE"
+
+  # macOS runners are ~4x slower on this subprocess-heavy suite; one macOS
+  # interpreter covers the platform, Ubuntu covers both versions.
+  macos:
+    needs: [validate-version, select]
+    if: needs.select.outputs.full == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        # Corpus tests verify pinned introducing/base/fixing Git objects.
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip uv
+        pip install -e ".[test,ssl,dev]"
+
+    - name: Run all tests
+      env:
+        SHARD: ${{ matrix.shard }}
+      # Let idle workers take pending subprocess-heavy tests from their peers.
+      run: |
+        python -m pytest tests/ -n auto --dist worksteal -m "not slow" --shard "$SHARD" --timeout=300 --timeout-method=thread --junitxml=results.xml
+
+    - name: Report results
+      if: ${{ !cancelled() }}
+      env:
+        LANE: macOS 3.12 (${{ matrix.shard }})
+      run: python tests/ci_lane_report.py results.xml "$LANE"
 
   build:
     needs: validate-version
@@ -159,3 +318,24 @@ jobs:
         name: dist-${{ github.run_id }}
         path: dist/
         retention-days: 7
+
+  # The one check that says whether this run passed. It also fails when a job was
+  # skipped that this event requires, which GitHub alone would report as success.
+  ci-gate:
+    needs: [validate-version, select, static, required, extended-311, extended-312, macos, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.11"
+
+    - name: Check job results
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        EXTENDED_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:extended') }}
+        NEEDS_JSON: ${{ toJSON(needs) }}
+      run: python tests/ci_lanes.py gate
