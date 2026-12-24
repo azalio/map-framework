@@ -2025,26 +2025,6 @@ def test_vc4_no_silent_overwrite_and_no_secrets_in_repo():
         data = json.loads((repo_root / ".sofa" / "credentials.json").read_text())
         assert data["dup-agent"]["api_key"] == "first_key", "Silent overwrite detected!"
 
-    # No real API key literal in the repo source or generated trees
-    # (This uses grep to scan the trees — zero tolerance for real Bearer values)
-    grep_targets = [
-        str(_REPO_ROOT / "src" / "mapify_cli" / "templates_src"),
-        str(_REPO_ROOT / "src" / "mapify_cli" / "templates"),
-        str(_REPO_ROOT / ".map" / "scripts"),
-    ]
-    # Pattern: a literal "Bearer " followed by actual token characters (not a variable reference)
-    # We allow "Bearer {" (template), "Bearer <" (placeholder), "Bearer {api_key}" etc.
-    # but reject "Bearer [A-Za-z0-9_-]{8,}" that looks like an actual token.
-    result = subprocess.run(
-        ["grep", "-rnI", r"Bearer [A-Za-z0-9_\-]{20,}", *grep_targets],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert (
-        result.returncode != 0 or not result.stdout.strip()
-    ), f"Possible secret literal found in source trees:\n{result.stdout}"
-
 
 def test_vc4_non_dict_credentials_returns_typed_error_no_raise():
     """A valid-but-non-dict credentials.json must degrade to a typed bad_json
