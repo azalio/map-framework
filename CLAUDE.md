@@ -38,6 +38,7 @@ Validation:
 ## How to work in this repo
 
 - Prefer deterministic tooling over “manual review”: run `make check` (or `make lint` / `make test`) after changes.
+- Tests are split into lanes by `tests/lanes.toml`. `make test-fast` runs what every pull request must pass, `make test-extended` the rest, and `make test` both. Markers: `extended` (set from the lane map, never by hand), `slow` (needs the real Claude SDK, never runs in CI), and `integration` and `unit` (labels only). A new test file is required unless the map lists it. When an extended test starts using a new source file, add that file to its area’s inputs; see `CONTRIBUTING.md`.
 - When changing scripts, hooks, CLIs, or generated provider surfaces, test both negative/no-op paths and positive paths with realistic inputs. A hook returning `{}` proves only the silent path; also build minimal state/artifacts that should trigger its intended output or side effect.
 - When changing what a planning agent should consider, inspect the prompt it actually receives on each provider. Run the same request with and without one explicit constraint to check that the plan changes for the right reason.
 - Before changing a reviewer prompt for a missed defect, give fresh sessions a case with the defect and a control. Vary only the contract clause or implementation detail that determines the outcome. For a background retry, check what the next cycle changes without a new request. Compare the final reports for the missed defect and a false alarm in the control.

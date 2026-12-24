@@ -45,6 +45,7 @@ none = [
     "AGENTS.md",
     "CHANGELOG.md",
     "CLAUDE.md",
+    "CONTRIBUTING.md",
     "IMPLEMENTATION_SUMMARY.md",
     "LICENSE",
     "MANIFEST.in",
