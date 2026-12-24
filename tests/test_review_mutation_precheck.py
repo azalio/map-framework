@@ -290,6 +290,29 @@ def _bin_dir_without(tmp_path: Path, excluded: set[str]) -> str:
     return str(bin_dir)
 
 
+@pytest.mark.skipif(pytest.version_tuple < (9,), reason="native pytest subtests require pytest 9")
+def test_subtest_skip_cannot_be_overwritten_by_parent(tmp_path: Path) -> None:
+    target = tmp_path / "test_nested.py"
+    target.write_text(
+        "import pytest, unittest\n"
+        "def test_nested(subtests):\n"
+        "    with subtests.test(part=1): pytest.skip('partial')\n"
+        "class Nested(unittest.TestCase):\n"
+        "    def test_nested(self):\n"
+        "        with self.subTest(part=1): self.skipTest('partial')\n"
+    )
+    output = tmp_path / "result.json"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "mutation_pytest_probe.py"), str(output),
+         str(tmp_path / "original"), target.name],
+        cwd=tmp_path, check=True, timeout=LOAD_DEADLINE,
+    )
+    run = json.loads(output.read_text())
+    assert {problem[0] for problem in run["problems"]} == {
+        "test_nested.py::test_nested", "test_nested.py::Nested::test_nested"
+    }
+
+
 def test_review_verdict_requires_stable_skips_and_passing_evidence():
     verdict = map_review_mutation_precheck._review_verdict
     run = {"execution": "success", "items": {"a": "passed", "b": "skipped"},
@@ -335,6 +358,10 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
                 "    if code == 'SAVE10':\n"
                 "        return True\n"
                 "    return False\n"
+            ),
+            "tests/test_billing_db.py": (
+                "import pytest\n"
+                "def test_offline(): pytest.skip('offline')\n"
             ),
             "tests/test_billing.py": (
                 "from billing import check_promo_code, has_free_shipping\n\n"
@@ -419,6 +446,8 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
         assert "->" in item["replacement"]
         assert f"mutation_survived:billing.py:{item['line']}" in item["reach_evidence"]
         assert item["replacement"] in item["reach_evidence"]
+        assert "tests/test_billing.py" in item["reach_evidence"]
+        assert "test_billing_db.py" not in item["reach_evidence"]
 
     # Bundle schema stays valid and markdown surfaces mutation summary.
     bundle = runner.create_review_bundle(branch="feature")
@@ -435,6 +464,8 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
     assert "mutation_report" in monitor_prompt
     assert promo_surv[0]["replacement"] in monitor_prompt
     assert promo_surv[0]["reach_evidence"] in monitor_prompt
+    assert "tests/test_billing_db.py::test_offline" in monitor_prompt
+    assert "tests/test_billing.py::Extra::test_db" in monitor_prompt
 
     mon_delivery = _deliver_role_resources(
         "monitor", built["prompts"]["monitor"], admitted["round_id"], "feature", delivery="file"

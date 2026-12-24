@@ -463,6 +463,8 @@ def _execute_group_trials(
         return
 
     test_files = list(baseline.get("test_files", []))
+    # A passing verdict requires the same non-skipped nodes on the mutant.
+    passed_files = sorted({node.partition("::")[0] for node in nodes - skips}) if skips else tests
     for idx, case in enumerate(candidates):
         if idx:
             yield entries
@@ -516,7 +518,7 @@ def _execute_group_trials(
                 entry["outcome"] = "survived"
                 entry["reach_evidence"] = (
                     f"mutation_survived:{entry['path']}:{entry['line']} "
-                    f"({entry['replacement']}; tests passed: {', '.join(tests)})"
+                    f"({entry['replacement']}; tests passed: {', '.join(passed_files)})"
                 )
             continue
 
@@ -1071,7 +1073,13 @@ def mark_snapshot_drifted(report: dict[str, Any], reason: str) -> dict[str, Any]
 
 def build_prompt_summary(report: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     """Return compact prompt-safe summary referencing the frozen mutation_report resource."""
+    skipped = [
+        node for group in report.get("groups", [])
+        for node in (group.get("baseline") or {}).get("skipped_nodeids", [])
+    ]
     return {
+        "baseline_skipped_count": len(skipped),
+        "baseline_skipped_nodeids": [node[:256] for node in skipped[:10]],
         "status": report.get("status", "inconclusive"),
         "summary": report.get("summary", ""),
         "reason": report.get("reason", ""),

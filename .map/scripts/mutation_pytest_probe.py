@@ -64,6 +64,11 @@ class Evidence:
         result = yield
         report = result.get_result()
         if report.when == "call":
+            # Subtests share the parent's node ID. A later call report cannot
+            # turn a partial skip into evidence for a whole test.
+            previous = self.items.get(item.nodeid)
+            if previous == "skipped" or (report.skipped and previous != "collected"):
+                self.problems.append([item.nodeid, report.when, "partial or repeated skip"])
             self.items[item.nodeid] = report.outcome
         if report.skipped and report.when in ("setup", "call") and not hasattr(report, "wasxfail"):
             self.items[item.nodeid] = "skipped"
