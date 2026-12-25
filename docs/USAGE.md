@@ -589,8 +589,19 @@ unverified rather than becoming a clean review.
 run `export MAP_REVIEW_HOST=codex` inside Codex or `export MAP_REVIEW_HOST=native`
 in another harness with independent subagents and same-agent continuation.
 Repeat the export in each fresh shell and resume with the same host. Select
-the active harness explicitly. Native runs stay in that harness. The ledger
-can approve a complete review even when runtime isolation is unverified.
+the active harness explicitly. Native runs stay in that harness.
+
+### Codex review isolation
+
+**Codex CLI 0.177.4 is unsupported with the current native interface.** MAP has no trusted channel for observing a reader's effective capabilities. Stop before dispatch if the host cannot establish a source-free start without inherited conversation, automatic project context or repository access. This applies to every role, ordering, shard and retry, including security and the optional complexity lens. Keep the Codex provider selected. Do not retry under `native`.
+
+For an admitted round, preserve completed peer reports and write the current verdict ledger. Report the isolation failure separately from branch findings. Collection remains `INCOMPLETE` and approval is unavailable. The same rule applies in `shadow` and `strict`.
+
+* Check the reader's `isolation` result for the reviewer, MAP and Codex versions, failing checks, unexpected outer and nested tools, write outcome and recovery guidance. Missing host observations produce `unsupported` with `host_evidence`. Share only this bounded diagnostic, excluding internal identifiers, source, paths, messages and probe data.
+* For `host_change`, wait for a host that can supply verification. For `resume`, renew the same live reader with `bind_review_context` and require `isolation.status=verified`. Keep acknowledged offsets and the pending range. Use only the newly issued finalization token. A lost reader requires a fresh verified thread and delivery from zero.
+* A verified reader receives the original role prompt and frozen resources as runner-served chunks. Reuse completed reports only with intact receipts and their original proofs. An old report without that evidence needs a new review.
+
+### Review scope and verdicts
 
 **Stacked review base.** `/map-review --base-ref runtime` (Codex: `$map-review --base-ref runtime`) selects the merge-base with the local `runtime` ref for code review; `--base-ref=runtime` is equivalent. Direct runner admission accepts `begin_review_run --base-ref runtime`. The requested ref, resolved tip and merge-base belong to the admitted round, so later snapshots, bundles, prompts and checks reload the same scope without restating the flag. Committed and staged/unstaged changes remain in scope. Required coverage, change attribution and diffs all use the changed paths against the selected base. Trusted `REVIEW.md` authority remains on the default branch, never the selected feature branch.
 
@@ -620,7 +631,7 @@ At closeout `/map-review` computes its verdict instead of choosing one. Each rev
 
 If reviewers missed part of the scope, lacked access or omitted check evidence, resume the pending round. You can correct captures and retry checks. The findings remain visible and approval stays blocked. The runner restores the mode selected at admission even if building the bundle changes mode detection. Other inputs must still match.
 
-Claude and Codex use the installed read-only `review-reader` profile. A missing, symlinked or invalid profile leaves a named provider’s review incomplete. Other harnesses can use `MAP_REVIEW_HOST=native` without a profile file. Runtime isolation remains `unverified` for all three. This label does not block `COMPLETE` or `PROCEED`, even in `strict` mode.
+Claude and Codex use the installed read-only `review-reader` profile. A missing, symlinked or invalid profile leaves a named provider’s review incomplete. Other harnesses can use `MAP_REVIEW_HOST=native` without a profile file. Claude and generic native reviews retain their existing handling of unverified runtime isolation. Codex requires verified isolation before any project evidence, capture or approval.
 
 If both providers share a project, refreshing Claude also migrates the managed Codex review skill and reader when they still depend on the old scripts. The installer preserves user text outside managed sections.
 
@@ -634,15 +645,10 @@ Resume the same round when the snapshot, review instructions and other policy in
 
 ### Codex with a native file reader
 
-On a host that provides the native subagent a shell-free Read tool and a shared
-local workspace, set `MAP_CODEX_REVIEW_FILE_READER=1` before building new prompts.
-Do not enable it for a shell-only Codex installation. Verify the tool on the actual
-reader, not just its parent. This switch neither installs tools nor changes sandbox
-permissions. For entries marked `context_transport.delivery=file`, pass the
-`*required` request to `serve_review_context --delivery auto` without adaptive flags.
-Only the pointer crosses the parent. The same reviewer must read the view, supply
-its proof and wait for finalization. Missing access leaves the review incomplete.
-Existing manifests retain their original route. To change it, start a new round.
+Codex isolation requires runner-served chunks. Setting
+`MAP_CODEX_REVIEW_FILE_READER=1` cannot enable file delivery or establish
+isolation. If an earlier round has a pending file pointer, start a new round
+after the host can supply verified isolation. Claude file delivery is unchanged.
 
 ### Adaptive Codex delivery
 
@@ -718,7 +724,7 @@ Prompt-facing context is kept compact (#642): each valid execution check is one 
 
 **Shard-local access denials (#682).** Completeness and the independent security gate classify `denied_access` using the reporting shard's required files from the original hash-verified captures, not the merged round-wide union. A denied optional lookup into another shard remains informational (with its shard ID); a denial in the owning shard's required scope still blocks. The merged receipt retains the original denials for audit, and missing/changed shard captures remain incomplete rather than trusted.
 
-**Native review collection.** Codex uses `spawn_agent` with `review-reader`. Claude uses `Task` with `review-reader`. When using the shared `.agents` skill, select `MAP_REVIEW_HOST=codex` in Codex or `MAP_REVIEW_HOST=native` in another harness. Repeat that selection in fresh shells.
+**Native review collection.** After the [Codex isolation checks](#codex-review-isolation), a supported Codex host uses `spawn_agent` with `review-reader`. Claude uses `Task` with `review-reader`. When using the shared `.agents` skill, select `MAP_REVIEW_HOST=codex` in Codex or `MAP_REVIEW_HOST=native` in another harness. Repeat that selection in fresh shells.
 
 Use a separate read-only subagent for each role, ordering and shard. Bind its ID with `bind_review_context`, deliver the requested resources and acknowledge each delivery. Continue the same session through finalization. If the harness loses a reader, bind a replacement and deliver its context again. Preserve other readers’ reports.
 
@@ -776,7 +782,7 @@ The planner reserves space for both reports before it assigns files to shards. E
 
 Use `review_publication --destination <target>` to select unpublished revisions for that destination. After delivery, repeat the command with `--acknowledge <revision-id>` for each delivered revision. A crash between delivery and acknowledgment may require replay, so external delivery is not guaranteed exactly once. Selection and acknowledgment never remove findings from the verdict.
 
-The result is binding: `write_stage_gate review <verdict>` is refused, and no gate file written, when the verdict contradicts `computed_verdict` or when no ledger exists for the branch. Set `MAP_REVIEW_LEDGER_ENFORCE=0` to opt out explicitly; enforcement is on by default with no calibration period. To contest a finding, record an objection rather than arguing it away: `record_review_objection --finding-id RVF-001 --channel <channel> [--evidence …]`. `quote_absent`, `wrong_category` and `different_version` require evidence but are still unverified objections, not validator verdicts. In an admitted current review, they cannot close a finding—even a minor one—without current evidence-backed validation. Historical normalization may retain its legacy downgrade/status representation; that representation is not current approval. `unverifiable_context` keeps the finding and escalates to a human (PROCEED becomes unavailable); `no_new_fact` keeps the finding and repeats the previous verdict. Objections live in `.map/<branch>/review-objections.json`, are bound to the claim they were raised against, and are one per finding — so a registry cannot be worn down by repetition.
+The result is binding: `write_stage_gate review <verdict>` is refused, and no gate file written, when the verdict contradicts `computed_verdict` or when no ledger exists for the branch. Enforcement is on by default. The legacy `MAP_REVIEW_LEDGER_ENFORCE=0` opt-out cannot authorize `ready` for an admitted Codex review. To contest a finding, record an objection rather than arguing it away: `record_review_objection --finding-id RVF-001 --channel <channel> [--evidence …]`. `quote_absent`, `wrong_category` and `different_version` require evidence but are still unverified objections, not validator verdicts. In an admitted current review, they cannot close a finding—even a minor one—without current evidence-backed validation. Historical normalization may retain its legacy downgrade/status representation; that representation is not current approval. `unverifiable_context` keeps the finding and escalates to a human (PROCEED becomes unavailable); `no_new_fact` keeps the finding and repeats the previous verdict. Objections live in `.map/<branch>/review-objections.json`, are bound to the claim they were raised against, and are one per finding — so a registry cannot be worn down by repetition.
 
 When a fix promises to save a setting, Monitor checks what the next reader sees. A mock can show that the code called the adapter's interface. If the required backend is unavailable, the report records the unverified effect and the results of the other checks.
 

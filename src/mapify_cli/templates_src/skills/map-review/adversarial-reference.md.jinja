@@ -28,6 +28,12 @@ requires escalation and prevents PROCEED.
 
 [%- if PROVIDER == "codex" %]
 Follow [Native collection](review-reference.md#native-collection). In other harnesses, use the active harness’s equivalent of `spawn_agent` and `followup_task`.
+
+Before each Codex dispatch, including retries, both orderings and every shard,
+require a source-free start without inherited conversation, automatic project
+context or repository access. Require trusted host observations for this reader
+throughout delivery. The current integration lacks that channel and is unsupported.
+Stop before launch and report INCOMPLETE. Never switch to generic native.
 [%- endif %]
 
 ## Step B.adversarial.0: Build adversarial review prompts
@@ -89,7 +95,7 @@ If security is in admitted roster: spawn_agent(agent_type="review-reader", fork_
 Codex dispatch rules:
 
 - `<n>` increments on every dispatch in the run (including the Step A.2b truncation retry, the Step B.adversarial.2 re-invoke, and the second `--compare-orderings` collection), so every call gets a unique `task_name`.
-- Each call sends its generated prompt as `message`, plus a reminder that the reviewer is read-only and may return intermediate `context_request` JSON before its required final output.
+- Send only the source-free protocol. Run `bind_review_context` on each returned agent ID, including security. Require `isolation.status` equal to `verified` before any Codex followup. Keep project evidence in runner-served chunks.
 - Wait for all dispatched reviewers and map each final JSON back to `BLIND_OUTPUT`, `EDGE_OUTPUT`, `ACCEPTANCE_OUTPUT`, `USER_EXPERIENCE_OUTPUT`, and `MAINTAINER_OUTPUT`.
 - If concurrency is unavailable, make the same calls sequentially.
 - Never replace independent review with parent-session personas.
@@ -106,7 +112,7 @@ to retries and both independent `--compare-orderings` collections.
 
 Only after `status: not_context_request`, require valid JSON matching the adversarial finding schema, opening with `paraphrase={change,existing_system}` (2-5 sentences, at most 1200 characters each). Check each one with `detect_truncated_agent_output --agent <role>` (hunters included: `--agent blind|edge_case|acceptance`). If any final reviewer output is truncated, invalid JSON or lacks a valid paraphrase:
 - Log the failure
-- Re-invoke that specific reviewer ONCE with the same prompt plus `build_json_retry_prompt --agent <role> --errors '<reasons>'`
+- Re-invoke that specific reviewer ONCE [% if PROVIDER == "codex" %]using `build_json_retry_prompt` for schema guidance. In Codex repeat the launch gate with a fresh source-free reader, run `bind_review_context` and verify before redelivery from zero. Send only generic schema guidance after verification. Never append raw errors, prior replies or source. In generic native use the original prompt plus retry instructions.[% else %]with the same prompt plus `build_json_retry_prompt --agent <role> --errors '<reasons>'`[% endif %]
 - If still invalid, record the reviewer as `parse_error` and continue with remaining reviewers (the aggregator also marks a reviewer without a valid paraphrase as `parse_error`)
 
 Before presenting findings, compare each reviewer's paraphrase with the PR/task intent; a misread is a `paraphrase_mismatch` objection on that reviewer's findings (review-reference.md § Reviewer paraphrase check).

@@ -6099,7 +6099,10 @@ class TestCodexProvider:
                 assert content["features"]["shell_tool"] is False
                 assert content["features"]["multi_agent_v2"] is False
                 assert content["agents"]["enabled"] is False
-                assert "capability_enforcement=unverified" in content["developer_instructions"]
+                instructions = " ".join(content["developer_instructions"].split())
+                assert "review_context chunks after verified binding" in instructions
+                assert "If verification fails or continuity is lost, stop." in instructions
+                assert "capability_enforcement=unverified" not in instructions
 
     # ------------------------------------------------------------------ #
     # AC-18: hooks.json uses Codex canonical tool names                    #

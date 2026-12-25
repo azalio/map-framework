@@ -8,6 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from tests.review_context_helpers import (
+    bound_reader,
+    fetch_review_resource,
+    install_test_codex_host,
+)
 from tests.review_paraphrase_helpers import PARAPHRASE, with_paraphrase
 from tests.test_review_trusted_policy import git, runner
 
@@ -18,7 +23,8 @@ def repo(tmp_path, monkeypatch):
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
-    Path(".gitignore").write_text(".map/\n")
+    Path(".gitignore").write_text(".map/\n.codex/\n")
+    install_test_codex_host(runner, monkeypatch)
     for name in ("first.py", "second.py", "removed.py", "moved.py", "dependency.py"):
         Path(name).write_text("value = 1\n")
     profile = Path(".claude/agents/review-reader.md")
@@ -75,9 +81,7 @@ def test_unchanged_context_is_frozen_optional_and_retrievable(repo):
     entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
     context_id = entry["context_transport"]["context_id"]
     state = runner.bind_review_context("monitor", context_id, "reader", "scope", branch="feature")
-    request = {"type": "context_request", "context_id": context_id, "resource_id": "manifest", "offset": 0}
-    response = runner.serve_review_context("monitor", json.dumps(request), "scope", branch="feature")
-    manifest = json.loads(response["content"])
+    manifest = json.loads(fetch_review_resource(runner, entry, "monitor", "manifest", branch="feature"))
     # Unchanged repository files are no longer enumerated in the manifest (#625).
     assert not any(v.get("path") == "dependency.py" for v in manifest["resources"].values())
     resource = "repo:dependency.py"
@@ -92,7 +96,7 @@ def test_unchanged_context_is_frozen_optional_and_retrievable(repo):
     row = json.loads(Path(".map/feature/review-verdict-ledger.json").read_text())["convergence"]["rounds"][-1]
     assert resource not in row["context_sessions"][state["session_id"]]["required"]
     assert "repo:dependency.py" not in row.get("context_lazy", {})
-    request["resource_id"] = resource
+    request = lazy_request(entry, resource)
     response = runner.serve_review_context("monitor", json.dumps(request), "scope", branch="feature",
                                          session_id=state["session_id"], agent_id="reader")
     assert json.loads(response["content"])["current_content"] == "value = 1\n"
@@ -102,7 +106,8 @@ def test_unchanged_context_is_frozen_optional_and_retrievable(repo):
     assert row["context_lazy"]["repo:dependency.py"]["required"] is False
     assert row["context_sessions"][state["session_id"]]["offsets"][resource] > 0
     Path("dependency.py").write_text("value = 99\n")
-    rejected = runner.serve_review_context("monitor", json.dumps(request), "scope", branch="feature")
+    rejected = runner.serve_review_context("monitor", json.dumps(request), "scope", branch="feature",
+                                           session_id=state["session_id"], agent_id="reader")
     assert rejected["status"] == "error"
     assert "changed" in str(rejected)
 
@@ -161,8 +166,7 @@ def test_full_task_artifacts_are_frozen_and_role_scoped(repo):
     assert view["spec"]["content"] == specification and view["spec"]["truncated"] is False
     assert "PLAN_CONTEXT_MARKER" not in json.dumps(view["spec"])
     assert {item["resource_id"] for item in view["index"]} == {"artifact:spec_feature.md", "artifact:task_plan_feature.md"}
-    request = lazy_request(entry, "artifact:task_plan_feature.md")
-    served = runner.serve_review_context("monitor", json.dumps(request), "artifacts", branch="feature")
+    served = serve_lazy(entry, "artifact:task_plan_feature.md", "artifacts")
     assert served["content"] == "PLAN_CONTEXT_MARKER\n"
     for role in ("user_experience", "maintainer"):
         entry = built["prompts"][role]
@@ -399,19 +403,18 @@ def test_lazy_repo_lookup_is_limited_to_unchanged_admitted_context_and_frozen_on
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     built = runner.build_review_prompts(branch="feature")
     entry = built["prompts"]["monitor"]
-    manifest_request = lazy_request(entry, "manifest")
-    manifest = json.loads(runner.serve_review_context("monitor", json.dumps(manifest_request), "lazy", branch="feature")["content"])
+    manifest = json.loads(fetch_review_resource(runner, entry, "monitor", "manifest", branch="feature"))
     assert not any(key.startswith("repo:") for key in manifest["resources"])
     for denied in ("repo:first.py", "repo:", "repo:../outside"):
-        result = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, denied)), "lazy", branch="feature")
+        result = serve_lazy(entry, denied, "lazy")
         assert result["status"] == "error", denied
-    served = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, "repo:dependency.py")), "lazy", branch="feature")
+    served = serve_lazy(entry, "repo:dependency.py", "lazy")
     assert served["status"] == "context_response"
     assert json.loads(served["content"])["current_content"] == "value = 1\n"
-    again = runner.serve_review_context("monitor", json.dumps(lazy_request(entry, "repo:dependency.py")), "lazy", branch="feature")
+    again = serve_lazy(entry, "repo:dependency.py", "lazy")
     assert again["sha256"] == served["sha256"]
     other = built["prompts"]["user_experience"]
-    shared = runner.serve_review_context("user_experience", json.dumps(lazy_request(other, "repo:dependency.py")), "lazy", branch="feature")
+    shared = serve_lazy(other, "repo:dependency.py", "lazy", "user_experience")
     assert shared["sha256"] == served["sha256"]
 
 
@@ -422,7 +425,7 @@ def test_diff_only_reviewer_cannot_fetch_repository_context(repo):
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     built = runner.build_adversarial_review_prompts(branch="feature")
     entry = built["prompts"]["blind"]
-    result = runner.serve_review_context("blind", json.dumps(lazy_request(entry, "repo:dependency.py")), "blind", branch="feature")
+    result = serve_lazy(entry, "repo:dependency.py", "blind", "blind")
     assert result["status"] == "error"
 
 
@@ -768,15 +771,9 @@ def test_shard_context_cannot_serve_another_shards_sources_but_allows_them_as_re
     first, second = row["shards"][0], row["shards"][1]
     built = runner.build_adversarial_review_prompts(branch="feature", shard=first["id"])
     entry = built["prompts"]["edge_case"]
-    context_id = entry["context_transport"]["context_id"]
-
-    def serve(resource):
-        request = {"type": "context_request", "context_id": context_id, "resource_id": resource, "offset": 0}
-        return runner.serve_review_context("edge_case", json.dumps(request), "sharded", branch="feature")
-
-    own = serve(f"repo:{first['files'][0]}")
+    own = serve_lazy(entry, f"repo:{first['files'][0]}", "sharded", "edge_case")
     assert own["status"] == "error", "a shard's own required file is delivered as a source resource, not repo context"
-    other = serve(f"repo:{second['files'][0]}")
+    other = serve_lazy(entry, f"repo:{second['files'][0]}", "sharded", "edge_case")
     assert other["status"] == "context_response"
     payload = json.loads(other["content"])
     assert payload["status"] == "changed_in_other_shard" and payload["baseline_known"] is False
@@ -862,6 +859,35 @@ def capture_shard(_row, shard, covered=None, *, ordering="", **kwargs):
 
 def current_row():
     return runner._read_review_ledger(Path(".map/feature"))["convergence"]["rounds"][-1]
+
+
+def test_codex_shard_capture_requires_its_own_isolation(repo, monkeypatch):
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", shard_budget(runner.REVIEW_ROLE_RUBRIC_RESERVE_BYTES + 60_000))
+    write_changes()
+    write_many(6)
+    admitted = runner.begin_review_run(branch="feature", scheduled_reviewers=["monitor"],
+                                      provider="codex", round_id="r", base_ref="main")
+    assert admitted["status"] == "success" and len(admitted["shard_ids"]) > 1, admitted
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    sessions = []
+    for shard in current_row()["shards"]:
+        sid = shard["id"]
+        entry = runner.build_review_prompts(branch="feature", shard=sid)["prompts"]["monitor"]
+        proof = deliver(entry, "monitor", f"reader-{sid}")
+        sessions.append(proof["session_id"])
+        payload = monitor_output(proof, shard["files"])
+        payload.update(passed_checks=shard["files"], failed_checks=[], evidence=[])
+        raw = json.dumps(payload)
+        assert not runner.detect_truncated_agent_output(raw, agent_kind="review-monitor")["truncated"]
+        result = runner.capture_review_output("monitor", raw, "r", branch="feature", shard=sid)
+        assert result["status"] == "success", result
+    directory = repo / ".map/feature"
+    row = current_row()
+    assert runner._review_completeness(row, directory)["status"] == "COMPLETE"
+    # Keep both finalization tokens and every captured byte intact.
+    records = row["context_sessions"]
+    records[sessions[0]]["isolation"] = records[sessions[1]]["isolation"]
+    assert runner._review_completeness(row, directory)["status"] == "INCOMPLETE"
 
 
 def test_shard_captures_merge_into_one_canonical_capture_only_when_complete(sharded_monitor):
@@ -1389,9 +1415,9 @@ def test_non_ascii_change_is_sharded_at_admission_instead_of_failing_at_prompt_b
 
 
 def serve_lazy(entry, resource, round_id, reviewer="monitor"):
-    request = {"type": "context_request", "context_id": entry["context_transport"]["context_id"],
-               "resource_id": resource, "offset": 0}
-    return runner.serve_review_context(reviewer, json.dumps(request), round_id, branch="feature")
+    reader = bound_reader(runner, entry, reviewer)
+    return runner.serve_review_context(reviewer, json.dumps(lazy_request(entry, resource)), round_id,
+                                       branch="feature", **reader)
 
 
 def test_changed_generated_file_is_served_with_real_base_and_current(repo):
@@ -1431,17 +1457,7 @@ def test_large_check_logs_are_stubbed_in_the_prompt_and_stay_retrievable(repo):
     assert '"output_resource": "check:big"' in compact and '"output_resource": "check:small"' in compact
     assert f'"output_chars": {len(log)}' in compact
     entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
-    chunks, offset = [], 0
-    while True:
-        request = {"type": "context_request", "context_id": entry["context_transport"]["context_id"],
-                   "resource_id": "check:big", "offset": offset}
-        served = runner.serve_review_context("monitor", json.dumps(request), "chk", branch="feature")
-        assert served["status"] == "context_response", served
-        chunks.append(served["content"])
-        if served["eof"]:
-            break
-        offset = served["next_offset"]
-    assert "".join(chunks) == log
+    assert fetch_review_resource(runner, entry, "monitor", "check:big", branch="feature") == log
     unknown = serve_lazy(entry, "check:nope", "chk")
     assert unknown["status"] == "error"
 
@@ -1692,13 +1708,28 @@ def test_missing_repo_path_recovers_without_delivery_mutation(repo):
     assert json.loads(served["content"])["current_content"] == "package helper\n"
 
 
+def test_unbound_codex_request_cannot_disclose_optional_path_candidates(repo):
+    del repo
+    write_changes()
+    runner.begin_review_run(branch="feature", provider="codex", round_id="paths")
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
+    request = json.dumps(lazy_request(entry, "repo:dep.py"))
+    reader = bound_reader(runner, entry, "monitor")
+    response = runner.serve_review_context("monitor", request, "paths", branch="feature", **reader)
+    assert "repo:dependency.py" in response["candidates"]
+    unbound = runner.serve_review_context("monitor", request, "paths", branch="feature")
+    assert unbound["status"] == "error" and "dependency.py" not in json.dumps(unbound)
+
+
 @pytest.mark.parametrize("delivery", ["chunk", "file"])
 def test_embedded_ack_survives_missing_path_and_replay(repo, delivery):
     from tests.test_review_context_file_delivery import file_ack, read_nonce
 
     del repo
     write_changes()
-    runner.begin_review_run(branch="feature", provider="codex", round_id="ack-miss")
+    provider = "claude" if delivery == "file" else "codex"
+    runner.begin_review_run(branch="feature", provider=provider, round_id="ack-miss")
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
     state = runner.bind_review_context("monitor", entry["context_transport"]["context_id"], "reader", "ack-miss", branch="feature")
@@ -1813,7 +1844,8 @@ def test_embedded_ack_rejects_forged_proofs_without_mutation(repo, fault):
 
     del repo
     write_changes()
-    runner.begin_review_run(branch="feature", provider="codex", round_id="ack-guard")
+    provider = "claude" if fault == "file_as_chunk" else "codex"
+    runner.begin_review_run(branch="feature", provider=provider, round_id="ack-guard")
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     entry = runner.build_review_prompts(branch="feature")["prompts"]["monitor"]
     state = runner.bind_review_context("monitor", entry["context_transport"]["context_id"], "reader", "ack-guard", branch="feature")

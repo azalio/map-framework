@@ -25,6 +25,7 @@ import map_step_runner  # type: ignore[import-not-found]
 
 from tests.load_tolerance import LOAD_DEADLINE
 from tests.review_paraphrase_helpers import with_paraphrase
+from tests.test_codex_review_isolation import observations
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -2961,7 +2962,7 @@ def test_complete_receipts_approve_after_restart(review_git_workspace):
 @pytest.mark.parametrize("defect,expected", [("missing", "INCOMPLETE"), ("scope", "INCOMPLETE"),
     ("denied", "BLOCKED"), ("codex", "COMPLETE"), ("check", "INCOMPLETE"),
     ("capability", "INCOMPLETE")])
-def test_receipt_gaps_never_approve_but_keep_findings(review_git_workspace, defect, expected):
+def test_receipt_gaps_never_approve_but_keep_findings(review_git_workspace, defect, expected, monkeypatch):
     workspace = review_git_workspace
     runner = cast(Any, map_step_runner)
     admission = _admit_receipt_review(runner, provider="codex" if defect == "codex" else "claude")
@@ -2980,7 +2981,13 @@ def test_receipt_gaps_never_approve_but_keep_findings(review_git_workspace, defe
         Path(".claude/agents/review-reader.md").write_text("---\ntools: Read, Bash\n---\n")
         assert runner.capture_review_output("monitor", json.dumps(envelope), "receipt")["status"] == "error"
         return
-    runner.capture_review_output("monitor", json.dumps(envelope), "receipt")
+    if defect == "codex":
+        monkeypatch.setattr(runner, "_codex_host_observations", observations)
+        prompts = runner.build_review_prompts()["prompts"]
+        _capture_full_roster_clean(runner, admission, prompts, "receipt",
+                                   monitor_payload=_codex_monitor(finding=True))
+    else:
+        runner.capture_review_output("monitor", json.dumps(envelope), "receipt")
     runner.write_review_verdict_ledger(current_run=True)
     ledger = json.loads((workspace / "review-verdict-ledger.json").read_text())
     assert ledger["completeness"]["status"] == expected
@@ -3524,8 +3531,114 @@ def _capture_full_roster_clean(
                 **extra,
             }
         )
+        if admission.get("provider") == "codex":
+            kind = "review-monitor" if role == "monitor" else role
+            checked = runner.detect_truncated_agent_output(json.dumps(payload), agent_kind=kind)
+            assert checked["truncated"] is False, checked
         captured = runner.capture_review_output(role, json.dumps(payload), round_id, ordering=ordering)
         assert captured["status"] == "success", (role, ordering, captured)
+
+
+def _codex_monitor(*, finding=False):
+    return {
+        **(_monitor_with_critical() if finding else _monitor_no_issues()),
+        "valid": not finding, "summary": "Reviewed writer.py",
+        "passed_checks": [] if finding else ["writer.py"],
+        "failed_checks": ["rollback"] if finding else [],
+        "evidence": [{"file_path": "writer.py", "line_range": "1", "quote": "VALUE = 1",
+                      "relevance": "Current value"}],
+    }
+
+
+@pytest.mark.parametrize("defect", [
+    "valid", "missing", "swapped", "revoked", "unverified_capture", "missing_manifest",
+    "after_approval", "unreadable_ledger",
+])
+def test_missing_or_swapped_proof(review_git_workspace, monkeypatch, defect):
+    """Recheck the original capture in a fresh process, even with the legacy opt-out."""
+    monkeypatch.delenv("MAP_REVIEW_HOST", raising=False)
+    monkeypatch.delenv("MAP_REVIEW_LEDGER_ENFORCE", raising=False)
+    runner = cast(Any, map_step_runner)
+    monkeypatch.setattr(runner, "_codex_host_observations", observations)
+    admission = _admit_receipt_review(runner, provider="codex")
+    assert admission["status"] == "success", admission
+    prompts = runner.build_review_prompts()["prompts"]
+    context = prompts["monitor"]["context_transport"]["context_id"]
+    previous = runner.bind_review_context("monitor", context, "old-thread", "receipt")
+    assert previous["isolation"]["status"] == "verified", previous
+    _capture_full_roster_clean(runner, admission, prompts, "receipt", monitor_payload=_codex_monitor())
+    path = review_git_workspace / "review-verdict-ledger.json"
+    if defect in {"valid", "after_approval", "unreadable_ledger"}:
+        completed = runner.write_review_verdict_ledger(current_run=True)
+        assert completed["code_approval"]["approved"] is True, completed
+        assert completed["computed_verdict"] == "PROCEED"
+    ledger = json.loads(path.read_text())
+    row = ledger["convergence"]["rounds"][-1]
+    sessions = row["context_sessions"]
+    (active,) = row["context_active"].values()
+    session = sessions[active]
+    assert active != previous["session_id"] and session["isolation"]["status"] == "verified"
+    if defect in {"missing", "after_approval"}:
+        del session["isolation"]
+    elif defect == "swapped":
+        session["isolation"] = sessions[previous["session_id"]]["isolation"]
+    elif defect == "revoked":
+        session["isolation"]["status"] = "failed"
+    elif defect == "unverified_capture":
+        row["receipts"]["default:monitor"]["capability_enforcement"] = "unverified"
+    elif defect == "missing_manifest":
+        del row["context_manifests"]
+    path.write_text("{" if defect == "unreadable_ledger" else json.dumps(ledger))
+    if defect == "unverified_capture":
+        # A fresh bind cannot retroactively certify an earlier unverified capture.
+        renewed = runner.bind_review_context("monitor", context, session["agent_id"], "receipt")
+        assert renewed["isolation"]["status"] == "verified", renewed
+    if defect not in {"after_approval", "unreadable_ledger"}:
+        proc, result = _review_cli("write_review_verdict_ledger", "--current-run")
+        assert proc.returncode == 0, result
+        approved = defect == "valid"
+        assert result["completeness"]["status"] == ("COMPLETE" if approved else "INCOMPLETE")
+        assert result["code_approval"]["approved"] is approved
+        assert (result["computed_verdict"] == "PROCEED") is approved
+    for enforce in ("1", "0"):
+        monkeypatch.setenv("MAP_REVIEW_LEDGER_ENFORCE", enforce)
+        proc, gate = _review_cli("write_stage_gate", "review", "ready", "review.md", "clean")
+        if defect == "valid":
+            assert proc.returncode == 0 and gate["status"] == "success", gate
+        else:
+            assert gate["status"] == "error", gate
+            assert not (review_git_workspace / "review-gate.json").exists()
+    if defect == "after_approval":
+        proc, replay = _review_cli("write_review_verdict_ledger", "--current-run")
+        assert replay["status"] == "error" or (
+            replay["completeness"]["status"] == "INCOMPLETE" and not replay["code_approval"]["approved"]
+            and replay["computed_verdict"] != "PROCEED")
+
+
+def _assert_unbound_codex_capture_rejected(runner, admission):
+    payload = json.dumps({**_codex_monitor(), "receipt": {
+        "covered_files": admission["required_files"], "skipped_files": [],
+        "denied_access": [], "check_evidence": []}})
+    checked = runner.detect_truncated_agent_output(payload, agent_kind="review-monitor")
+    assert checked["truncated"] is False, checked
+    result = runner.capture_review_output("monitor", payload, admission["round_id"])
+    assert result["status"] == "error", result
+
+
+def test_codex_legacy_capture_needs_original_proof(review_git_workspace, monkeypatch):
+    """A complete coverage statement without a manifest or session cannot authorize a legacy capture."""
+    runner = cast(Any, map_step_runner)
+    admission = _admit_receipt_review(runner, provider="codex")
+    _assert_unbound_codex_capture_rejected(runner, admission)
+    assert not (review_git_workspace / "review-agent-monitor.json").exists()
+    completed = runner.write_review_verdict_ledger(current_run=True)
+    assert completed["completeness"]["status"] == "INCOMPLETE", completed
+    assert completed["code_approval"]["approved"] is False and completed["computed_verdict"] != "PROCEED"
+    monkeypatch.delenv("MAP_REVIEW_HOST", raising=False)
+    monkeypatch.setenv("MAP_REVIEW_LEDGER_ENFORCE", "0")
+    _, gate = _review_cli("write_stage_gate", "review", "ready", "review.md", "clean")
+    assert gate["status"] == "error", gate
+    assert not (review_git_workspace / "review-gate.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -3799,7 +3912,82 @@ def test_named_readers_require_static_read_only_profiles(review_git_workspace, p
     admission = runner.begin_review_run(provider=provider, mode="lightweight", round_id="profile")
     assert admission["status"] == "success", admission
     assert runner.create_review_bundle()["status"] == "success"
-    _capture_complete_monitor(runner, admission, "profile", _monitor_no_issues())
+    if provider == "codex":
+        _assert_unbound_codex_capture_rejected(runner, admission)
+    else:
+        _capture_complete_monitor(runner, admission, "profile", _monitor_no_issues())
     final = runner.write_review_verdict_ledger(current_run=True)
     assert final["completeness"]["status"] == "INCOMPLETE", final["completeness"]
     assert not final["code_approval"]["approved"]
+
+
+def test_unverified_codex_individual_capture_cannot_supply_validation_provenance(review_git_workspace, monkeypatch):
+    runner = cast(Any, map_step_runner)
+    monkeypatch.setattr(runner, "_codex_host_observations", observations)
+    admission = _admit_receipt_review(runner, provider="codex")
+    assert admission["status"] == "success", admission
+    prompts = runner.build_review_prompts()["prompts"]
+    _capture_full_roster_clean(runner, admission, prompts, "receipt", monitor_payload=_codex_monitor())
+    ledger_path = review_git_workspace / "review-verdict-ledger.json"
+    original = json.loads(ledger_path.read_text())
+    row = original["convergence"]["rounds"][-1]
+    assert len(list(runner._review_individual_outputs(review_git_workspace, row, "default", "monitor"))) == 1
+
+    unverified = json.loads(json.dumps(row))
+    unverified["receipts"]["default:monitor"]["capability_enforcement"] = "unverified"
+    assert list(runner._review_individual_outputs(review_git_workspace, unverified, "default", "monitor")) == []
+
+    missing_iso = json.loads(json.dumps(row))
+    (active_sid,) = missing_iso["context_active"].values()
+    del missing_iso["context_sessions"][active_sid]["isolation"]
+    assert list(runner._review_individual_outputs(review_git_workspace, missing_iso, "default", "monitor")) == []
+
+    malformed = json.loads(json.dumps(row))
+    malformed["context_active"] = []
+    completeness = runner._review_completeness(malformed, review_git_workspace)
+    assert completeness["status"] == "INCOMPLETE"
+    assert any("malformed" in reason for reason in completeness["reasons"]), completeness["reasons"]
+
+
+def test_sharded_codex_merge_requires_every_shard_verified(tmp_path, monkeypatch):
+    from tests import test_review_changed_scope as scope
+    from tests.review_context_helpers import install_test_codex_host
+
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], check=True)
+    Path(".gitignore").write_text(".map/\n.codex/\n")
+    install_test_codex_host(scope.runner, monkeypatch)
+    Path("base.py").write_text("value = 1\n")
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], check=True)
+    subprocess.run(["git", "checkout", "-qb", "feature"], check=True)
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES",
+                       scope.shard_budget(scope.runner.REVIEW_ROLE_RUBRIC_RESERVE_BYTES + 60_000))
+    scope.write_changes()
+    scope.write_many(6)
+    admitted = scope.runner.begin_review_run(branch="feature", scheduled_reviewers=["monitor"],
+                                             provider="codex", round_id="r", base_ref="main")
+    assert admitted["status"] == "success" and len(admitted["shard_ids"]) > 1, admitted
+    assert scope.runner.create_review_bundle(branch="feature")["status"] == "success"
+    ledger_path = tmp_path / ".map/feature/review-verdict-ledger.json"
+    shards = scope.runner._read_review_ledger(tmp_path / ".map/feature")["convergence"]["rounds"][-1]["shards"]
+    for index, shard in enumerate(shards):
+        sid = shard["id"]
+        entry = scope.runner.build_review_prompts(branch="feature", shard=sid)["prompts"]["monitor"]
+        proof = scope.deliver(entry, "monitor", f"reader-{sid}")
+        payload = scope.monitor_output(proof, shard["files"])
+        payload.update(passed_checks=shard["files"], failed_checks=[], evidence=[])
+        raw = json.dumps(payload)
+        assert not scope.runner.detect_truncated_agent_output(raw, agent_kind="review-monitor")["truncated"]
+        if index == len(shards) - 1:
+            ledger = scope.runner._read_review_ledger(tmp_path / ".map/feature")
+            prior_shard = ledger["convergence"]["rounds"][-1]["shard_receipts"]["default:monitor"][shards[0]["id"]]
+            prior_shard["capability_enforcement"] = "unverified"
+            scope.runner._write_json_file(ledger_path, ledger)
+        result = scope.runner.capture_review_output("monitor", raw, "r", branch="feature", shard=sid)
+        assert result["status"] == "success", result
+    merged = scope.runner._read_review_ledger(tmp_path / ".map/feature")["convergence"]["rounds"][-1]["receipts"]["default:monitor"]
+    assert merged["capability_enforcement"] != "verified"
+    assert "isolation_bindings" not in merged

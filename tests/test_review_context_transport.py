@@ -13,7 +13,12 @@ from typer.testing import CliRunner
 
 from mapify_cli import app
 from tests.review_paraphrase_helpers import with_paraphrase
+from tests.test_review_context_delivery import acknowledge, bind, delivery_round, serve
+from tests.test_review_context_delivery import repository as _repository
 from tests.test_review_trusted_policy import runner
+
+repository = _repository
+__all__ = ["repository"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "src/mapify_cli/templates/map/scripts"
@@ -69,7 +74,8 @@ def repo(seed, small_seed, tmp_path, monkeypatch, request):
     monkeypatch.chdir(root)
     # These fixtures intentionally exceed the default byte budget; budget behavior is tested separately.
     monkeypatch.setenv("MAP_REVIEW_CONTEXT_BUDGET_BYTES", "100000000")
-    admission = runner.begin_review_run(branch="feature", round_id="context-round", provider="codex")
+    # Direct, sessionless reads exercise the provider-neutral transport.
+    admission = runner.begin_review_run(branch="feature", round_id="context-round", provider="native")
     assert admission["status"] == "success", admission
     bundle = runner.create_review_bundle(branch="feature")
     assert bundle["status"] == "success", bundle
@@ -120,7 +126,7 @@ def test_undecodable_git_filename_roundtrips_through_context(tmp_path, monkeypat
     git(tmp_path, "update-index", "--add", "--cacheinfo", f"100644,{oid},{name}")
     git(tmp_path, "commit", "-qm", "base with byte filename")
     git(tmp_path, "checkout", "-qb", "feature")
-    assert runner.begin_review_run(branch="feature", round_id="context-round", provider="codex")["status"] == "success"
+    assert runner.begin_review_run(branch="feature", round_id="context-round", provider="native")["status"] == "success"
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     built = runner.build_review_prompts(branch="feature")
     assert built["status"] == "success", built
@@ -323,6 +329,80 @@ def test_manifest_itself_is_chunkable_and_abandoned_context_is_unavailable(repo)
     assert result["status"] == "error"
 
 
+@pytest.mark.parametrize("builder,role,field", [
+    ("build_review_prompts", "monitor", "review_bundle_text"),
+    ("build_role_review_prompts", "maintainer", "repo_context_text"),
+    ("build_adversarial_review_prompts", "acceptance", "spec_text"),
+])
+@pytest.mark.parametrize("large", [False, True])
+def test_source_free_start(repository, monkeypatch, builder, role, field, large):
+    """Only a verified followup receives the original project-bearing role prompt."""
+    marker = "PRIVATE_PROJECT_MARKER"
+    text = marker + ("x" * runner.REVIEW_CONTEXT_INLINE_BYTES if large else "")
+    # Bundled role rubrics can exceed the normal cutoff even with a tiny review.
+    # Exercise both sides for every builder, retaining the real cutoff for acceptance.
+    if not large and role != "acceptance":
+        monkeypatch.setattr(runner, "REVIEW_CONTEXT_INLINE_BYTES", 256 * 1024)
+    admission = runner.begin_review_run(branch="feature", round_id="delivery-round", provider="codex")
+    assert admission["status"] == "success"
+    assert runner.create_review_bundle(branch="feature")["status"] == "success"
+    result = getattr(runner, builder)(branch="feature", **{field: text})
+    assert result["status"] == "success", result
+    entry = result["prompts"][role]
+    original_size = entry["context_transport"]["original_prompt_bytes"]
+    assert (original_size > runner.REVIEW_CONTEXT_INLINE_BYTES) == large
+    leaked = marker in json.dumps(result["prompts"])
+    assert not leaked
+    assert "code.py" not in entry["prompt"]
+    assert entry["context_transport"]["context_id"] in entry["prompt"]
+    state = bind(entry, role)
+    assert state["isolation"]["status"] == "verified"
+    row = delivery_round()
+    assert row["context_manifests"][state["context_id"]]["prompt_inline"] is False
+    assert row["context_sessions"][state["session_id"]]["offsets"].get("prompt", 0) == 0
+    content = b""
+    while len(content) < original_size:
+        chunk = serve(state, "prompt", offset=len(content))
+        assert chunk["type"] == "context_chunk" and chunk["content"]
+        content += chunk["content"].encode()
+        state = acknowledge(state, chunk)
+        assert state["status"] == "context_pending"
+    assert text in content.decode()
+    assert len(content) == original_size
+
+
+def test_codex_renewal_invalidates_a_rejected_final_response(repository, monkeypatch):
+    from tests.test_review_context_delivery import deliver_all, prepare
+    from tests.test_review_native_readers import _monitor_reply
+
+    entry = prepare()["monitor"]
+    ready = deliver_all(bind(entry))
+
+    def submit(reply):
+        assert not runner.detect_truncated_agent_output(reply, agent_kind="review-monitor")["truncated"]
+        return runner.capture_review_output("monitor", reply, "delivery-round", branch="feature")
+
+    old = _monitor_reply(ready)
+    with monkeypatch.context() as lost:
+        lost.setattr(runner, "_codex_host_observations", lambda *_: None)
+        assert submit(old)["status"] == "error"
+    renewed = runner.bind_review_context("monitor", ready["context_id"], ready["agent_id"],
+                                         "delivery-round", branch="feature")
+    assert renewed["session_id"] == ready["session_id"]
+    assert renewed["status"] == "context_ready" and not renewed["remaining"]
+    assert submit(old)["status"] == "error"
+    assert renewed["finalization_token"] != ready["finalization_token"]
+    assert submit(_monitor_reply(renewed))["status"] == "success"
+
+
+def test_codex_admission_cannot_fall_back_to_raw_prompt_without_bundle(repository):
+    admitted = runner.begin_review_run(branch="feature", round_id="delivery-round", provider="codex")
+    assert admitted["status"] == "success"
+    result = runner.build_review_prompts(branch="feature", review_bundle_text="PRIVATE_PROJECT_MARKER")
+    assert result["status"] == "error"
+    assert "PRIVATE_PROJECT_MARKER" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_fresh_install_routes_intermediate_context_before_final_validation(seed, tmp_path, monkeypatch, provider):
     """Installed CLI and provider instructions preserve same-agent continuation and final gating."""
@@ -336,11 +416,11 @@ def test_fresh_install_routes_intermediate_context_before_final_validation(seed,
     git(root, "commit", "-qm", "install provider")
     script = root / ".map/scripts/map_step_runner.py"
 
-    def invoke(*args, payload=None):
+    def invoke(*args, payload=None, expected_exit=0):
         """Run the actual installed entry point, including stdin protocol parsing."""
         completed = subprocess.run([sys.executable, str(script), *args], input=payload,
                                    text=True, capture_output=True, timeout=60, check=False)
-        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert completed.returncode == expected_exit, completed.stdout + completed.stderr
         return json.loads(completed.stdout)
 
     assert invoke("begin_review_run", "--provider", provider, "--round-id", "installed-round")["status"] == "success"
@@ -355,17 +435,22 @@ def test_fresh_install_routes_intermediate_context_before_final_validation(seed,
     response = invoke("serve_review_context", "--reviewer", "monitor", "--round-id", "installed-round",
                       "--delivery", "chunk", "--chunk-bytes", "1024",
                       "--session-id", binding["session_id"], "--agent-id", "installed-native-agent",
-                      payload=json.dumps(request(entry)))
-    assert response["status"] == "context_response"
-    assert len(response["content"].encode()) <= 1024
-    assert len(json.dumps(response).encode()) < 10_000
-    assert response["context_id"] == entry["context_transport"]["context_id"]
-    acknowledged = invoke("ack_review_context", "--session-id", binding["session_id"],
-                          "--agent-id", "installed-native-agent", "--round-id", "installed-round",
-                          payload=json.dumps(response))
-    assert acknowledged["status"] == "context_pending"
-    assert invoke("review_context_status", "--session-id", binding["session_id"],
-                  "--round-id", "installed-round") == acknowledged
+                      payload=json.dumps(request(entry)), expected_exit=1 if provider == "codex" else 0)
+    if provider == "codex":
+        assert binding["isolation"]["status"] == "unsupported"
+        assert response["status"] == "error"
+        assert "content" not in response and "path" not in response
+    else:
+        assert response["status"] == "context_response"
+        assert len(response["content"].encode()) <= 1024
+        assert len(json.dumps(response).encode()) < 10_000
+        assert response["context_id"] == entry["context_transport"]["context_id"]
+        acknowledged = invoke("ack_review_context", "--session-id", binding["session_id"],
+                              "--agent-id", "installed-native-agent", "--round-id", "installed-round",
+                              payload=json.dumps(response))
+        assert acknowledged["status"] == "context_pending"
+        assert invoke("review_context_status", "--session-id", binding["session_id"],
+                      "--round-id", "installed-round") == acknowledged
     assert invoke("serve_review_context", "--reviewer", "monitor", "--round-id", "installed-round",
                   payload='{"verdict":"approved","issues":[]}') == {"status": "not_context_request"}
     skill = root / (".claude/skills/map-review/SKILL.md" if provider == "claude" else ".agents/skills/map-review/SKILL.md")

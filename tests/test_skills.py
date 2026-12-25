@@ -4236,7 +4236,7 @@ class TestMapReviewSharedSourceCodexRender:
         for step in ("bind_review_context", "serve_review_context", "ack_review_context",
                      "followup_task", "capture_review_output", "abandon_review_round"):
             assert step in text
-        assert "unverified" in text and "PROCEED" in text
+        assert "isolation.status" in text and "INCOMPLETE" in text
 
     def test_cross_ai_passes_explicit_provider_and_honest_provenance(self) -> None:
         for provider in ("claude", "codex"):
@@ -4251,8 +4251,33 @@ class TestMapReviewSharedSourceCodexRender:
     def test_native_collection_preserves_other_gates(self) -> None:
         for provider in ("codex", "claude"):
             text = self._render("SKILL.md.jinja", provider)
-            assert "Unverified runtime isolation does not by itself block COMPLETE or PROCEED" in text
+            permissive = "Unverified runtime isolation does not by itself block COMPLETE or PROCEED"
+            assert (permissive in text) == (provider == "claude")
             assert "## Mutation Boundary Constraints" not in text
+
+
+def test_provider_isolation_guidance() -> None:
+    render = TestMapReviewSharedSourceCodexRender()._render
+    skill, reference, adversarial = (render(name, "codex") for name in TestMapReviewSharedSourceCodexRender._FILES)
+    assert "MAP_REVIEW_HOST=native" in skill
+    assert "MAP_REVIEW_HOST=codex" in skill
+    assert "It allows review, finding publication and approval" not in skill
+    native = reference.split("## Native collection", 1)[1].split("\n## ", 1)[0]
+    assert "MAP_REVIEW_HOST=native" in native and "MAP_REVIEW_HOST=codex" in native
+    assert "This permits `COMPLETE` and `PROCEED`" not in native
+    assert "automatic" in native.lower() and "source-free" in native
+    assert "unsupported" in native.lower() and "INCOMPLETE" in native
+    loop = reference.split("### Parent-served context loop", 1)[1].split("\n### ", 1)[0]
+    assert loop.index("bind_review_context") < loop.index("isolation.status") < loop.index("serve_review_context")
+    assert "verified" in loop and "finalization_token" in loop
+    assert re.search(r"resum\w*.{0,240}bind_review_context|bind_review_context.{0,240}resum",
+                     loop, re.IGNORECASE | re.DOTALL)
+    for guide, heading in ((skill, "### Step A.2b"), (adversarial, "## Step B.adversarial.2")):
+        retry = guide.split(heading, 1)[1].split("\n##", 1)[0]
+        assert "build_json_retry_prompt" in retry
+        assert "source-free" in retry and "bind_review_context" in retry
+    for name in TestMapReviewSharedSourceCodexRender._FILES:
+        assert "isolation.status" not in render(name, "claude")
 
 
 @pytest.mark.parametrize(

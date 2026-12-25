@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests import test_review_verdict_ledger as ledger_tests
+from tests.review_context_helpers import install_test_codex_host
 from tests.review_paraphrase_helpers import with_paraphrase
 
 runner = ledger_tests.map_step_runner
@@ -24,9 +25,55 @@ def _record_computed_verdict(workspace: Path, round_id: str) -> None:
     path.write_text(json.dumps(ledger))
 
 
+def _codex_receipt(role, prompt, ordering):
+    """Deliver once, then renew the same reader and use its current token on retry."""
+    context = prompt["context_transport"]["context_id"]
+    agent = f"reader-{ordering}-{role}"
+    state = runner.bind_review_context(role, context, agent, "3", ordering=ordering)
+    assert state["isolation"]["status"] == "verified", state
+    sid = state["session_id"]
+    while state["status"] == "context_pending":
+        pending = state["remaining"][0]
+        request = {"type": "context_request", "context_id": context,
+                   "resource_id": pending["resource_id"], "offset": pending["offset"]}
+        chunk = runner.serve_review_context(role, json.dumps(request), "3", session_id=sid, agent_id=agent)
+        assert chunk["status"] == "context_response", chunk
+        state = runner.ack_review_context(sid, agent, json.dumps(chunk), "3")
+    assert state["status"] == "context_ready", state
+    return {"session_id": sid, "finalization_token": state["finalization_token"]}
+
+
+def _capture_codex(prompts, receipt, flags):
+    adversarial = "--adversarial" in flags
+    if adversarial:
+        statuses = ledger_tests._produced_adversarial_report(receipt=receipt)["reviewer_status"]
+        replies = {role: {**status["raw"], "reviewer": role} for role, status in statuses.items()}
+    else:
+        replies = {"monitor": {**ledger_tests._codex_monitor(finding=True), "receipt": receipt}}
+    for ordering in (("default", "reverse") if "--compare-orderings" in flags else ("",)):
+        encoded = {}
+        for role, reply in replies.items():
+            proof = _codex_receipt(role, prompts[role], ordering)
+            encoded[role] = json.dumps({**reply, "context_receipt": proof})
+            kind = "review-monitor" if role == "monitor" else role
+            checked = runner.detect_truncated_agent_output(encoded[role], agent_kind=kind)
+            assert checked["truncated"] is False, checked
+            result = runner.capture_review_output(role, encoded[role], "3", ordering=ordering)
+            assert result["status"] == "success", result
+        if adversarial:
+            report = runner.aggregate_adversarial_findings(
+                blind_json=encoded["blind"], edge_case_json=encoded["edge_case"],
+                acceptance_json=encoded["acceptance"],
+                role_json={role: encoded[role] for role in ("maintainer", "user_experience")},
+            )
+            result = runner.capture_review_output("adversarial", json.dumps(report), "3", ordering=ordering)
+            assert result["status"] == "success", result
+    return runner.write_review_verdict_ledger(current_run=True)
+
+
 @pytest.mark.parametrize("flags", ["", "--compare-orderings", "--adversarial", "--adversarial --compare-orderings"])
 @pytest.mark.parametrize("gap", ["scope", "denied", "check", "codex"])
-def test_pending_third_round_resumes_across_restart(review_git_workspace, flags, gap):
+def test_pending_third_round_resumes_across_restart(review_git_workspace, flags, gap, monkeypatch):
     """Keep incomplete third attempts resumable and count only terminal attempts."""
     workspace = review_git_workspace
     profile = Path(".claude/agents/review-reader.md")
@@ -34,9 +81,7 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\n")
     provider = "codex" if gap == "codex" else "claude"
     if provider == "codex":
-        reader = Path(".codex/agents/review-reader.toml")
-        reader.parent.mkdir(parents=True, exist_ok=True)
-        reader.write_bytes((Path(__file__).resolve().parents[1] / reader).read_bytes())
+        install_test_codex_host(runner, monkeypatch)
     for round_id in ("1", "2"):
         assert runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id=round_id)["status"] == "success"
         _record_computed_verdict(workspace, round_id)
@@ -44,6 +89,9 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     admission = runner.begin_review_run(arguments=flags, mode="lightweight", provider=provider, round_id="3")
     assert admission["status"] == "success", admission
     assert runner.create_review_bundle()["status"] == "success"
+    if provider == "codex":
+        builder = runner.build_adversarial_review_prompts if "--adversarial" in flags else runner.build_review_prompts
+        prompts = builder()["prompts"]
     receipt = {"covered_files": admission["required_files"], "skipped_files": [],
                "denied_access": [], "check_evidence": []}
     incomplete = copy.deepcopy(receipt)
@@ -57,6 +105,8 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
 
     def capture(value):
         """Capture the same finding with the supplied evidence receipt."""
+        if provider == "codex":
+            return _capture_codex(prompts, value, flags)
         if "--adversarial" in flags:
             report = ledger_tests._produced_adversarial_report(receipt=value)
             return ledger_tests._capture_aggregate(report, "3", flags)

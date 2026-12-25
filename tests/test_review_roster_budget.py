@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.review_context_helpers import fetch_review_resource
 from tests.test_review_changed_scope import repo as _base_repo
-from tests.test_review_changed_scope import runner, shard_manifest
+from tests.test_review_changed_scope import runner, serve_lazy, shard_manifest
 
 repo = _base_repo
 __all__ = ["repo"]
@@ -176,11 +177,8 @@ def test_late_reports_fit_admitted_codex_context_and_preserve_frozen_evidence(re
             full = view["full_resource_id"]
             assert resources[full]["required"] is False
             assert resources[full]["sha256"] == row[receipt]["sha256"]
-            request = {"type": "context_request", "context_id": monitor["context_transport"]["context_id"],
-                       "resource_id": full, "offset": 0}
-            response = runner.serve_review_context("monitor", json.dumps(request), "late", branch="feature")
-            assert response["status"] == "context_response" and response["content"]
-            assert response["content"] == (directory / row[receipt]["artifact"]).read_text()[:len(response["content"])]
+            content = fetch_review_resource(runner, monitor, "monitor", full, branch="feature")
+            assert content == (directory / row[receipt]["artifact"]).read_text()
             assert json.loads(runner._review_context_read(directory, resources[full])) == original
             if name == "mutation_report":
                 assert [v["path"] for v in view["survivors"]] == ([paths[0]] if paths[0] in shard["files"] else [])
@@ -235,7 +233,5 @@ def test_full_reports_are_unavailable_to_blind_reviewers(repo, monkeypatch):
     for name in ("mutation_report:full", "sensor:diff-hygiene:full"):
         assert name in shard_manifest(prompts["maintainer"])["resources"]
         assert name not in shard_manifest(blind)["resources"]
-        request = {"type": "context_request", "context_id": blind["context_transport"]["context_id"],
-                   "resource_id": name, "offset": 0}
-        result = runner.serve_review_context("blind", json.dumps(request), "access", branch="feature")
+        result = serve_lazy(blind, name, "access", "blind")
         assert result["status"] == "error" and result["reason"] == "not_permitted"

@@ -98,7 +98,11 @@ with its ID and a reason. A review outside the harness cannot supply a ledger ve
 
 ## Native collection
 
-Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harnesses that use this skill. Codex launches `review-reader` with `spawn_agent`. Other harnesses use their own read-only subagents. A named profile is optional for `native`. The ledger records the available profile and marks runtime isolation `unverified`. This permits `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
+Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harnesses that use this skill. Generic native hosts use their own read-only subagents and may complete review with an optional profile and unverified runtime isolation. Never switch providers to bypass Codex verification.
+
+**Before every Codex launch**, require a source-free `review-reader` with `fork_turns="none"`. The host must exclude inherited conversation, automatic project instructions and repository access, and supply trusted observations from the same thread to the runner on launch and continuation. The current integration has no such channel and is unsupported. Stop before dispatch, keep valid peer work, record an INCOMPLETE review and report the missing host capability. A profile, version, ACK or reader assertion cannot supply proof.
+
+The host must enforce read-only operation with no selected environment, shell, writes, network, external MCP, user communication, delegation or expanding approvals. Disable communication routes before launch. The runner requires proof that any remaining advertised route is blocked, checks both tool inventories and verifies a synthetic read and a denied disposable write. Never probe a real user.
 
 1. For each admitted ordering and shard, run `python3 .map/scripts/map_step_runner.py`
    with `build_review_prompts --review-preferences "<preferences>"` or, instead,
@@ -115,13 +119,13 @@ Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harne
    Keep the same pass label for binding and capture; labels alone do not change the prompt.
 3. Follow [Parent-served context loop](#parent-served-context-loop-step-a2a) including
    binding, `serve_review_context --delivery chunk` starting with `manifest`, ACKs
-   and finalization by default. For Codex entries with `context_transport.delivery=file`,
-   start with `*required` instead and follow the file protocol below. Translate `followup_task`
+   and finalization. Translate `followup_task`
    to the host's continuation API. Never invent receipts or accept early finals.
 4. Pipe each final JSON to `detect_truncated_agent_output --agent <kind>` (monitor:
    `review-monitor`, otherwise the role key). Require valid schema, paraphrase and
-   context receipt. Retry a malformed response once with `build_json_retry_prompt`
-   and the original protocol; unresolved failures stay incomplete. The optional
+   context receipt. Retry a malformed response once under Step A.2b with
+   `build_json_retry_prompt`. In Codex keep the retry launch source-free.
+   Unresolved failures stay incomplete. The optional
    complexity lens uses its own prompt and remains advisory plain text.
 5. Normal: pipe each verbatim envelope to `capture_review_output --reviewer <role>`.
    Adversarial: save each validated raw JSON separately and pipe it unchanged to
@@ -546,6 +550,26 @@ python3 .map/scripts/map_step_runner.py bind_review_context \
   --round-id "$REVIEW_ROUND_ID" --ordering "${ORDERING_LABEL:-}"
 ```
 
+[% if PROVIDER == "codex" -%]
+**Codex only.** Require `isolation.status` equal to `verified` in the bind result.
+On resume, call `bind_review_context` again for the same live reader before any
+followup. Keep its acknowledged offsets and pending range. Use only the new
+finalization token if delivery was complete. Discard replies from earlier attempts.
+Reuse completed reports only when the runner validates their original receipts
+and proof. Leave those readers bound to their original attempts.
+
+The runner checks continuity on every serve, ACK, status request and new capture.
+Send only the current runner response to the bound thread. On failure, stop that
+reader, withhold all resources and tokens, and keep collection INCOMPLETE.
+Report the reviewer, MAP and Codex versions (unknown if absent), failed checks,
+unexpected outer and nested tools separately, write status and recovery advice
+from the bounded diagnostic. Exclude source, transcripts, messages, paths and probe
+values. Renew after an interruption. If the host lacks a required capability,
+wait for a host change. For a lost thread or incompatible older runner manifest,
+apply the launch gate to a fresh reader and start delivery from zero. Never use
+replacement to bypass current snapshot, policy or context drift.
+
+[% endif -%]
 Keep the returned `session_id`. Bindings, outstanding chunks, acknowledged byte
 prefixes and finalization tokens live in the round's `context_sessions` and
 `context_active` ledger fields, not only conversation or shell memory. On restart,
@@ -560,7 +584,7 @@ retries, both ordering collections and the advisory complexity lens.
 
 `serve_review_context` has two delivery modes, chosen with `--delivery`; the CLI default `auto` picks `file` for
 rounds admitted with file-aware prompts and `chunk` for rounds admitted by an older runner (3.37.0 and earlier), whose
-frozen prompts only know `context_chunk`, and for Codex without a file reader:
+frozen prompts only know `context_chunk`, and for Codex[% if PROVIDER == "claude" %] without a file reader[% endif %]:
 
 - `file` (for readers with a Read tool such as Claude `review-reader`):
   the whole resource is served as a small pointer, so its bytes never pass through
@@ -601,14 +625,7 @@ frozen prompts only know `context_chunk`, and for Codex without a file reader:
 1. Use `review_context_status` to recover pending work. An existing `pending_chunk`
 [%- if PROVIDER == "codex" %]
    takes priority over `remaining`. Skip acknowledged ranges during recovery.
-   For `MAP_CODEX_REVIEW_FILE_READER=1` opt-in, first verify the native reader has
-   a shell-free Read tool and sees the same local workspace. The flag is not proof
-   of isolation. Follow the frozen `context_transport.delivery=file` marker, even
-   on resume without the flag. Serve the reader's `*required` request and optional
-   reads with `--delivery auto`, no adaptive flags. Replay pending `context_file`
-   pointers unchanged to the same agent. Wait for its proof ACK; if the reader cannot
-   read the file, report INCOMPLETE. Never substitute shell, MCP or a different agent.
-   The following byte-range recovery rules apply only to chunks.
+   Codex requires chunk delivery even with `MAP_CODEX_REVIEW_FILE_READER=1`.
    Only with `--adaptive-chunks` in Codex can you retry `ack_review_context` alone.
    You must have the exact JSON and confirmation that the host accepted the
    entire pending chunk for the same agent. The saved JSON by itself proves
@@ -632,7 +649,7 @@ frozen prompts only know `context_chunk`, and for Codex without a file reader:
 [%- if PROVIDER == "claude" %]
    (file delivery is the default here).
 [%- else %]
-   `--delivery chunk` for both Codex and native hosts by default (except file entries above).
+   `--delivery chunk` for both Codex and native hosts (no file access assumed).
    Only in Codex (`MAP_REVIEW_HOST=codex`), when the operator has set
    `MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1`, the shell can capture at least
    65536 tokens and the host can relay 50 KiB verbatim, add `--adaptive-chunks`.
@@ -966,7 +983,7 @@ repetition. Objections live in `.map/<branch>/review-objections.json`.
 The review stage gate is bound to the ledger. `write_stage_gate review <verdict>`
 is refused — and no gate file written — when `<verdict>` contradicts
 `computed_verdict`, or when no ledger exists for the branch at all. This is on by
-default; `MAP_REVIEW_LEDGER_ENFORCE=0` is the explicit opt-out. Read
+default; `MAP_REVIEW_LEDGER_ENFORCE=0` is the explicit opt-out.[% if PROVIDER == "codex" %] This cannot bypass a Codex ready check.[% endif %] Read
 `computed_verdict` from `review-verdict-ledger.json` rather than retyping a verdict.
 
 `--destination pre_commit|pr_review|ci` and `--executor-class <tier>` are

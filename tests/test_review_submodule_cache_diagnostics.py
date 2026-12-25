@@ -354,7 +354,7 @@ print(json.dumps(results, sort_keys=True))
 @pytest.mark.parametrize("changed", [False, True])
 def test_diagnostics_preserve_public_verdict_and_ledger(tmp_path, monkeypatch, capsys, changed):
     repo = make_repository(tmp_path, monkeypatch)
-    state = bind(prepare()["monitor"])
+    state = bind(prepare(provider="native")["monitor"])
     ledger = repo.parent / ".map/feature/review-verdict-ledger.json"
     before = ledger.read_bytes()
     if changed:

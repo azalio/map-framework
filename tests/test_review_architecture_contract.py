@@ -110,7 +110,9 @@ def test_adversarial_capture_owner_comes_from_envelope_not_finding():
 
 
 @pytest.mark.parametrize("builder", ["build_role_review_prompts", "build_review_prompts", "build_adversarial_review_prompts"])
-def test_maintainer_gets_ownership_trace_and_alternative_remediation_contract(builder):
+def test_maintainer_gets_ownership_trace_and_alternative_remediation_contract(builder, tmp_path, monkeypatch):
+    # An active sharded review in the checkout would return shard IDs instead of prompts.
+    monkeypatch.chdir(tmp_path)
     result = getattr(runner, builder)(git_diff_text="diff")
     prompt = result["prompts"]["maintainer"]["prompt"]
     assert "design_change" in prompt
