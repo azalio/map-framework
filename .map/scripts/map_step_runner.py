@@ -16523,6 +16523,22 @@ def _review_bundle_state(branch_name: str, code_state: dict | None = None) -> di
                 "review", branch_name, code_state=code_state)}
 
 
+def _installed_runner_version() -> str | None:
+    # Installed scripts have a MAP-MANAGED header; repository copies do not.
+    try:
+        with Path(__file__).open(encoding="utf-8") as script:
+            line = script.readline(4096)
+            if line.startswith("#!"):
+                line = script.readline(4096)
+        if line.startswith("# MAP-MANAGED:"):
+            metadata = json.loads(line.partition(":")[2])
+            if isinstance(metadata, dict) and isinstance(metadata.get("mapify_version"), str):
+                return metadata["mapify_version"]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 @_review_transaction
 def create_review_bundle(branch: str | None = None) -> dict:
     """Write a durable reviewer-facing bundle under .map/<branch>/.
@@ -16646,8 +16662,13 @@ def create_review_bundle(branch: str | None = None) -> dict:
     try:
         import importlib as _importlib
 
-        _schemas_mod = sys.modules.get("mapify_cli.schemas")
-        if _schemas_mod is None:
+        installed = _installed_runner_version()
+        ambient = getattr(_importlib.import_module("mapify_cli"), "__version__", None)
+        if installed and installed != ambient:
+            print(f"Skipping external review schema: runner {installed!r}, "
+                  f"ambient mapify_cli {ambient!r}", file=sys.stderr)
+            _schemas_mod = None
+        else:
             _schemas_mod = _importlib.import_module("mapify_cli.schemas")
         _review_bundle_schema = getattr(_schemas_mod, "REVIEW_BUNDLE_SCHEMA", None)
         _validate_artifact_fn = getattr(_schemas_mod, "validate_artifact", None)

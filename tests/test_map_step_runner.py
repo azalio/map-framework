@@ -10443,6 +10443,52 @@ class TestCreateReviewBundle:
         assert isinstance(stages, dict)
         assert stages["review"]["status"] == "warn"
 
+    def test_create_review_bundle_locks_ledger(self, branch_workspace, monkeypatch):
+        import fcntl
+
+        original = map_step_runner._read_review_ledger
+        checked = []
+
+        def read_locked(directory):
+            with (
+                (directory / ".review-ledger.lock").open("a") as handle,
+                pytest.raises(BlockingIOError),
+            ):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checked.append(directory)
+            return original(directory)
+
+        monkeypatch.setattr(map_step_runner, "_read_review_ledger", read_locked)
+        assert map_step_runner.create_review_bundle()["status"] == "success"
+        assert checked
+
+    def test_create_review_bundle_corrupt_ledger(self, branch_workspace):
+        ledger = Path(".map/test-branch/review-verdict-ledger.json")
+        ledger.write_text("{", encoding="utf-8")
+        result = map_step_runner.create_review_bundle()
+        assert result["status"] == "error"
+        assert "Review transaction failed" in result["message"]
+
+    def test_create_review_bundle_skips_stale_ambient_schema(
+        self, monkeypatch, branch_workspace, tmp_path, capsys
+    ):
+        import mapify_cli
+        from mapify_cli import schemas
+        from mapify_cli.delivery.managed_file_copier import inject_metadata
+
+        report = map_step_runner.build_prior_stage_consumption_report
+        monkeypatch.setattr(map_step_runner, "build_prior_stage_consumption_report",
+                            lambda *a, **kw: dict(report(*a, **kw), valid=True))
+        runner = tmp_path / "installed.py"
+        runner.write_text(inject_metadata("#!/usr/bin/env python3\n", ".py", "5.1.1", "abc"))
+        monkeypatch.setattr(map_step_runner, "__file__", str(runner))
+        monkeypatch.setattr(mapify_cli, "__version__", "3.38.0")
+        monkeypatch.setattr(schemas, "validate_artifact", lambda *a: (False, ["stale"]))
+        result = map_step_runner.create_review_bundle()
+        assert "schema_validation_error" not in result
+        assert result["manifest_status"]["status"] == "ready"
+        assert "3.38.0" in capsys.readouterr().err
+
     def test_create_review_bundle_warns_on_schema_drift(
         self, monkeypatch, branch_workspace
     ):
