@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -290,6 +291,121 @@ def _bin_dir_without(tmp_path: Path, excluded: set[str]) -> str:
     return str(bin_dir)
 
 
+@pytest.mark.skipif(pytest.version_tuple < (9,), reason="native pytest subtests require pytest 9")
+def test_subtest_skip_cannot_be_overwritten_by_parent(tmp_path: Path) -> None:
+    target = tmp_path / "test_nested.py"
+    target.write_text(
+        "import pytest, unittest\n"
+        "def test_nested(subtests):\n"
+        "    with subtests.test(part=1): pytest.skip('partial')\n"
+        "class Nested(unittest.TestCase):\n"
+        "    def test_nested(self):\n"
+        "        with self.subTest(part=1): self.skipTest('partial')\n"
+    )
+    output = tmp_path / "result.json"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "mutation_pytest_probe.py"), str(output),
+         str(tmp_path / "original"), target.name],
+        cwd=tmp_path, check=True, timeout=LOAD_DEADLINE,
+    )
+    run = json.loads(output.read_text())
+    assert {problem[0] for problem in run["problems"]} == {
+        "test_nested.py::test_nested", "test_nested.py::Nested::test_nested"
+    }
+
+
+@pytest.mark.parametrize("skip_at", ["trial", "clean_replay", "mutant_replay"])
+def test_new_skip_invalidates_python_trial_or_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_at: str
+) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "limit.py").write_text("LIMIT = 5\n")
+    (seed / "test_limit.py").write_text(
+        "import os, pytest\n"
+        "from limit import LIMIT\n"
+        "def test_smoke(): assert LIMIT > 0\n"
+        "def test_optional(): pytest.skip('offline')\n"
+        "def test_boundary():\n"
+        "    if LIMIT == 6 and os.environ['SKIP_AT'] == 'trial': pytest.skip('mutated')\n"
+        "    assert LIMIT == 5\n"
+        "def test_extra():\n"
+        "    if os.environ['PHASE'] == os.environ['SKIP_AT'] and os.environ['PHASE'] != 'trial':\n"
+        "        pytest.skip('replay')\n"
+    )
+    runtime = precheck_mod.mutation_check
+    trial = runtime.trial
+    phases = iter(["baseline", "trial", "clean_replay", "mutant_replay"])
+    observed = {}
+    monkeypatch.setenv("SKIP_AT", skip_at)
+
+    def record_trial(*args, **kwargs):
+        phase = next(phases)
+        monkeypatch.setenv("PHASE", phase)
+        run = trial(*args, **kwargs)
+        observed[phase] = run
+        return run
+
+    monkeypatch.setattr(runtime, "trial", record_trial)
+    (rows,) = precheck_mod._execute_group_trials(
+        seed=seed, root=tmp_path / "original",
+        group={"runner": "pytest", "package": ".", "tests": ["test_limit.py"]},
+        candidates=[{"path": "limit.py", "line": 1, "before": "LIMIT = 5",
+                     "after": "LIMIT = 6", "effect": "raise limit"}],
+        go_locations=None, py_exe=sys.executable, trial_timeout=LOAD_DEADLINE,
+        deadline=time.monotonic() + LOAD_DEADLINE, next_id_fn=lambda: "m1",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert rows[0]["outcome"] == "inconclusive", rows
+    assert len(observed) == (2 if skip_at == "trial" else 4)
+    baseline = observed["baseline"]["items"]
+    baseline_skips = {node for node, state in baseline.items() if state == "skipped"}
+    for phase, run in observed.items():
+        skips = {n for n, state in run["items"].items() if state == "skipped"}
+        expected = {"test_limit.py::test_optional"}
+        if phase == skip_at:
+            expected.add("test_limit.py::test_boundary" if phase == "trial" else "test_limit.py::test_extra")
+        assert skips == expected
+        detected = phase in ("trial", "mutant_replay") and skip_at != "trial"
+        otherwise = "detected" if detected else "passed"
+        verdict = precheck_mod._review_verdict(run, set(baseline), baseline_skips)
+        assert verdict == ("inconclusive" if phase == skip_at else otherwise)
+        if phase == skip_at:
+            # Negative control: accepting the new skips would falsely survive or confirm.
+            assert precheck_mod._review_verdict(run, set(baseline), skips) == otherwise
+
+
+def test_module_skip_is_not_passing_survivor_evidence(tmp_path: Path) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "limit.py").write_text("LIMIT = 5\n")
+    (seed / "test_limit.py").write_text("from limit import LIMIT\ndef test_positive(): assert LIMIT > 0\n")
+    (seed / "test_db.py").write_text("import pytest\npytest.skip('offline', allow_module_level=True)\n")
+    (rows,) = precheck_mod._execute_group_trials(
+        seed=seed, root=tmp_path / "original",
+        group={"runner": "pytest", "package": ".", "tests": ["test_limit.py", "test_db.py"]},
+        candidates=[{"path": "limit.py", "line": 1, "before": "LIMIT = 5",
+                     "after": "LIMIT = 6", "effect": "raise limit"}],
+        go_locations=None, py_exe=sys.executable, trial_timeout=LOAD_DEADLINE,
+        deadline=time.monotonic() + LOAD_DEADLINE, next_id_fn=lambda: "m1",
+        trunc_stats={"by_time_budget": 0},
+    )
+    assert rows[0]["outcome"] == "survived", rows
+    assert "tests passed: test_limit.py)" in rows[0]["reach_evidence"]
+
+
+def test_review_verdict_requires_stable_skips_and_passing_evidence():
+    verdict = map_review_mutation_precheck._review_verdict
+    run = {"execution": "success", "items": {"a": "passed", "b": "skipped"},
+           "exit_code": 0, "problems": [], "assertions": []}
+    assert verdict(run, {"a", "b"}, {"b"}) == "passed"
+    assert verdict(run, {"a", "b"}, set()) == "inconclusive"
+    assert verdict(run, {"a", "b", "c"}, {"b"}) == "inconclusive"
+    assert verdict(run, {"a", "b"}, {"a"}) == "inconclusive"
+    run["items"] = {"b": "skipped"}
+    assert verdict(run, {"b"}, {"b"}) == "inconclusive"
+
+
 @pytest.mark.skipif(not PYTEST_AVAILABLE, reason="pytest executable unavailable")
 def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -324,6 +440,10 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
                 "        return True\n"
                 "    return False\n"
             ),
+            "tests/test_billing_db.py": (
+                "import pytest\n"
+                "def test_offline(): pytest.skip('offline')\n"
+            ),
             "tests/test_billing.py": (
                 "from billing import check_promo_code, has_free_shipping\n\n"
                 "def test_free_shipping_threshold():\n"
@@ -331,7 +451,13 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
                 "    assert has_free_shipping(49) is False\n\n"
                 "def test_promo_smoke():\n"
                 "    result = check_promo_code('NONE')\n"
-                "    assert result is not None\n"
+                "    assert result is not None\n\n"
+                "import pytest, unittest\n"
+                "@pytest.mark.skipif(True, reason='optional')\n"
+                "def test_optional(): pass\n"
+                "class Extra(unittest.TestCase):\n"
+                "    @unittest.skipUnless(False, 'optional')\n"
+                "    def test_db(self): pass\n"
             ),
         },
     )
@@ -401,6 +527,8 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
         assert "->" in item["replacement"]
         assert f"mutation_survived:billing.py:{item['line']}" in item["reach_evidence"]
         assert item["replacement"] in item["reach_evidence"]
+        assert "tests/test_billing.py" in item["reach_evidence"]
+        assert "test_billing_db.py" not in item["reach_evidence"]
 
     # Bundle schema stays valid and markdown surfaces mutation summary.
     bundle = runner.create_review_bundle(branch="feature")
@@ -417,6 +545,8 @@ def test_python_standard_review_precheck_detects_and_surfaces_survivor_end_to_en
     assert "mutation_report" in monitor_prompt
     assert promo_surv[0]["replacement"] in monitor_prompt
     assert promo_surv[0]["reach_evidence"] in monitor_prompt
+    assert "tests/test_billing_db.py::test_offline" in monitor_prompt
+    assert "tests/test_billing.py::Extra::test_db" in monitor_prompt
 
     mon_delivery = _deliver_role_resources(
         "monitor", built["prompts"]["monitor"], admitted["round_id"], "feature", delivery="file"
