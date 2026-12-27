@@ -11154,7 +11154,11 @@ def _review_finding_file_digests(
                     baseline_map[rel_bytes.decode("utf-8")] = f"{mode}:{obj_type}:{oid}"
             for name in missing:
                 path = Path(name)
-                current = f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" if path.exists() else "absent"
+                if path.exists():
+                    mode = path.stat().st_mode & 0o777
+                    current = f"mode:{mode:04o}:sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+                else:
+                    current = "absent"
                 entry = {"current": current, "baseline": baseline_map.get(name, "absent")}
                 local[name] = entry
                 if cache is not None:
@@ -18445,8 +18449,16 @@ def _review_lazy_finding_resource(
     finding_id = resource_id.removeprefix("finding:")
     registry = _review_admitted_findings(directory, row, _read_review_ledger(directory))
     source = next((item for item in registry if isinstance(item, dict) and item.get("id") == finding_id), None)
-    if (not finding_id or source is None or source.get("status") not in {"active", "downgraded"}
-            or (manifest.get("context_access") == "diff_only" and source.get("originating_reviewer") != reviewer)):
+    if (not finding_id or source is None or not (
+        source.get("status") in {"active", "downgraded"}
+        or (
+            source.get("status") == "tombstoned"
+            and source.get("source_agent") != "operator"
+            and bool(source.get("resolved_by"))
+            and isinstance(source.get("validation"), dict)
+            and source["validation"].get("verdict") == "refuted"
+        )
+    ) or (manifest.get("context_access") == "diff_only" and source.get("originating_reviewer") != reviewer)):
         raise _ReviewResourceDenied("Resource is not permitted for this reviewer")
     frozen = _review_lazy_entry(row, resource_id)
     if isinstance(frozen, dict):

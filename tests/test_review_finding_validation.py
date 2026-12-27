@@ -1499,3 +1499,104 @@ def test_non_resolved_tombstoned_finding_is_not_recarried_on_snapshot_change(evi
     carried = runner._review_carried_findings(ledger, target={"base": "main", "files": []}, policy_hash="p")
     assert carried == []
 
+
+def test_mode_change_invalidates_tombstoned_closure_and_recarries(evidence_review):
+    runner = cast(Any, map_step_runner)
+    subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+    script = Path("script.sh")
+    script.write_text("#!/bin/sh\necho ok\n")
+    script.chmod(0o644)
+    _git_commit_all("add non-executable script on baseline")
+    subprocess.run(["git", "checkout", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", "main"], check=True, capture_output=True)
+    script.chmod(0o755)
+
+    current = {"file_path": "script.sh", "revision": "current", "quote": "echo ok"}
+    baseline = {"file_path": "script.sh", "revision": "baseline", "quote": "echo ok"}
+    issue = {
+        "severity": "HIGH",
+        "category": "correctness",
+        "description": "script missing exec bit",
+        "reach_evidence": "runner invokes script.sh",
+        "was_present_before_pr": False,
+        "bug_class": "missing_exec_mode",
+        "cause": "script not executable",
+        "failure_scenario": "exec script.sh fails with PermissionError",
+        "evidence_refs": [current],
+        "reachability": {"status": "reachable", "reason": "invoked directly", "evidence_refs": [current]},
+        "baseline_attribution": {"status": "introduced", "reason": "mode checked", "evidence_refs": [current, baseline]},
+    }
+    _round(runner, "round-1", [issue])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    res = {
+        **issue,
+        "finding_id": fid,
+        "evidence": "execute bit set to 0755",
+        "reachability": {**issue["reachability"], "status": "unreachable"},
+        "sibling_search": {
+            "searched_scope": ["script.sh"],
+            "method": "inspect mode of script.sh",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": "script.sh", "disposition": "fixed", "evidence_refs": [current]}],
+        },
+    }
+    _round(runner, "round-2", [], [res])
+    r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r2["status"] == "tombstoned"
+    assert r2["validation"]["file_digests"]["script.sh"]["current"].startswith("mode:0755:sha256:")
+
+    # Remove execute permission without changing content; must invalidate and re-carry.
+    script.chmod(0o644)
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert fid in [row["id"] for row in scope3["unresolved_findings"]]
+
+
+def test_lazy_finding_resource_allows_admitted_stale_tombstone(evidence_review):
+    runner = cast(Any, map_step_runner)
+    doc_issue, d_cur = _doc_and_divide_setup(evidence_review)
+    _round(runner, "round-1", [doc_issue])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    _round(runner, "round-2", [], [_doc_resolution(fid, doc_issue, d_cur)])
+
+    Path("DESIGN.md").write_text("# Design\nUpdated claim.\nNew edit.\n")
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    branch_dir = evidence_review.parent
+    round_row = json.loads(evidence_review.read_text())["convergence"]["rounds"][-1]
+
+    meta, created = runner._review_lazy_finding_resource(
+        branch_dir, round_row, {"context_access": "full"}, "monitor", f"finding:{fid}",
+    )
+    assert created is True
+    served = json.loads(runner._review_context_read(branch_dir, meta))
+    assert served["id"] == fid
+    assert served["status"] == "tombstoned"
+    assert served["validation"]["verdict"] == "refuted"
+
+    # Preserve diff_only reviewer access restriction.
+    with pytest.raises(runner._ReviewResourceDenied):
+        runner._review_lazy_finding_resource(
+            branch_dir, round_row, {"context_access": "diff_only"}, "other_reviewer", f"finding:{fid}",
+        )
+    # A diff_only originating_reviewer can read its own admitted stale tombstone.
+    diff_only_dir = branch_dir
+    diff_only_row = dict(round_row)
+    authored = {**served, "originating_reviewer": "blind"}
+    diff_only_row["carried_snapshot"] = runner._review_context_store(
+        diff_only_dir, json.dumps({"findings": [authored]}),
+    )
+    diff_only_row.pop("context_lazy", None)
+    with pytest.raises(runner._ReviewResourceDenied):
+        runner._review_lazy_finding_resource(
+            diff_only_dir, diff_only_row, {"context_access": "diff_only"}, "other_reviewer", f"finding:{fid}",
+        )
+    allowed_meta, allowed_created = runner._review_lazy_finding_resource(
+        diff_only_dir, diff_only_row, {"context_access": "diff_only"}, "blind", f"finding:{fid}",
+    )
+    assert allowed_created is True
+    assert json.loads(runner._review_context_read(diff_only_dir, allowed_meta))["id"] == fid
+
+
