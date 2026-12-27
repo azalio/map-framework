@@ -1076,3 +1076,527 @@ def test_rejected_re_report_cannot_promote_unadmitted_path(evidence_review):
     assert after_r4["validation"]["verdict"] == "refuted", after_r4["validation"]
     assert after_r4["status"] == "tombstoned"
     assert ledger4["findings_verdict"] == "PROCEED", ledger4["not_verified"]
+
+
+def _doc_and_divide_setup(evidence_review):
+    """Add DESIGN.md (modified on branch) alongside modified divide.py."""
+    subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+    Path("DESIGN.md").write_text("# Design\nOriginal spec.\n")
+    subprocess.run(["git", "add", "DESIGN.md"], check=True)
+    subprocess.run(["git", "commit", "-m", "add design doc"], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", "main"], check=True, capture_output=True)
+    Path("DESIGN.md").write_text("# Design\nUpdated claim.\n")
+    Path("divide.py").write_text("def divide(value):\n    return 10 / value\n")
+
+    d_cur = {"file_path": "DESIGN.md", "revision": "current", "quote": "Updated claim."}
+    d_base = {"file_path": "DESIGN.md", "revision": "baseline", "quote": "Original spec."}
+    doc_issue = {
+        "severity": "HIGH",
+        "category": "correctness",
+        "description": "Design mismatch",
+        "reach_evidence": "spec reader",
+        "was_present_before_pr": False,
+        "bug_class": "doc_mismatch",
+        "cause": "outdated wording",
+        "failure_scenario": "reader misled",
+        "evidence_refs": [d_cur],
+        "reachability": {"status": "reachable", "reason": "public doc", "evidence_refs": [d_cur]},
+        "baseline_attribution": {"status": "introduced", "reason": "changed wording", "evidence_refs": [d_cur, d_base]},
+    }
+    return doc_issue, d_cur
+
+
+def _doc_resolution(finding_id, doc_issue, d_cur, *, extra_reach_refs=None, extra_scope=None):
+    reach_refs = list(doc_issue["reachability"]["evidence_refs"])
+    if extra_reach_refs:
+        reach_refs.extend(extra_reach_refs)
+    scope = ["DESIGN.md"]
+    if extra_scope:
+        scope.extend(extra_scope)
+    return {
+        **doc_issue,
+        "finding_id": finding_id,
+        "evidence": "verified doc claim is unreachable",
+        "reachability": {**doc_issue["reachability"], "status": "unreachable", "evidence_refs": reach_refs},
+        "sibling_search": {
+            "searched_scope": scope,
+            "method": "read doc and references",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": "DESIGN.md", "disposition": "not_affected", "evidence_refs": [d_cur]}],
+        },
+    }
+
+
+def _divide_fix_resolution(finding_id):
+    p_fix = {"file_path": "divide.py", "revision": "current", "quote": "if value == 0:\n        return 0"}
+    p_base = {"file_path": "divide.py", "revision": "baseline", "quote": "if value == 0:\n        return 0"}
+    return {
+        **_issue(),
+        "finding_id": finding_id,
+        "evidence": "guard restored",
+        "evidence_refs": [p_fix],
+        "reachability": {"status": "unreachable", "reason": "guard restored", "evidence_refs": [p_fix]},
+        "baseline_attribution": {"status": "introduced", "reason": "fixed", "evidence_refs": [p_fix, p_base]},
+        "sibling_search": {
+            "searched_scope": ["divide.py"],
+            "method": "read divide",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": "divide.py", "disposition": "fixed", "evidence_refs": [p_fix]}],
+        },
+    }
+
+
+def test_untouched_tombstoned_finding_survives_round_3_proceed(evidence_review):
+    runner = cast(Any, map_step_runner)
+    doc_issue, d_cur = _doc_and_divide_setup(evidence_review)
+    _round(runner, "round-1", [doc_issue, _issue()])
+    ledger1 = json.loads(evidence_review.read_text())
+    by_class = {row["bug_class"]: row["id"] for row in ledger1["findings_registry"]}
+
+    _round(runner, "round-2", [], [_doc_resolution(by_class["doc_mismatch"], doc_issue, d_cur)])
+    ledger2 = json.loads(evidence_review.read_text())
+    r2_doc = next(row for row in ledger2["findings_registry"] if row["id"] == by_class["doc_mismatch"])
+    assert r2_doc["status"] == "tombstoned"
+    assert r2_doc["validation"]["verdict"] == "refuted"
+    assert "DESIGN.md" in r2_doc["validation"]["file_digests"]
+
+    # Round 3 fixes only divide.py; DESIGN.md stays untouched.
+    Path("divide.py").write_text("def divide(value):\n    if value == 0:\n        return 0\n    return 10 / value\n")
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    carried_ids = [row["id"] for row in scope3["unresolved_findings"]]
+    assert by_class["doc_mismatch"] not in carried_ids
+    assert by_class["zero_division"] in carried_ids
+    prompt3 = runner._review_resolution_request("", scope3, "monitor")
+    assert by_class["doc_mismatch"] not in prompt3
+    assert by_class["zero_division"] in prompt3
+
+    assert runner.create_review_bundle()["status"] == "success"
+    payload3 = {
+        "issues": [],
+        "resolved_findings": [_divide_fix_resolution(by_class["zero_division"])],
+        "receipt": {"covered_files": adm3["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []},
+    }
+    runner.capture_review_output("monitor", json.dumps(with_paraphrase(payload3)), "round-3")
+    runner.write_review_verdict_ledger(current_run=True)
+
+    ledger3 = json.loads(evidence_review.read_text())
+    r3_doc = next(row for row in ledger3["findings_registry"] if row["id"] == by_class["doc_mismatch"])
+    assert r3_doc["status"] == "tombstoned"
+    assert r3_doc["validation"]["verdict"] == "refuted"
+    assert ledger3["findings_verdict"] == "PROCEED", ledger3["not_verified"]
+
+
+@pytest.mark.parametrize("trigger", ["primary_file", "secondary_ref"])
+def test_touched_tombstoned_finding_is_invalidated_and_recarried(evidence_review, trigger):
+    runner = cast(Any, map_step_runner)
+    doc_issue, d_cur = _doc_and_divide_setup(evidence_review)
+    extra_reach_refs = None
+    extra_scope = None
+    if trigger == "secondary_ref":
+        Path("caller.py").write_text("def call_site():\n    return 'safe'\n")
+        extra_reach_refs = [{"file_path": "caller.py", "revision": "current", "quote": "return 'safe'"}]
+        extra_scope = ["caller.py"]
+
+    _round(runner, "round-1", [doc_issue])
+    finding_id = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    _round(
+        runner,
+        "round-2",
+        [],
+        [_doc_resolution(finding_id, doc_issue, d_cur, extra_reach_refs=extra_reach_refs, extra_scope=extra_scope)],
+    )
+    r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r2["status"] == "tombstoned"
+    assert r2["validation"]["verdict"] == "refuted"
+
+    if trigger == "primary_file":
+        Path("DESIGN.md").write_text("# Design\nUpdated claim.\nRevised note.\n")
+    else:
+        Path("caller.py").write_text("def call_site():\n    return 'changed'\n")
+
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert finding_id in [row["id"] for row in scope3["unresolved_findings"]]
+    assert finding_id in runner._review_resolution_request("", scope3, "monitor")
+
+    # Omitting the invalidated finding fails closed.
+    assert runner.create_review_bundle()["status"] == "success"
+    payload3 = {
+        "issues": [],
+        "resolved_findings": [],
+        "receipt": {"covered_files": adm3["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []},
+    }
+    runner.capture_review_output("monitor", json.dumps(with_paraphrase(payload3)), "round-3")
+    runner.write_review_verdict_ledger(current_run=True)
+    r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r3["validation"]["verdict"] == "insufficient_evidence"
+    assert r3["status"] == "downgraded"
+    assert r3["severity"] == "needs_investigation"
+
+    # Re-confirming in Round 4 closes it with fresh file_digests.
+    if trigger == "secondary_ref":
+        extra_reach_refs = [{"file_path": "caller.py", "revision": "current", "quote": "return 'changed'"}]
+    _round(
+        runner,
+        "round-4",
+        [],
+        [_doc_resolution(finding_id, doc_issue, d_cur, extra_reach_refs=extra_reach_refs, extra_scope=extra_scope)],
+    )
+    ledger4 = json.loads(evidence_review.read_text())
+    r4 = ledger4["findings_registry"][0]
+    assert r4["status"] == "tombstoned"
+    assert r4["validation"]["verdict"] == "refuted"
+    assert "file_digests" in r4["validation"]
+    assert ledger4["findings_verdict"] == "PROCEED", ledger4["not_verified"]
+
+
+def test_legacy_tombstoned_finding_without_file_digests_is_recarried_and_fails_closed(evidence_review):
+    runner = cast(Any, map_step_runner)
+    doc_issue, d_cur = _doc_and_divide_setup(evidence_review)
+    _round(runner, "round-1", [doc_issue])
+    finding_id = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    _round(runner, "round-2", [], [_doc_resolution(finding_id, doc_issue, d_cur)])
+
+    ledger2 = json.loads(evidence_review.read_text())
+    ledger2["findings_registry"][0]["validation"].pop("file_digests", None)
+    evidence_review.write_text(json.dumps(ledger2))
+
+    # Modify an unrelated file so snapshot changes while DESIGN.md stays untouched.
+    Path("divide.py").write_text("def divide(value):\n    if value == 0:\n        return 0\n    return 10 / value\n")
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert finding_id in [row["id"] for row in scope3["unresolved_findings"]]
+
+    assert runner.create_review_bundle()["status"] == "success"
+    payload3 = {
+        "issues": [],
+        "resolved_findings": [],
+        "receipt": {"covered_files": adm3["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []},
+    }
+    runner.capture_review_output("monitor", json.dumps(with_paraphrase(payload3)), "round-3")
+    runner.write_review_verdict_ledger(current_run=True)
+    r3 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r3["validation"]["verdict"] == "insufficient_evidence"
+    assert r3["status"] == "downgraded"
+    assert r3["severity"] == "needs_investigation"
+
+
+def test_adversarial_quorum_tombstoned_preserves_until_quorum_file_changes(evidence_review):
+    runner = cast(Any, map_step_runner)
+    Path("helper.py").write_text("def guard(v):\n    return v != 0\n")
+    Path("other.py").write_text("VALUE = 1\n")
+    current = {"file_path": "divide.py", "revision": "current", "quote": "return 10 / value"}
+    baseline = {"file_path": "divide.py", "revision": "baseline", "quote": "if value == 0:\n        return 0"}
+    helper_ref = {"file_path": "helper.py", "revision": "current", "quote": "return v != 0"}
+    finding = {
+        "severity": "IMPORTANT",
+        "category": "correctness",
+        "file_path": "divide.py",
+        "failure_mode": "divide by zero",
+        "bug_class": "zero_division",
+        "cause": "removed zero guard",
+        "failure_scenario": "call divide(0)",
+        "evidence_refs": [current],
+        "reachability": {"status": "reachable", "reason": "no guard", "evidence_refs": [current]},
+        "baseline_attribution": {"status": "introduced", "reason": "guard removed", "evidence_refs": [current, baseline]},
+    }
+
+    reviewers = ["blind", "acceptance", "user_experience", "maintainer"]
+
+    def run_adv(round_id, blind_payload, acc_payload):
+        adm = runner.begin_review_run(
+            review_mode="adversarial", arguments="--adversarial --quick",
+            scheduled_reviewers=reviewers, round_id=round_id, provider="claude",
+        )
+        assert adm["status"] == "success", adm
+        assert runner.create_review_bundle()["status"] == "success"
+        receipt = {"covered_files": adm["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []}
+        first = json.dumps(with_paraphrase({**blind_payload, "receipt": receipt}))
+        second = json.dumps(with_paraphrase({**acc_payload, "receipt": receipt}))
+        role_envelopes = {}
+        for role in ("user_experience", "maintainer"):
+            env = json.dumps(with_paraphrase({"all_clear": True, "findings": [], "receipt": receipt}))
+            role_envelopes[role] = env
+            assert runner.capture_review_output(role, env, round_id)["status"] == "success"
+        assert runner.capture_review_output("blind", first, round_id)["status"] == "success"
+        assert runner.capture_review_output("acceptance", second, round_id)["status"] == "success"
+        report = runner.aggregate_adversarial_findings(
+            blind_json=first, acceptance_json=second, role_json=role_envelopes,
+        )
+        assert runner.capture_review_output("adversarial", json.dumps(report), round_id)["status"] == "success"
+        return runner.write_review_verdict_ledger(current_run=True, round_id=round_id)
+
+    run_adv("r1", {"all_clear": False, "findings": [finding]}, {"all_clear": False, "findings": [finding]})
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+
+    base_res = {
+        "finding_id": fid,
+        "bug_class": "zero_division",
+        "cause": "removed zero guard",
+        "evidence": "checked guard",
+        "evidence_refs": [current],
+        "reachability": {"status": "unreachable", "reason": "guarded upstream", "evidence_refs": [current]},
+        "baseline_attribution": {"status": "introduced", "reason": "base compared", "evidence_refs": [current, baseline]},
+        "sibling_search": {
+            "searched_scope": ["divide.py"],
+            "method": "inspect divide",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": "divide.py", "disposition": "fixed", "evidence_refs": [current]}],
+        },
+    }
+    acc_res = {
+        **base_res,
+        "sibling_search": {
+            "searched_scope": ["divide.py", "helper.py"],
+            "method": "inspect divide and helper",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [
+                {"file_path": "divide.py", "disposition": "fixed", "evidence_refs": [current]},
+                {"file_path": "helper.py", "disposition": "not_affected", "evidence_refs": [helper_ref]},
+            ],
+        },
+    }
+    run_adv("r2", {"all_clear": True, "findings": [], "resolved_findings": [base_res]},
+            {"all_clear": True, "findings": [], "resolved_findings": [acc_res]})
+    r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r2["status"] == "tombstoned"
+    assert r2["validation"]["verdict"] == "refuted"
+    assert {"divide.py", "helper.py"} <= set(r2["validation"]["file_digests"])
+
+    # Unrelated change preserves quorum tombstoned finding.
+    Path("other.py").write_text("VALUE = 2\n")
+    adm3 = runner.begin_review_run(
+        review_mode="adversarial", arguments="--adversarial --quick",
+        scheduled_reviewers=reviewers, round_id="r3", provider="claude",
+    )
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert fid not in [row["id"] for row in scope3["unresolved_findings"]]
+    run_adv("r3", {"all_clear": True, "findings": []}, {"all_clear": True, "findings": []})
+    ledger3 = json.loads(evidence_review.read_text())
+    assert ledger3["findings_registry"][0]["status"] == "tombstoned"
+    assert ledger3["findings_verdict"] == "PROCEED", ledger3["not_verified"]
+
+    # Editing helper.py cited by acceptance invalidates quorum closure and re-carries to both reviewers.
+    Path("helper.py").write_text("def guard(v):\n    return True\n")
+    adm4 = runner.begin_review_run(
+        review_mode="adversarial", arguments="--adversarial --quick",
+        scheduled_reviewers=reviewers, round_id="r4", provider="claude",
+    )
+    assert adm4["status"] == "success", adm4
+    scope4 = runner._scoped_review_diff("change", None)[1]
+    assert fid in [row["id"] for row in scope4["unresolved_findings"]]
+    assert fid in runner._review_resolution_request("", scope4, "blind")
+    assert fid in runner._review_resolution_request("", scope4, "acceptance")
+
+
+def test_policy_change_invalidates_tombstoned_closure_and_recarries(evidence_review):
+    runner = cast(Any, map_step_runner)
+    _round(runner, "round-1", [_issue()])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    _round(runner, "round-2", [], [_resolution(fid)])
+    assert json.loads(evidence_review.read_text())["findings_registry"][0]["status"] == "tombstoned"
+
+    adm3 = runner.begin_review_run(
+        scheduled_reviewers=["monitor"],
+        round_id="round-3",
+        provider="claude",
+        required_checks=["pytest"],
+    )
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert fid in [row["id"] for row in scope3["unresolved_findings"]]
+
+
+def test_deleted_file_tombstoned_closure_preserves_until_recreated(evidence_review):
+    runner = cast(Any, map_step_runner)
+    deleted_path = "pkg/obsolete.py"
+    Path("pkg").mkdir()
+    Path(deleted_path).write_text("def divide(value):\n    return 10 / value\n")
+    _git_commit_all("add obsolete file")
+
+    _round(runner, "round-1", [_new_branch_file_issue(deleted_path)])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    subprocess.run(["git", "rm", deleted_path], check=True, capture_output=True)
+    Path("pkg").mkdir(exist_ok=True)
+    absent_cur = {"file_path": deleted_path, "revision": "current", "absent": True}
+    absent_base = {"file_path": deleted_path, "revision": "baseline", "absent": True}
+    resolution = {
+        **_new_branch_file_issue(deleted_path),
+        "finding_id": fid,
+        "evidence": "deleted newly added file",
+        "evidence_refs": [absent_cur],
+        "reachability": {"status": "unreachable", "reason": "file removed", "evidence_refs": [absent_cur]},
+        "baseline_attribution": {"status": "introduced", "reason": "absent in base and now", "evidence_refs": [absent_cur, absent_base]},
+        "sibling_search": {
+            "searched_scope": [deleted_path],
+            "method": "verify deletion",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": deleted_path, "symbol": "divide", "disposition": "fixed", "evidence_refs": [absent_cur]}],
+        },
+    }
+    _round(runner, "round-2", [], [resolution])
+    r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r2["status"] == "tombstoned"
+    assert r2["validation"]["file_digests"][deleted_path]["current"] == "absent"
+
+    # Editing an unrelated file while deleted_path stays absent preserves closure.
+    Path("divide.py").write_text("def divide(value):\n    if value == 0:\n        return 0\n    return 10 / value\n")
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    assert fid not in [row["id"] for row in runner._scoped_review_diff("change", None)[1]["unresolved_findings"]]
+    assert runner.create_review_bundle()["status"] == "success"
+    payload3 = {
+        "issues": [],
+        "resolved_findings": [],
+        "receipt": {"covered_files": adm3["required_files"], "skipped_files": [], "denied_access": [], "check_evidence": []},
+    }
+    runner.capture_review_output("monitor", json.dumps(with_paraphrase(payload3)), "round-3")
+    runner.write_review_verdict_ledger(current_run=True)
+    ledger3 = json.loads(evidence_review.read_text())
+    assert ledger3["findings_registry"][0]["status"] == "tombstoned"
+    assert ledger3["findings_verdict"] == "PROCEED", ledger3["not_verified"]
+
+    # Recreating deleted_path invalidates the closure and re-carries it.
+    Path("pkg").mkdir(exist_ok=True)
+    Path(deleted_path).write_text("def divide(value):\n    return 10 / value\n")
+    adm4 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-4", provider="claude")
+    assert adm4["status"] == "success", adm4
+    assert fid in [row["id"] for row in runner._scoped_review_diff("change", None)[1]["unresolved_findings"]]
+
+
+def test_non_resolved_tombstoned_finding_is_not_recarried_on_snapshot_change(evidence_review):
+    runner = cast(Any, map_step_runner)
+    ledger = {
+        "findings_registry": [
+            {
+                "id": "RVF-001",
+                "source_agent": "role",
+                "status": "tombstoned",
+                "transition_reason": "contract_incomplete",
+                "affected_files": ["divide.py"],
+            },
+            {
+                "id": "RVF-002",
+                "source_agent": "monitor",
+                "status": "tombstoned",
+                "transition_reason": "new_evidence",
+                "validation": {"verdict": "refuted", "snapshot": "old", "policy_hash": "p"},
+                "affected_files": ["divide.py"],
+            },
+        ]
+    }
+    carried = runner._review_carried_findings(ledger, target={"base": "main", "files": []}, policy_hash="p")
+    assert carried == []
+
+
+def test_mode_change_invalidates_tombstoned_closure_and_recarries(evidence_review):
+    runner = cast(Any, map_step_runner)
+    subprocess.run(["git", "checkout", "main"], check=True, capture_output=True)
+    script = Path("script.sh")
+    script.write_text("#!/bin/sh\necho ok\n")
+    script.chmod(0o644)
+    _git_commit_all("add non-executable script on baseline")
+    subprocess.run(["git", "checkout", "change"], check=True, capture_output=True)
+    subprocess.run(["git", "merge", "--no-edit", "main"], check=True, capture_output=True)
+    script.chmod(0o755)
+
+    current = {"file_path": "script.sh", "revision": "current", "quote": "echo ok"}
+    baseline = {"file_path": "script.sh", "revision": "baseline", "quote": "echo ok"}
+    issue = {
+        "severity": "HIGH",
+        "category": "correctness",
+        "description": "script missing exec bit",
+        "reach_evidence": "runner invokes script.sh",
+        "was_present_before_pr": False,
+        "bug_class": "missing_exec_mode",
+        "cause": "script not executable",
+        "failure_scenario": "exec script.sh fails with PermissionError",
+        "evidence_refs": [current],
+        "reachability": {"status": "reachable", "reason": "invoked directly", "evidence_refs": [current]},
+        "baseline_attribution": {"status": "introduced", "reason": "mode checked", "evidence_refs": [current, baseline]},
+    }
+    _round(runner, "round-1", [issue])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    res = {
+        **issue,
+        "finding_id": fid,
+        "evidence": "execute bit set to 0755",
+        "reachability": {**issue["reachability"], "status": "unreachable"},
+        "sibling_search": {
+            "searched_scope": ["script.sh"],
+            "method": "inspect mode of script.sh",
+            "uncertainty": "",
+            "scope_expansion": [],
+            "occurrences": [{"file_path": "script.sh", "disposition": "fixed", "evidence_refs": [current]}],
+        },
+    }
+    _round(runner, "round-2", [], [res])
+    r2 = json.loads(evidence_review.read_text())["findings_registry"][0]
+    assert r2["status"] == "tombstoned"
+    assert r2["validation"]["file_digests"]["script.sh"]["current"].startswith("mode:0755:sha256:")
+
+    # Remove execute permission without changing content; must invalidate and re-carry.
+    script.chmod(0o644)
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    scope3 = runner._scoped_review_diff("change", None)[1]
+    assert fid in [row["id"] for row in scope3["unresolved_findings"]]
+
+
+def test_lazy_finding_resource_allows_admitted_stale_tombstone(evidence_review):
+    runner = cast(Any, map_step_runner)
+    doc_issue, d_cur = _doc_and_divide_setup(evidence_review)
+    _round(runner, "round-1", [doc_issue])
+    fid = json.loads(evidence_review.read_text())["findings_registry"][0]["id"]
+    _round(runner, "round-2", [], [_doc_resolution(fid, doc_issue, d_cur)])
+
+    Path("DESIGN.md").write_text("# Design\nUpdated claim.\nNew edit.\n")
+    adm3 = runner.begin_review_run(scheduled_reviewers=["monitor"], round_id="round-3", provider="claude")
+    assert adm3["status"] == "success", adm3
+    branch_dir = evidence_review.parent
+    round_row = json.loads(evidence_review.read_text())["convergence"]["rounds"][-1]
+
+    meta, created = runner._review_lazy_finding_resource(
+        branch_dir, round_row, {"context_access": "full"}, "monitor", f"finding:{fid}",
+    )
+    assert created is True
+    served = json.loads(runner._review_context_read(branch_dir, meta))
+    assert served["id"] == fid
+    assert served["status"] == "tombstoned"
+    assert served["validation"]["verdict"] == "refuted"
+
+    # Preserve diff_only reviewer access restriction.
+    with pytest.raises(runner._ReviewResourceDenied):
+        runner._review_lazy_finding_resource(
+            branch_dir, round_row, {"context_access": "diff_only"}, "other_reviewer", f"finding:{fid}",
+        )
+    # A diff_only originating_reviewer can read its own admitted stale tombstone.
+    diff_only_dir = branch_dir
+    diff_only_row = dict(round_row)
+    authored = {**served, "originating_reviewer": "blind"}
+    diff_only_row["carried_snapshot"] = runner._review_context_store(
+        diff_only_dir, json.dumps({"findings": [authored]}),
+    )
+    diff_only_row.pop("context_lazy", None)
+    with pytest.raises(runner._ReviewResourceDenied):
+        runner._review_lazy_finding_resource(
+            diff_only_dir, diff_only_row, {"context_access": "diff_only"}, "other_reviewer", f"finding:{fid}",
+        )
+    allowed_meta, allowed_created = runner._review_lazy_finding_resource(
+        diff_only_dir, diff_only_row, {"context_access": "diff_only"}, "blind", f"finding:{fid}",
+    )
+    assert allowed_created is True
+    assert json.loads(runner._review_context_read(diff_only_dir, allowed_meta))["id"] == fid
+
+
