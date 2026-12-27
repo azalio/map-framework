@@ -11045,17 +11045,195 @@ def _review_lightweight_attribution(target: dict[str, Any], required_paths: list
     return {"base": base_ref, "files": entries}
 
 
-def _review_carried_findings(ledger: dict[str, Any]) -> list[dict[str, Any]]:
+def _review_finding_evidence_paths(finding: dict[str, Any]) -> list[str]:
+    """Collect every repo-relative path that anchors a finding's validation."""
+    paths: set[str] = set()
+    affected = finding.get("affected_files")
+    if isinstance(affected, list):
+        paths.update(name for name in affected if isinstance(name, str) and name)
+    for refs in (
+        finding.get("evidence_refs"),
+        finding.get("reachability", {}).get("evidence_refs") if isinstance(finding.get("reachability"), dict) else None,
+        finding.get("baseline_attribution", {}).get("evidence_refs")
+        if isinstance(finding.get("baseline_attribution"), dict) else None,
+    ):
+        if isinstance(refs, list):
+            for ref in refs:
+                if isinstance(ref, dict) and isinstance(ref.get("file_path"), str) and ref["file_path"]:
+                    paths.add(ref["file_path"])
+    search = finding.get("sibling_search")
+    if isinstance(search, dict):
+        scope = search.get("searched_scope")
+        if isinstance(scope, list):
+            paths.update(name for name in scope if isinstance(name, str) and name)
+        occurrences = search.get("occurrences")
+        if isinstance(occurrences, list):
+            for item in occurrences:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("file_path"), str) and item["file_path"]:
+                    paths.add(item["file_path"])
+                occ_refs = item.get("evidence_refs")
+                if isinstance(occ_refs, list):
+                    for ref in occ_refs:
+                        if isinstance(ref, dict) and isinstance(ref.get("file_path"), str) and ref["file_path"]:
+                            paths.add(ref["file_path"])
+    known = finding.get("known_sibling_occurrences")
+    if isinstance(known, list):
+        for item in known:
+            if isinstance(item, dict) and isinstance(item.get("file_path"), str) and item["file_path"]:
+                paths.add(item["file_path"])
+    return sorted(paths)
+
+
+def _review_finding_file_digests(
+    paths: Iterable[str],
+    target: dict[str, Any],
+    *,
+    cache: dict[str, dict[str, str] | None] | None = None,
+) -> dict[str, dict[str, str]] | None:
+    """Snapshot current and baseline state for each path; return None on any gap."""
+    ordered = sorted({name for name in paths if isinstance(name, str) and name})
+    if not ordered:
+        return None
+    base = target.get("base")
+    if not isinstance(base, str) or not base.strip():
+        return None
+    missing = [name for name in ordered if cache is None or f"{base}\0{name}" not in cache]
+    local: dict[str, dict[str, str] | None] = {}
+    if missing:
+        try:
+            cwd = Path.cwd().resolve()
+            for name in missing:
+                path = Path(name)
+                if (path.is_absolute() or ".." in path.parts or path.is_symlink()
+                        or not path.resolve().is_relative_to(cwd)
+                        or (path.exists() and not path.is_file())):
+                    if cache is not None:
+                        cache[f"{base}\0{name}"] = None
+                    return None
+            baseline_map: dict[str, str] = {}
+            for offset in range(0, len(missing), 200):
+                chunk = missing[offset:offset + 200]
+                raw = _review_git_bytes("ls-tree", "-z", base, "--", *chunk)
+                for record in raw.split(b"\x00"):
+                    if not record:
+                        continue
+                    header, _, rel_bytes = record.partition(b"\t")
+                    if not rel_bytes:
+                        return None
+                    parts = header.decode("utf-8").split(" ")
+                    if len(parts) != 3:
+                        return None
+                    mode, obj_type, oid = parts
+                    baseline_map[rel_bytes.decode("utf-8")] = f"{mode}:{obj_type}:{oid}"
+            for name in missing:
+                path = Path(name)
+                current = f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" if path.exists() else "absent"
+                entry = {"current": current, "baseline": baseline_map.get(name, "absent")}
+                local[name] = entry
+                if cache is not None:
+                    cache[f"{base}\0{name}"] = entry
+        except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+            return None
+    result: dict[str, dict[str, str]] = {}
+    for name in ordered:
+        entry = cache.get(f"{base}\0{name}") if cache is not None else local.get(name)
+        if entry is None:
+            return None
+        result[name] = dict(entry)
+    return result
+
+
+def _review_tombstoned_closure_current(
+    finding: dict[str, Any],
+    target: dict[str, Any],
+    policy_hash: str,
+    *,
+    snapshot: str | None = None,
+    cache: dict[str, dict[str, str] | None] | None = None,
+) -> bool:
+    """True when a resolved tombstoned finding still matches target files and policy."""
+    validation = finding.get("validation")
+    if (finding.get("status") != "tombstoned" or not finding.get("resolved_by")
+            or not isinstance(validation, dict)
+            or validation.get("verdict") != "refuted"
+            or validation.get("policy_hash") != policy_hash):
+        return False
+    target_snapshot = (snapshot if snapshot is not None
+                       else hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest())
+    if validation.get("snapshot") == target_snapshot:
+        return True
+    stored = validation.get("file_digests")
+    if not isinstance(stored, dict) or not stored:
+        return False
+    for name, value in stored.items():
+        if (not isinstance(name, str) or not name
+                or not isinstance(value, dict)
+                or set(value.keys()) != {"current", "baseline"}
+                or not all(isinstance(part, str) and part for part in value.values())):
+            return False
+    live = _review_finding_file_digests(stored.keys(), target, cache=cache)
+    return live is not None and live == stored
+
+
+def _review_tombstoned_needs_revalidation(
+    finding: dict[str, Any],
+    target: dict[str, Any],
+    policy_hash: str,
+    *,
+    snapshot: str | None = None,
+    cache: dict[str, dict[str, str] | None] | None = None,
+) -> bool:
+    """True when a prior resolved refutation must be re-carried for revalidation."""
+    if finding.get("source_agent") == "operator" or finding.get("status") != "tombstoned":
+        return False
+    validation = finding.get("validation")
+    if not (finding.get("resolved_by") and isinstance(validation, dict) and validation.get("verdict") == "refuted"):
+        return False
+    return not _review_tombstoned_closure_current(
+        finding, target, policy_hash, snapshot=snapshot, cache=cache,
+    )
+
+
+def _review_carried_findings(
+    ledger: dict[str, Any],
+    *,
+    target: dict[str, Any] | None = None,
+    policy_hash: str | None = None,
+) -> list[dict[str, Any]]:
     # Missing captures are transient operator diagnostics. Feeding them back
     # to the reader would change the very context it needs to finish.
-    return [row for row in ledger.get("findings_registry", []) if isinstance(row, dict)
-            and row.get("status") in {"active", "downgraded"} and row.get("transition_reason") != "input_integrity"]
+    snapshot: str | None = None
+    digest_cache: dict[str, dict[str, str] | None] = {}
+    if target is not None and policy_hash is not None:
+        snapshot = hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
+    carried: list[dict[str, Any]] = []
+    for row in ledger.get("findings_registry", []):
+        if not isinstance(row, dict):
+            continue
+        if (
+            (row.get("status") in {"active", "downgraded"} and row.get("transition_reason") != "input_integrity")
+            or (
+                target is not None
+                and policy_hash is not None
+                and _review_tombstoned_needs_revalidation(
+                    row, target, policy_hash, snapshot=snapshot, cache=digest_cache
+                )
+            )
+        ):
+            carried.append(row)
+    return carried
 
 
 def _review_admitted_findings(directory: Path, row: dict[str, Any], ledger: dict[str, Any]) -> list[dict[str, Any]]:
     """Read the round input, never a partial verdict produced by the same round."""
     if "carried_snapshot" not in row:  # Unbound previews and pre-snapshot admissions.
-        return _review_carried_findings(ledger)
+        return _review_carried_findings(
+            ledger,
+            target=row.get("target") if isinstance(row.get("target"), dict) else None,
+            policy_hash=row.get("policy_hash") if isinstance(row.get("policy_hash"), str) else None,
+        )
     metadata = row["carried_snapshot"]
     if not isinstance(metadata, dict) or not {"sha256", "bytes"} <= metadata.keys():
         raise ValueError("Invalid carried findings snapshot")
@@ -11865,6 +12043,8 @@ def begin_review_run(
         last_round and last_round.get("binding") == dict(payload) and "aborted_at" not in last_round
         and prior.get("convergence", {}).get("outcome") in {"passed", "awaiting_human"}
         and _review_binding_current(last_round))
+    policy_hash = _review_policy(dict(payload), trusted_policy=target["trusted_policy"])
+    planned_carried: list[dict[str, Any]] | None = None
     if "required_files" in target and not open_rounds and not reuses_admission:
         skipped_paths = {item["path"] for item in coverage_skips}
         admitted_paths = [name for name in target["required_files"] if name not in skipped_paths]
@@ -11878,15 +12058,15 @@ def begin_review_run(
                 dict(hot_scope_state.get("pitfalls_by_directory", {})) if hot_scope_state else {}
             ),
         )
+        planned_carried = _review_carried_findings(prior, target=target, policy_hash=policy_hash)
         planned_error, planned = _review_plan_admission(
             target, sizes, budget, review_config, measure,
-            _review_carried_findings(prior),
+            planned_carried,
             scheduled_reviewers, review_mode)
         if planned_error:
             return {**planned_error, **budget_info}
         shard_plan = [{"id": f"s{index:02d}", "files": files, "bytes": sum(sizes[name] for name in files)}
                       for index, files in enumerate(planned, 1)]
-    policy_hash = _review_policy(dict(payload), trusted_policy=target["trusted_policy"])
     convergence = prior.get("convergence", {"rounds": [], "started_at": time.time()})
     awaiting_human = False
     if (last_round and convergence.get("outcome") == "awaiting_human" and last_round["binding"] == dict(payload)
@@ -11960,8 +12140,10 @@ def begin_review_run(
                "capability": _review_capability(dict(payload)), "receipts": {}}
         row["context_budget_bytes"] = budget
         # Store once outside the mutable ledger. A recheck can follow several partial writes.
+        admitted_carried = (planned_carried if planned_carried is not None
+                            else _review_carried_findings(prior, target=target, policy_hash=policy_hash))
         row["carried_snapshot"] = _review_context_store(
-            branch_dir, _review_json_text({"findings": _review_carried_findings(prior)}, sort_keys=True))
+            branch_dir, _review_json_text({"findings": admitted_carried}, sort_keys=True))
         skipped = {item["path"] for item in coverage_skips}
         row["required_files"] = [name for name in row["target"].get("required_files", []) if name not in skipped]
         if coverage_skips:
@@ -13006,10 +13188,11 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
     """Check citations, not semantic truth; reviewer reasoning remains auditable evidence."""
     target = admitted["target"]
     snapshot = hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
+    digest_cache: dict[str, dict[str, str] | None] = {}
     for finding in ledger["findings_registry"]:
-        if (finding.get("resolved_by") and finding.get("validation", {}).get("verdict") == "refuted"
-                and finding["validation"].get("snapshot") == snapshot
-                and finding["validation"].get("policy_hash") == admitted["policy_hash"]):
+        if _review_tombstoned_closure_current(
+            finding, target, admitted["policy_hash"], snapshot=snapshot, cache=digest_cache
+        ):
             continue
         if finding.get("source_agent") == "operator":
             continue
@@ -13056,6 +13239,26 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
                 "reasons": [] if verdict != "insufficient_evidence" else ["Independent evidence quorum missing or unresolved disagreement"]}
             finding["corroborated"] = verdict == "confirmed"
             if verdict == "refuted":
+                base_digests = _review_finding_file_digests(
+                    _review_finding_evidence_paths(finding), target, cache=digest_cache
+                )
+                merged_digests: dict[str, dict[str, str]] | None = None
+                if base_digests is not None:
+                    merged_digests = {name: dict(entry) for name, entry in base_digests.items()}
+                    for entry in outcomes:
+                        entry_digests = entry.get("file_digests")
+                        if not isinstance(entry_digests, dict) or not entry_digests:
+                            merged_digests = None
+                            break
+                        for name, digest in entry_digests.items():
+                            if name in merged_digests and merged_digests[name] != digest:
+                                merged_digests = None
+                                break
+                            merged_digests[name] = dict(digest)
+                        if merged_digests is None:
+                            break
+                if merged_digests:
+                    finding["validation"]["file_digests"] = merged_digests
                 finding.update(status="tombstoned", transition_reason="new_evidence")
                 if finding.get("resolution_requested"):
                     finding["resolved_by"] = finding["resolution_reviewer"]
@@ -13129,6 +13332,11 @@ def _validate_review_findings(ledger: dict[str, Any], admitted: dict[str, Any]) 
                                'failure_scenario. Closure requires checked evidence that it is unreachable.')
             finding.setdefault("sibling_search", {"status": "required"})
         elif verdict == "refuted":
+            file_digests = _review_finding_file_digests(
+                _review_finding_evidence_paths(finding), target, cache=digest_cache
+            )
+            if file_digests:
+                finding["validation"]["file_digests"] = file_digests
             finding.update(status="tombstoned", transition_reason="new_evidence")
             if finding.get("resolution_requested"):
                 finding["resolved_by"] = finding["resolution_reviewer"]
