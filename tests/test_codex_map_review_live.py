@@ -394,7 +394,8 @@ def _start_review(root: Path, arguments: str, *, lightweight: bool = False) -> N
         "lint": ["python3", "-c", "print('fixture lint check')"],
     })
     check_timeouts = json.dumps({"tests": LOAD_DEADLINE, "lint": LOAD_DEADLINE})
-    _run_block(root, f"export MAP_REVIEW_HOST=codex\nARGUMENTS={shlex.quote(arguments)}\n"
+    _run_block(root, "export MAP_REVIEW_HOST=codex MAP_CODEX_REVIEW_TRANSPORT=native\n"
+               f"ARGUMENTS={shlex.quote(arguments)}\n"
                f"CHECK_SPECS_JSON={shlex.quote(check_specs)}\n"
                f"CHECK_TIMEOUTS_JSON={shlex.quote(check_timeouts)}\n" + "\n".join(blocks))
 
