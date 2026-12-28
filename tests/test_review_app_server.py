@@ -1,6 +1,8 @@
 import hashlib
 import importlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -263,11 +265,22 @@ def test_missing_thread_restarts_unfinished_reader_from_zero_only_on_request(rev
 
 
 @pytest.mark.parametrize("interrupt_optional", [False, True])
-def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(review, added_repository, interrupt_optional):
+@pytest.mark.parametrize("lost", [False, True])
+def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(
+    review, added_repository, interrupt_optional, lost,
+):
     adapter = importlib.import_module("map_review_codex")
     prompts = prepare()
 
     class Audit(Reader):
+        def start(self, prior, profile):
+            if lost and prior and (not interrupt_optional or getattr(self, "disconnected", False)):
+                raise adapter.MissingThread("no rollout")
+            if not prior and self.started:
+                self.started.append("")
+                return "01941f29-7c00-7000-8000-000000000002"
+            return super().start(prior, profile)
+
         def turn(self, text):
             message = json.loads(text)
             if message["type"] == "context_chunk":
@@ -304,10 +317,14 @@ def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(review
     path.write_text(json.dumps(ledger))
     retry = adapter.collect("monitor", "r", prompts, host_factory=lambda: pytest.fail("duplicate"))
     assert retry["reused"]
-    result = adapter.collect("monitor", "r", prompts, recheck=key, host_factory=lambda: host)
+    result = adapter.collect("monitor", "r", prompts, recheck=key, replace_missing=lost, host_factory=lambda: host)
     assert result["status"] == "success" and not result.get("reused")
-    assert host.started == [""] + ["01941f29-7c00-7000-8000-000000000001"] * (2 if interrupt_optional else 1)
-    assert len(host.messages) == 3
+    expected = [""] + ["01941f29-7c00-7000-8000-000000000001"] * int(interrupt_optional)
+    assert host.started == expected + ([""] if lost else ["01941f29-7c00-7000-8000-000000000001"])
+    assert len(host.messages) == 3 + int(lost)
+    if lost:
+        assert json.loads(host.messages[-2])["parts"][0]["offset"] == 0
+        assert json.loads(host.messages[-1])["context_receipt"] != json.loads(host.messages[1])["context_receipt"]
     changed = current()["receipts"]["default:monitor"]
     assert changed["sha256"] != original["sha256"]
     revised = runner._read_review_shard(path.parent, changed)
@@ -315,6 +332,46 @@ def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(review
     assert not runner._review_delivery_problem(current(), "monitor", revised, "")
     assert adapter.collect("monitor", "r", prompts, recheck=key,
                            host_factory=lambda: pytest.fail("duplicate recheck"))["reused"]
+
+
+def test_aggregate_requires_individual_app_server_capture_even_after_delivery(review):
+    adapter = importlib.import_module("map_review_codex")
+    prompts = prepare("--adversarial")
+    ctx = prompts["prompts"]["blind"]["context_transport"]["context_id"]
+    agent = "app-server:01941f29-7c00-7000-8000-000000000001"
+    first = runner.bind_review_context("blind", ctx, agent, "r", _app_server=True)
+    host = Reader()
+    host.interrupt = False
+    state = adapter.deliver(host, first["session_id"], agent, "r")
+    report = with_paraphrase({
+        "reviewer": "blind", "all_clear": True, "all_clear_rationale": "Checked the diff",
+        "findings": [], "checks_performed": ["read diff"],
+        "context_receipt": {k: state[k] for k in ("session_id", "finalization_token")},
+    })
+    aggregate = runner.aggregate_adversarial_findings(json.dumps(report))
+    assert aggregate["reviewer_status"]["blind"]["status"] == "ok"
+    rejected = runner.capture_review_output("adversarial", json.dumps(aggregate), "r")
+    assert rejected["status"] == "error" and "capture" in rejected["message"]
+    partial = runner.aggregate_adversarial_findings()
+    assert runner.capture_review_output("adversarial", json.dumps(partial), "r")["status"] == "success"
+    assert runner.capture_review_output("blind", json.dumps(report), "r", _app_server=True)["status"] == "success"
+    assert runner.capture_review_output("adversarial", json.dumps(aggregate), "r")["status"] == "success"
+
+
+def test_request_deadline_bounds_writes_to_an_unresponsive_child(monkeypatch):
+    adapter = importlib.import_module("map_review_codex")
+    launch = subprocess.Popen
+
+    def blocked(args, **kw):
+        return launch([sys.executable, "-c", "import time; time.sleep(2)"], **kw)
+
+    monkeypatch.setattr(adapter.subprocess, "Popen", blocked)
+    monkeypatch.setattr(adapter, "REQUEST_TIMEOUT", 0.1, raising=False)
+    with adapter.AppServer() as server:
+        with pytest.raises(TimeoutError):
+            server.call("turn/start", input="x" * 512000)
+        assert server.process.poll() is None
+    assert server.process.poll() is not None
 
 
 def test_host_must_confirm_exact_completed_turn():

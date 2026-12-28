@@ -122,6 +122,8 @@ If Codex reports that it lost an unfinished reader’s thread, repeat the adapte
 
 To recheck a disputed candidate, add `--recheck RVC-<id>` to the adapter command for each applicable reader. Use the candidate ID from the ledger and the original round, shard and ordering. The adapter sends the hypothesis and evidence locations to the same thread for an independent assessment. It captures the complete revised report. A plain retry reuses the saved report. Repeating the latest `--recheck` also reuses it if the candidate binding still matches. Rebuild any affected adversarial aggregate and refresh the ledger before recording the audit.
 
+If Codex reports a lost thread during a candidate audit, repeat the command with both `--recheck` and `--replace-missing`. The new reader receives the frozen inputs from byte zero before reassessing the candidate. In adversarial mode, each successful role in the aggregate needs a matching individual capture.
+
 In native mode, follow [Native collection](review-reference.md#native-collection).
 
 ## Native collection

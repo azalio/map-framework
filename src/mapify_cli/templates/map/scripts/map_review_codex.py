@@ -4,8 +4,10 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
 import queue
 import re
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -22,6 +24,7 @@ import map_step_runner as runner
 PREFIX = "app-server:"
 MAX_BYTES = 512 * 1024
 CHUNK = 32 * 1024
+REQUEST_TIMEOUT = 90
 
 
 def encode(value: Any) -> str:
@@ -46,8 +49,7 @@ class AppServer:
                      'web_search="disabled"', "project_doc_max_bytes=0"):
             args.extend(["-c", flag])
         try:
-            self.process = subprocess.Popen(args, cwd=self.work.name, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            text=True, encoding="utf-8")
+            self.process = subprocess.Popen(args, cwd=self.work.name, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         except OSError:
             self.work.cleanup()
             raise
@@ -77,10 +79,24 @@ class AppServer:
         self.reader.join(timeout=2)
         self.work.cleanup()
 
-    def send(self, value: dict[str, Any]) -> None:
+    def send(self, value: dict[str, Any], deadline: float | None = None) -> None:
         assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(value) + "\n")
-        self.process.stdin.flush()
+        if deadline is None:
+            deadline = time.monotonic() + REQUEST_TIMEOUT
+        fd = self.process.stdin.fileno()
+        os.set_blocking(fd, False)
+        remaining = memoryview((json.dumps(value) + "\n").encode())
+        # Write directly to the pipe so closing stdin never has buffered bytes to flush.
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0 or not selector.select(timeout):
+                    raise TimeoutError("Timed out writing the request to Codex.")
+                try:
+                    remaining = remaining[os.write(fd, remaining):]
+                except BlockingIOError:
+                    continue
 
     def receive(self, deadline: float) -> dict[str, Any]:
         try:
@@ -90,14 +106,14 @@ class AppServer:
         if not isinstance(event, dict):
             raise ConnectionError("Codex closed the review transport")
         if "id" in event and "method" in event:
-            self.send({"id": event["id"], "error": {"code": -32601, "message": "Reader actions are disabled"}})
+            self.send({"id": event["id"], "error": {"code": -32601, "message": "Reader actions are disabled"}}, deadline)
             raise ValueError("Unexpected action requested by the Codex reader")
         return event
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         self.sequence += 1
-        self.send({"id": self.sequence, "method": method, "params": params})
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+        self.send({"id": self.sequence, "method": method, "params": params}, deadline)
         while True:
             event = self.receive(deadline)
             if event.get("id") != self.sequence:
@@ -357,7 +373,7 @@ def collect(role: str, round_id: str, prompts: dict[str, Any], *, shard: str = "
                 raise ValueError("Reader profile changed")
             reader_profile = tomllib.loads(profile.decode())
             candidate = runner._review_recheck_candidate(ledger, row, recheck, shard) if recheck else None
-            captured = False
+            witness = None
             prior = ""
             active = row.get("context_active", {}).get(key)
             if active:
@@ -376,25 +392,21 @@ def collect(role: str, round_id: str, prompts: dict[str, Any], *, shard: str = "
                     if ready and (not candidate or witness.get("recheck_binding") == candidate["binding"]):
                         return capture_summary({"status": "success", "reviewer": role,
                                                 "round_id": round_id, "reused": True}, report)
-                    # A pending optional read temporarily blocks credit for the previous capture.
-                    token = existing.get("finalization_token")
-                    captured = ready or bool(token and existing.get("pending") and report.get("context_receipt")
-                                             == {"session_id": active, "finalization_token": token})
-            if candidate and not captured:
-                raise ValueError("A candidate recheck requires a captured report in the same session")
+            if candidate and not witness:
+                raise ValueError("A candidate recheck requires a captured report in this round")
             try:
                 with host_factory() as host:
                     try:
                         thread = host.start(prior, reader_profile)
                     except MissingThread:
-                        if not (prior and replace_missing and not captured):
+                        if not prior or not replace_missing:
                             raise
                         # The failed resume already initialized this connection. Start a clean one.
                         with host_factory() as replacement:
                             fresh = replacement.start("", reader_profile)
                             if any(s["agent_id"] == PREFIX + fresh for s in row["context_sessions"].values()):
                                 raise ValueError("Replacement must use a fresh Codex thread")
-                            return run_reader(replacement, fresh, role, context, round_id, ordering, shard, None)
+                            return run_reader(replacement, fresh, role, context, round_id, ordering, shard, candidate)
                     if prior and prior != thread:
                         raise ValueError("Codex switched readers on resume")
                     return run_reader(host, thread, role, context, round_id, ordering, shard, candidate)
@@ -418,9 +430,8 @@ def main() -> int:
     parser.add_argument("--round-id", required=True)
     parser.add_argument("--ordering", default="")
     parser.add_argument("--shard", default="")
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--recheck", metavar="RVC-ID", default="")
-    action.add_argument("--replace-missing", action="store_true")
+    parser.add_argument("--recheck", metavar="RVC-ID", default="")
+    parser.add_argument("--replace-missing", action="store_true")
     args = parser.parse_args()
     try:
         result = collect(args.reviewer, args.round_id, runner._review_json(sys.stdin.read()),

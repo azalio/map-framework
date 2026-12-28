@@ -13865,9 +13865,12 @@ def _review_aggregate_inputs(
         key = f"{ordering}:{role}"
         witness = (row.get("shard_receipts", {}).get(key, {}).get(shard)
                    if shard else row.get("receipts", {}).get(key))
-        if witness is None:
-            continue
         entry = report.get("reviewer_status", {}).get(role, {})
+        if witness is None:
+            if (row.get("review_transport") == "app-server" and isinstance(entry, dict)
+                    and (entry.get("status") == "ok" or "raw" in entry)):
+                raise ValueError(f"{key}: no individual app-server capture for this aggregate")
+            continue
         if (not isinstance(entry, dict) or entry.get("raw") != _read_review_shard(directory, witness)):
             raise ValueError(f"{key}: aggregate differs from the current reader report")
 
