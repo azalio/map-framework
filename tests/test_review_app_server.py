@@ -7,9 +7,11 @@ import pytest
 
 from tests.review_paraphrase_helpers import PARAPHRASE, with_paraphrase
 from tests.test_review_context_delivery import repository as _repository
+from tests.test_review_delivery_scaling import added_repository as _added_repository
 from tests.test_review_trusted_policy import SCRIPTS, runner
 
 repository = _repository
+added_repository = _added_repository
 
 
 @pytest.fixture
@@ -197,6 +199,124 @@ def test_wrong_role_is_rejected_before_launch(review):
         adapter.collect("monitor", "r", prompts, host_factory=lambda: pytest.fail("launched"))
 
 
+def test_native_binding_and_chunk_relay_cannot_replace_app_server_proof(review):
+    adapter = importlib.import_module("map_review_codex")
+    prompts = prepare()
+    ctx = prompts["prompts"]["monitor"]["context_transport"]["context_id"]
+    assert runner.bind_review_context("monitor", ctx, "native", "r")["status"] == "error"
+    host = Reader()
+    adapter.collect("monitor", "r", prompts, host_factory=lambda: host)
+    row = current()
+    sid, session = next(iter(row["context_sessions"].items()))
+    agent = session["agent_id"]
+    assert runner.bind_review_context("monitor", ctx, agent, "r")["status"] == "error"
+    assert runner.bind_review_context("monitor", ctx, "native", "r")["status"] == "error"
+    req = json.dumps({"type": "context_request", "context_id": ctx, "resource_id": "diff", "offset": 0})
+    assert runner.serve_review_context("monitor", req, "r", session_id=sid, agent_id=agent)["status"] == "error"
+    assert current() == row
+    report = runner._read_review_shard(Path(".map/feature"), row["receipts"]["default:monitor"])
+    assert runner.capture_review_output("monitor", json.dumps(report), "r")["status"] == "error"
+    assert runner.ack_review_context(sid, agent, "{}", "r")["status"] == "error"
+    session["agent_id"] = "native"
+    assert runner._review_delivery_problem(row, "monitor", report, "")
+
+
+def test_missing_thread_restarts_unfinished_reader_from_zero_only_on_request(review):
+    adapter = importlib.import_module("map_review_codex")
+    prompts = prepare()
+    peer_ctx = prompts["prompts"]["predictor"]["context_transport"]["context_id"]
+    peer = runner.bind_review_context("predictor", peer_ctx, "app-server:01941f29-7c00-7000-8000-000000000004",
+                                      "r", _app_server=True)
+    peer_id = peer["session_id"]
+    assert adapter.exchange(peer_id, peer["agent_id"], "r")["status"] == "batch"
+    peer_session = current()["context_sessions"][peer_id]
+    ctx = prompts["prompts"]["monitor"]["context_transport"]["context_id"]
+    original = "01941f29-7c00-7000-8000-000000000003"
+    first = runner.bind_review_context("monitor", ctx, "app-server:" + original, "r", _app_server=True)
+    sid = first["session_id"]
+    packet = adapter.exchange(sid, first["agent_id"], "r")
+    adapter.exchange(sid, first["agent_id"], "r", packet["text"])
+    assert current()["context_sessions"][sid]["finalization_token"]
+
+    class Lost(Reader):
+        def start(self, prior, profile):
+            if prior == original:
+                raise adapter.MissingThread("no rollout")
+            return super().start(prior, profile)
+
+    host = Lost()
+    host.interrupt = False
+    with pytest.raises(adapter.MissingThread):
+        adapter.collect("monitor", "r", prompts, host_factory=lambda: host)
+    assert current()["context_active"]["default:monitor"] == sid
+    adapter.collect("monitor", "r", prompts, host_factory=lambda: host, replace_missing=True)
+    assert json.loads(host.messages[0])["parts"][0]["offset"] == 0
+    row = current()
+    new = row["context_active"]["default:monitor"]
+    assert row["context_active"]["default:predictor"] == peer_id
+    assert row["context_sessions"][peer_id] == peer_session
+    assert new != sid
+    assert row["context_sessions"][new]["finalization_token"] != row["context_sessions"][sid]["finalization_token"]
+    assert runner.review_context_status(sid, "r")["status"] == "error"
+    assert adapter.collect("monitor", "r", prompts, replace_missing=True,
+                           host_factory=lambda: pytest.fail("replaced a completed reader"))["reused"]
+
+
+@pytest.mark.parametrize("interrupt_optional", [False, True])
+def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(review, added_repository, interrupt_optional):
+    adapter = importlib.import_module("map_review_codex")
+    prompts = prepare()
+
+    class Audit(Reader):
+        def turn(self, text):
+            message = json.loads(text)
+            if message["type"] == "context_chunk":
+                if not getattr(self, "disconnected", False):
+                    self.disconnected = True
+                    raise ConnectionError("interrupted optional delivery")
+                return '{"type":"received"}'
+            if interrupt_optional and message.get("recheck") and not getattr(self, "disconnected", False):
+                return json.dumps({"type": "context_request", "context_id": json.loads(self.messages[0])["context_id"],
+                                   "resource_id": "repo:dep.py", "offset": 0})
+            answer = super().turn(text)
+            if recheck := json.loads(text).get("recheck"):
+                assert recheck["cause"] == "changed value" and recheck["failure_scenario"] == "stale consumer"
+                assert "dismissal_reason" not in recheck
+                return json.dumps({**json.loads(answer), "summary": "Rechecked the consumer."})
+            return answer
+
+    host = Audit()
+    host.interrupt = False
+    adapter.collect("monitor", "r", prompts, host_factory=lambda: host)
+    path = Path(".map/feature/review-verdict-ledger.json")
+    ledger = json.loads(path.read_bytes())
+    row = current()
+    original = row["receipts"]["default:monitor"]
+    candidate = {"bug_class": "stale data", "cause": "changed value", "failure_scenario": "stale consumer",
+                 "dismissal_reason": "no callers", "evidence_refs": [{"file_path": "code.py", "revision": "current"}]}
+    binding = runner._review_candidate_digest([candidate, {k: row[k] for k in ("target", "policy_hash")}])
+    key = "RVC-01234567890123456789"
+    ledger["discarded_candidates"] = [{"id": key, "candidate": candidate, "binding": "stale"}]
+    path.write_text(json.dumps(ledger))
+    with pytest.raises(ValueError, match="candidate"):
+        adapter.collect("monitor", "r", prompts, recheck=key, host_factory=lambda: pytest.fail("stale"))
+    ledger["discarded_candidates"][0]["binding"] = binding
+    path.write_text(json.dumps(ledger))
+    retry = adapter.collect("monitor", "r", prompts, host_factory=lambda: pytest.fail("duplicate"))
+    assert retry["reused"]
+    result = adapter.collect("monitor", "r", prompts, recheck=key, host_factory=lambda: host)
+    assert result["status"] == "success" and not result.get("reused")
+    assert host.started == [""] + ["01941f29-7c00-7000-8000-000000000001"] * (2 if interrupt_optional else 1)
+    assert len(host.messages) == 3
+    changed = current()["receipts"]["default:monitor"]
+    assert changed["sha256"] != original["sha256"]
+    revised = runner._read_review_shard(path.parent, changed)
+    assert revised["summary"] == "Rechecked the consumer."
+    assert not runner._review_delivery_problem(current(), "monitor", revised, "")
+    assert adapter.collect("monitor", "r", prompts, recheck=key,
+                           host_factory=lambda: pytest.fail("duplicate recheck"))["reused"]
+
+
 def test_host_must_confirm_exact_completed_turn():
     adapter = importlib.import_module("map_review_codex")
     item = {"type": "userMessage", "content": [{"type": "text", "text": "source"}]}
@@ -274,7 +394,7 @@ def test_batch_confirmation_checks_content_scope_and_snapshot(review):
     prompts = prepare("--adversarial --compare-orderings")
     ctx = prompts["prompts"]["blind"]["context_transport"]["context_id"]
     agent = "app-server:01941f29-7c00-7000-8000-000000000001"
-    first = runner.bind_review_context("blind", ctx, agent, "r", ordering="default")
+    first = runner.bind_review_context("blind", ctx, agent, "r", ordering="default", _app_server=True)
     sid = first["session_id"]
     issued = adapter.exchange(sid, agent, "r")
     assert issued["status"] == "batch"
@@ -284,10 +404,10 @@ def test_batch_confirmation_checks_content_scope_and_snapshot(review):
     assert not first["remaining"][0]["offset"]
     assert adapter.exchange(sid, agent, "r", issued["text"][:-1])["status"] == "error"
     assert adapter.exchange(sid, agent+"x", "r", issued["text"])["status"] == "error"
-    assert runner.bind_review_context("blind", ctx, agent, "r", ordering="reverse")["status"] == "error"
+    assert runner.bind_review_context("blind", ctx, agent, "r", ordering="reverse", _app_server=True)["status"] == "error"
     assert not current()["context_sessions"][sid]["offsets"]
     other = agent[:-1] + "2"
-    second = runner.bind_review_context("blind", ctx, other, "r", ordering="reverse")
+    second = runner.bind_review_context("blind", ctx, other, "r", ordering="reverse", _app_server=True)
     reverse = adapter.exchange(second["session_id"], other, "r")
     assert json.loads(reverse["text"])["section_order"] == runner.get_review_section_order("reverse-sections")
     assert adapter.exchange(second["session_id"], other, "r", issued["text"])["status"] == "error"

@@ -18,6 +18,7 @@ from tests.test_review_trusted_policy import SCRIPTS, git, runner
 @pytest.fixture
 def repository(tmp_path, monkeypatch):
     """A real small Git snapshot keeps lifecycle tests focused on delivery state."""
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     monkeypatch.chdir(tmp_path)
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")

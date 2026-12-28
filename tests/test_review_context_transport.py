@@ -326,6 +326,7 @@ def test_manifest_itself_is_chunkable_and_abandoned_context_is_unavailable(repo)
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_fresh_install_routes_intermediate_context_before_final_validation(seed, tmp_path, monkeypatch, provider):
     """Installed CLI and provider instructions preserve same-agent continuation and final gating."""
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     root = tmp_path / provider
     shutil.copytree(seed, root)
     monkeypatch.chdir(root)

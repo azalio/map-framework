@@ -118,6 +118,10 @@ printf '%s' "${ADV_PROMPTS_JSON:-$REVIEW_PROMPTS_JSON}" | python3 .map/scripts/m
 
 If delivery fails, rerun the same command with the same prompt builder output. The adapter resumes its saved thread. If a required report is missing, report INCOMPLETE. If the advisory lens fails, report its advice as unavailable. Never switch transports mid-round. Keep the reports from the other roles.
 
+If Codex reports that it lost an unfinished reader’s thread, repeat the adapter command with `--replace-missing`. The new thread receives that reader’s inputs from byte zero. Other readers keep their reports. A timeout alone never triggers replacement.
+
+To recheck a disputed candidate, add `--recheck RVC-<id>` to the adapter command for each applicable reader. Use the candidate ID from the ledger and the original round, shard and ordering. The adapter sends the hypothesis and evidence locations to the same thread for an independent assessment. It captures the complete revised report. A plain retry reuses the saved report. Repeating the latest `--recheck` also reuses it if the candidate binding still matches. Rebuild any affected adversarial aggregate and refresh the ledger before recording the audit.
+
 In native mode, follow [Native collection](review-reference.md#native-collection).
 
 ## Native collection

@@ -13944,7 +13944,7 @@ def _sync_review_mirror(canonical: Path, published: Path, digest: str) -> bool:
 @_review_transaction
 def capture_review_output(
     reviewer: str, payload: str, round_id: str, *, ordering: str = "", branch: str | None = None,
-    shard: str = "",
+    shard: str = "", _recheck: dict[str, Any] | None = None, _app_server: bool = False,
 ) -> dict[str, Any]:
     """Fence a reviewer response to the admitted iteration before replacing its capture."""
     directory = _review_branch_dir(branch)
@@ -13955,6 +13955,14 @@ def capture_review_output(
     row = rounds[-1]
     if not _review_binding_current(row):
         raise ValueError("Review snapshot or policy changed before capture")
+    if (reviewer != "adversarial" and row.get("context_manifests")
+            and _app_server != (row.get("review_transport") == "app-server")):
+        raise ValueError("Capture does not match the admitted review transport")
+    recheck_proof = {}
+    if _recheck is not None:
+        if _review_recheck_candidate(ledger, row, _recheck["id"], shard) != _recheck:
+            raise ValueError("Review candidate changed before capture")
+        recheck_proof = {"recheck_binding": _recheck["binding"]}
     run = row["binding"]
     allowed = run["scheduled_reviewers"] if "monitor" in run["scheduled_reviewers"] else ["adversarial", *run["scheduled_reviewers"]]
     if reviewer not in allowed or ordering not in {"", "default", "reverse"}:
@@ -14086,6 +14094,7 @@ def capture_review_output(
         shard_dir.mkdir(parents=True, exist_ok=True)
         shard_artifact = store_capture(shard_dir / f"shard-{reviewer}.json", captured.get(shard, {}), incoming)
         captured[shard] = {
+            **recheck_proof,
             "artifact": str(shard_artifact.relative_to(root)),
             "sha256": hashlib.sha256(shard_artifact.read_bytes()).hexdigest()}
         shard_state = {"shard": shard, "shards_captured": sorted(captured), "shards_missing": missing, "merged": not missing}
@@ -14099,6 +14108,7 @@ def capture_review_output(
     directory.mkdir(parents=True, exist_ok=True)
     artifact = store_capture(directory / f"review-agent-{reviewer}.json", row.get("receipts", {}).get(key, {}), data)
     row.setdefault("receipts", {})[f"{ordering or 'default'}:{reviewer}"] = {
+        **({} if shard else recheck_proof),
         "artifact": str(artifact.relative_to(root)), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "snapshot_evidence": "tool_witnessed", "coverage_evidence": "self_reported",
         "target": row["target"], "policy_hash": row["policy_hash"],
@@ -14655,6 +14665,23 @@ def _review_paraphrase_markdown(index: dict[str, dict[str, Any]]) -> list[str]:
             lines.append(f"- Marked for re-check (paraphrase_mismatch): {', '.join(entry['recheck_ids'])}")
         lines.append("")
     return lines
+
+
+def _review_recheck_candidate(ledger: dict[str, Any], row: dict[str, Any], identifier: str,
+                              shard: str) -> dict[str, Any]:
+    matches = [item for item in ledger.get("discarded_candidates", []) if item.get("id") == identifier]
+    if len(matches) != 1:
+        raise ValueError("Unknown or ambiguous review candidate")
+    entry = matches[0]
+    candidate = entry["candidate"]
+    binding = _review_candidate_digest([candidate, {key: row[key] for key in ("target", "policy_hash")}])
+    if binding != entry.get("binding") or candidate.get("source_shard", "") != shard:
+        raise ValueError("Stale review candidate or wrong shard")
+    # Send the hypothesis and locations, leaving peer judgments and role-restricted source text behind.
+    return {"id": identifier, "binding": binding,
+            **{key: candidate[key] for key in ("bug_class", "cause", "failure_scenario")},
+            "evidence_refs": [{key: ref[key] for key in ("file_path", "revision", "line_range") if key in ref}
+                              for ref in candidate["evidence_refs"] if isinstance(ref, dict)]}
 
 
 def _review_candidate_digest(value: Any) -> str:
@@ -19490,6 +19517,7 @@ def serve_review_context(
     chunk_bytes: int = REVIEW_CONTEXT_CHUNK_BYTES, adaptive_chunks: bool = False,
     session_id: str = "", agent_id: str = "", delivery: str = "chunk",
     codex_read: bool = False, line_range: tuple[int, int] | None = None,
+    _app_server: bool = False,
 ) -> dict[str, Any]:
     """Handle an intermediate request before final-output validation; serve no live file paths.
 
@@ -19535,6 +19563,8 @@ def serve_review_context(
         if not agent_id:
             raise ValueError("Context delivery requires the bound native agent ID")
         session = _review_delivery_session(row, session_id, agent_id)
+        if _app_server != (row.get("review_transport") == "app-server"):
+            raise ValueError("Context request uses the wrong review transport")
         if session["context_id"] != context_id or session["reviewer"] != reviewer:
             raise ValueError("Context request does not belong to this delivery session")
         if (session.get("pending") or {}).get("type") == "app_server_batch":
@@ -19962,6 +19992,8 @@ def _review_delivery_session(row: dict[str, Any], session_id: str, agent_id: str
                 _review_session_key(session["ordering"], session["reviewer"], session.get("shard", ""))) != session_id
             or (agent_id and session["agent_id"] != agent_id)):
         raise ValueError("Unknown, replaced or mismatched review delivery session")
+    if (row.get("review_transport") == "app-server") != session["agent_id"].startswith("app-server:"):
+        raise ValueError("Session does not match the admitted review transport")
     return session
 
 
@@ -20012,7 +20044,7 @@ def _review_session_id(round_id: str, context_id: str, reviewer: str, ordering: 
 @_review_transaction
 def bind_review_context(
     reviewer: str, context_id: str, agent_id: str, round_id: str, *,
-    ordering: str = "", branch: str | None = None,
+    ordering: str = "", branch: str | None = None, _app_server: bool = False,
 ) -> dict[str, Any]:
     """Persist a successful native dispatch identity; a replacement agent starts with no chunk ACKs."""
     directory, ledger, row = _review_delivery_load(branch, round_id)
@@ -20031,8 +20063,10 @@ def bind_review_context(
     session_id = _review_session_id(round_id, context_id, reviewer, ordering, agent_id)
     shard = registered.get("shard", "")
     app_thread = agent_id.startswith("app-server:")
+    if app_thread != _app_server or app_thread != (row.get("review_transport") == "app-server"):
+        raise ValueError("Binding does not match the admitted review transport")
     if app_thread:
-        if row.get("review_transport") != "app-server" or row["binding"]["provider"] != "codex":
+        if row["binding"]["provider"] != "codex":
             raise ValueError("This round does not use a Codex app-server")
         if any(sid != session_id and other["agent_id"] == agent_id
                for sid, other in row.get("context_sessions", {}).items()):
@@ -20069,11 +20103,14 @@ def _review_chunk_key(data: dict[str, Any]) -> dict[str, Any]:
 @_review_transaction
 def ack_review_context(
     session_id: str, agent_id: str, payload: str, round_id: str, *, branch: str | None = None,
+    _app_server: bool = False,
 ) -> dict[str, Any]:
     """Record host-accepted delivery after followup; issued or merely read bytes never count."""
     directory, ledger, row = _review_delivery_load(branch, round_id)
     if not agent_id:
         raise ValueError("Acknowledgment requires the bound native agent ID")
+    if _app_server != (row.get("review_transport") == "app-server"):
+        raise ValueError("Acknowledgment does not match the admitted review transport")
     return _review_apply_ack(directory, ledger, row, session_id, agent_id, json.loads(payload))
 
 
@@ -20131,6 +20168,8 @@ def _review_commit_offsets(directory: Path, ledger: dict[str, Any], row: dict[st
 
 def _review_delivery_guidance(row: dict[str, Any], reviewer: str, ordering: str, shard: str) -> str:
     """Tell the parent exactly what to send the reviewer next, from the durable session state."""
+    if row.get("review_transport") == "app-server":
+        return " Next step: resume this reviewer with map_review_codex.py."
     key = _review_session_key(ordering or "default", reviewer, shard)
     session_id = row.get("context_active", {}).get(key)
     session = row.get("context_sessions", {}).get(session_id) if isinstance(session_id, str) else None
@@ -20140,8 +20179,6 @@ def _review_delivery_guidance(row: dict[str, Any], reviewer: str, ordering: str,
     state = _review_delivery_state(session_id, session)
     pending = session.get("pending")
     if isinstance(pending, dict):
-        if pending.get("type") == "app_server_batch":
-            return " Next step: resume this reviewer with map_review_codex.py."
         if pending.get("type") == "context_file":
             ack = {"type": "context_ack", "session_id": session_id, "context_id": session["context_id"],
                    "resource_id": pending["resource_id"], "sha256": pending["sha256"],
