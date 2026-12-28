@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Codex readers can revisit a disputed candidate or reread the task after an incorrect `all_clear` report. The adapter checks that the revised report preserves earlier findings and evidence. (#875)
+- In native mode, set `MAP_CODEX_REVIEW_FILE_READER=1` to send one file pointer for the required review inputs. The reader needs a shared workspace and a Read tool that works without a shell. (#853)
+
+### Changed
+
+- Codex `map-review` now sends review inputs directly through `codex app-server`. Each reviewer gets a separate read-only thread per shard and ordering. To use native subagents, set `MAP_CODEX_REVIEW_TRANSPORT=native` before starting a new round. (#875)
+- MAP reserves 25% of the Codex reader’s context window for instructions, analysis and the final report. If the window is unknown, MAP assumes 200,000 tokens. Set `MAP_REVIEW_CONTEXT_WINDOW_TOKENS` to specify the window. An explicit byte limit keeps byte-only planning. (#875)
+- Contributors can run `make test-fast` for required tests and `make test-extended` for extended tests. Pull requests select extended tests by changed area. Release CI runs both suites. (#873)
+
+### Fixed
+
+- When the target branch advances, the review guide now tells the runner to verify that the inputs and policy still match before reusing a round. (#856)
+- MAP keeps a resolved finding closed when it can verify that the affected files and review policy are unchanged. Otherwise, reviewers check it again. (#874)
+- MAP tries to keep the files for a carried finding in one shard when the review budget allows. (#871)
+- Reviewers can resolve a finding after a newly added file moves or disappears. The runner checks the old path against the finding’s recorded scope. (#857)
+- Candidate audits explain why evidence failed validation and accept proof that a previously recorded file no longer exists. (#864)
+- Review instructions clarify that a fix must make the original failure scenario unreachable. They also require fresh evidence for test files cited in earlier rounds. (#850)
+- Denied access to an optional file no longer blocks review just because its path contains a required file’s name. (#860)
+- The mutation precheck stops copying files when the round runs out of time. (#848)
+- Python mutation trials can use passing tests alongside stable baseline skips. A change in the set of skipped tests makes the result inconclusive. (#868)
+- The Go mutation precheck names skipped tests and keeps the result inconclusive instead of reporting a failure or timeout. (#861)
+- An installed review runner skips external bundle validation when the available `mapify_cli` schema comes from a different version. (#867)
+- Repeating `mapify init` no longer adds duplicate runtime exclusions to `.git/info/exclude` after unrelated negation rules. (#852)
+
 ## [5.1.1] - 2026-12-21
 
 ### Added
