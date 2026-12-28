@@ -4226,6 +4226,12 @@ class TestMapReviewSharedSourceCodexRender:
             assert text.index("#codex-transport") < text.index("spawn_agent(")
             assert "native-collection" in text
 
+    def test_codex_adapter_keeps_adversarial_paraphrase_check_before_aggregation(self) -> None:
+        reference = self._render("review-reference.md.jinja", "codex")
+        route = reference.split("## Codex transport\n")[1].split("## Native collection\n")[0]
+        assert route.index("Step B.adversarial.2") < route.index("paraphrase_mismatch") < route.index("Step B.adversarial.3")
+        assert "--from-captures" in route
+
     def test_claude_render_keeps_task_dispatch(self) -> None:
         for name in ("SKILL.md.jinja", "adversarial-reference.md.jinja"):
             claude = self._render(name, "claude")

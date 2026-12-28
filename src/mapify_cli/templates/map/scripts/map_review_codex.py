@@ -102,19 +102,30 @@ class AppServer:
                 raise ValueError(f"Codex rejected {method}: {event['error'].get('message', 'unknown error')}")
             return event["result"]
 
-    def start(self, prior: str, instructions: str) -> str:
+    def start(self, prior: str, profile: dict[str, Any]) -> str:
         self.call("initialize", clientInfo={"name": "map_review", "version": "1"},
                   capabilities={"experimentalApi": True})
         self.send({"method": "initialized"})
         config = self.call("config/read", includeLayers=False)["config"]
-        disabled = {key: {name: {"enabled": False} for name in (config.get(key) or {})}
-                    for key in ("mcp_servers", "plugins")}
-        params = {"cwd": self.work.name, "sandbox": "read-only", "approvalPolicy": "never",
-                  "runtimeWorkspaceRoots": [], "config": disabled}
+        overrides: dict[str, Any] = {key: {name: {"enabled": False} for name in (config.get(key) or {})}
+                                     for key in ("mcp_servers", "plugins")}
+        if "model_context_window" in profile:
+            if not runner._review_valid_window(profile["model_context_window"]):
+                raise ValueError("Invalid reader model_context_window")
+            overrides["model_context_window"] = profile["model_context_window"]
+        params: dict[str, Any] = {"cwd": self.work.name, "sandbox": "read-only", "approvalPolicy": "never",
+                                  "runtimeWorkspaceRoots": [], "config": overrides}
+        if "model" in profile:
+            if not isinstance(profile["model"], str) or not profile["model"].strip():
+                raise ValueError("Invalid reader model")
+            params["model"] = profile["model"]
         if prior:
             result = self.call("thread/resume", threadId=prior, excludeTurns=True, **params)
         else:
-            result = self.call("thread/start", environments=[], developerInstructions=instructions, **params)
+            result = self.call("thread/start", environments=[], developerInstructions=profile["developer_instructions"],
+                               **params)
+        if "model" in params and result.get("model") != params["model"]:
+            raise ValueError("Codex returned a different reader model")
         self.thread = result["thread"]["id"]
         if (not self.thread or (prior and self.thread != prior) or result.get("environments")
                 or result.get("sandbox", {}).get("type") != "readOnly"):
@@ -240,6 +251,13 @@ def deliver(host: AppServer, sid: str, agent: str, round_id: str) -> dict[str, A
             return state
 
 
+def capture_summary(capture: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
+    result = {**capture, "paraphrase": report["paraphrase"]}
+    if "all_clear" in report:
+        result["all_clear"] = report["all_clear"]
+    return result
+
+
 def finalize(host: AppServer, state: dict[str, Any], round_id: str, shard: str, ordering: str) -> dict[str, Any]:
     role, sid, agent = state["reviewer"], state["session_id"], state["agent_id"]
     if state.get("pending_chunk"):
@@ -281,7 +299,8 @@ def finalize(host: AppServer, state: dict[str, Any], round_id: str, shard: str, 
         kind = "review-monitor" if role == "monitor" else role
         diagnosis = runner.detect_truncated_agent_output(reply, agent_kind=kind)
         if not diagnosis["truncated"] and request.get("context_receipt") == receipt:
-            return checked(runner.capture_review_output(role, reply, round_id, shard=shard, ordering=ordering))
+            capture = checked(runner.capture_review_output(role, reply, round_id, shard=shard, ordering=ordering))
+            return capture_summary(capture, request)
         if retry:
             raise ValueError("Reviewer did not return a valid final envelope and receipt")
         retry = True
@@ -322,7 +341,7 @@ def collect(role: str, round_id: str, prompts: dict[str, Any], *, shard: str = "
             profile = Path(".codex/agents/review-reader.toml").read_bytes()
             if hashlib.sha256(profile).hexdigest() != row["capability"]["profile_hash"]:
                 raise ValueError("Reader profile changed")
-            instructions = tomllib.loads(profile.decode())["developer_instructions"]
+            reader_profile = tomllib.loads(profile.decode())
             prior = ""
             active = row.get("context_active", {}).get(key)
             if active:
@@ -338,10 +357,11 @@ def collect(role: str, round_id: str, prompts: dict[str, Any], *, shard: str = "
                 if witness:
                     report = runner._read_review_shard(directory, witness)
                     if not runner._review_delivery_problem(row, role, report, ordering, shard):
-                        return {"status": "success", "reviewer": role, "round_id": round_id, "reused": True}
+                        return capture_summary({"status": "success", "reviewer": role,
+                                                "round_id": round_id, "reused": True}, report)
             try:
                 with host_factory() as host:
-                    thread = host.start(prior, instructions)
+                    thread = host.start(prior, reader_profile)
                     if prior and prior != thread:
                         raise ValueError("Codex switched readers on resume")
                     agent = PREFIX + thread

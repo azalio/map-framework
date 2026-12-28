@@ -31370,11 +31370,6 @@ def _review_codex_window(config: dict[str, Any]) -> int:
         return int(raw)
     if _review_valid_window(config.get("context_window_tokens")):
         return int(config["context_window_tokens"])
-    # Only the current thread of an inheriting reader can supply a larger window.
-    thread = os.environ.get("CODEX_THREAD_ID", "")
-    if (os.environ.get("MAP_REVIEW_HOST") != "codex"
-            or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}", thread)):
-        return REVIEW_DEFAULT_WINDOW
     try:
         profile = Path(".codex/agents/review-reader.toml")
         if profile.is_symlink():
@@ -31382,7 +31377,11 @@ def _review_codex_window(config: dict[str, Any]) -> int:
         reader = tomllib.loads(profile.read_text(encoding="utf-8"))
         if _review_valid_window(reader.get("model_context_window")):
             return int(reader["model_context_window"])
-        if "model" in reader:
+        # A separate app-server process does not inherit the parent thread's model.
+        thread = os.environ.get("CODEX_THREAD_ID", "")
+        if ("model" in reader or os.environ.get("MAP_CODEX_REVIEW_TRANSPORT") != "native"
+                or os.environ.get("MAP_REVIEW_HOST") != "codex"
+                or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}", thread)):
             return REVIEW_DEFAULT_WINDOW
         date = datetime.fromtimestamp(int(thread.replace("-", "")[:12], 16) / 1000)
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")

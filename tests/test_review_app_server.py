@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.review_paraphrase_helpers import with_paraphrase
+from tests.review_paraphrase_helpers import PARAPHRASE, with_paraphrase
 from tests.test_review_context_delivery import repository as _repository
 from tests.test_review_trusted_policy import SCRIPTS, runner
 
@@ -70,9 +70,9 @@ class Reader:
     def __exit__(self, *_):
         pass
 
-    def start(self, prior, instructions):
+    def start(self, prior, profile):
         self.started.append(prior)
-        assert "read-only" in instructions
+        assert "read-only" in profile["developer_instructions"]
         return prior or "01941f29-7c00-7000-8000-000000000001"
 
     def turn(self, text):
@@ -121,6 +121,72 @@ def test_interrupted_reader_resumes_and_captures_with_one_invocation(review, mon
     assert all(session["offsets"][key] == value["bytes"] for key, value in session["required"].items())
     again = adapter.collect("monitor", "r", prompts, host_factory=lambda: pytest.fail("duplicate dispatch"))
     assert again["status"] == "success" and again["reused"]
+    assert result["paraphrase"] == again["paraphrase"] == PARAPHRASE
+
+
+@pytest.mark.parametrize("wrong_model", [False, True])
+def test_reader_profile_reaches_start_and_resume(review, monkeypatch, tmp_path, wrong_model):
+    profile = Path(".codex/agents/review-reader.toml")
+    profile.write_text('model = "test-reader"\nmodel_context_window = 400000\n' + profile.read_text())
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("MAP_REVIEW_CONTEXT_WINDOW_TOKENS", raising=False)
+    prompts = prepare()
+    adapter = importlib.import_module("map_review_codex")
+    calls = []
+
+    class Server(Reader, adapter.AppServer):
+        work = tmp_path
+        start = adapter.AppServer.start
+
+        def send(self, value):
+            assert value["method"] == "initialized"
+
+        def call(self, method, **params):
+            if method == "initialize":
+                return {}
+            if method == "config/read":
+                return {"config": {"mcp_servers": {"tools": {}}}}
+            calls.append((method, params))
+            return {"thread": {"id": "01941f29-7c00-7000-8000-000000000001"},
+                    "model": "other" if wrong_model else "test-reader", "sandbox": {"type": "readOnly"}}
+
+    host = Server()
+    if wrong_model:
+        with pytest.raises(ValueError, match="different reader model"):
+            adapter.collect("monitor", "r", prompts, host_factory=lambda: host)
+        assert not host.messages and not current()["receipts"]
+        return
+    assert adapter.collect("monitor", "r", prompts, host_factory=lambda: host)["status"] == "success"
+    assert current()["context_budget_tokens"] == 300000
+    assert [method for method, _ in calls] == ["thread/start", "thread/resume"]
+    for _, params in calls:
+        assert params["model"] == "test-reader"
+        assert params["config"]["model_context_window"] == 400000
+        assert params["config"]["mcp_servers"]["tools"] == {"enabled": False}
+
+
+def test_adversarial_parent_can_check_misread_before_aggregation(review):
+    class Blind(Reader):
+        def turn(self, text):
+            message = json.loads(text)
+            if message["type"] == "finalize":
+                return json.dumps(with_paraphrase({
+                    "reviewer": "blind", "all_clear": True, "all_clear_rationale": "Checked the diff",
+                    "findings": [], "checks_performed": ["read diff"],
+                    "context_receipt": message["context_receipt"],
+                    "paraphrase": {**PARAPHRASE, "change": "The change deletes code.py."},
+                }))
+            return super().turn(text)
+
+    adapter = importlib.import_module("map_review_codex")
+    host = Blind()
+    prompts = prepare("--adversarial")
+    result = adapter.collect("blind", "r", prompts, host_factory=lambda: host)
+    assert result["paraphrase"]["change"] == "The change deletes code.py."
+    again = adapter.collect("blind", "r", prompts, host_factory=lambda: pytest.fail("duplicate dispatch"))
+    assert again["reused"] and again["paraphrase"] == result["paraphrase"]
+    assert result["all_clear"] is again["all_clear"] is True
+    assert "default:adversarial" not in current()["receipts"]
 
 
 def test_wrong_role_is_rejected_before_launch(review):
@@ -151,8 +217,8 @@ def test_host_must_confirm_exact_completed_turn():
 
 def test_replacement_thread_cannot_acknowledge_interrupted_batch(review):
     class Replacement(Reader):
-        def start(self, prior, instructions):
-            return "01941f29-7c00-7000-8000-000000000002" if prior else super().start(prior, instructions)
+        def start(self, prior, profile):
+            return "01941f29-7c00-7000-8000-000000000002" if prior else super().start(prior, profile)
 
     adapter = importlib.import_module("map_review_codex")
     host = Replacement()

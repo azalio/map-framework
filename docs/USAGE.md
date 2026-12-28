@@ -644,7 +644,9 @@ Use the native transport for adaptive chunks or a native file reader.
 
 Unless you set a byte limit, MAP estimates how much context each reader needs for a new Codex review. A 200,000-token window gives each reader a budget of 150,000 tokens. The remaining 25% leaves room for host instructions, analysis and the final report.
 
-Set `MAP_REVIEW_CONTEXT_WINDOW_TOKENS` to the reader’s window if you know it. Otherwise MAP checks `review.context_window_tokens` on the trusted default branch. In Codex it can use the reader profile’s `model_context_window` or the current thread’s reported window when the reader inherits the model. If neither is available, MAP assumes 200,000 tokens.
+Set `MAP_REVIEW_CONTEXT_WINDOW_TOKENS` to the reader’s window if you know it. Otherwise MAP checks `review.context_window_tokens` on the trusted default branch, then `model_context_window` in the reader profile. Only native readers that inherit the parent’s model can use the parent thread’s reported window. If the window is unknown, MAP assumes 200,000 tokens.
+
+The adapter passes the profile’s `model` and `model_context_window` to `app-server` when it starts or resumes a thread. Check that the model supports this window. The environment variable and the trusted branch setting control the budget for shard planning and prompt validation. They leave the model’s window unchanged.
 
 With token budgeting, `begin_review_run` reports the limit in `context_budget_tokens`. Each prompt entry reports the local estimate in `context_transport.estimated_tokens`. The provider may count tokens differently. Resuming a round preserves its window and shard assignments. To change the window, finish the current round or explicitly abandon it as described under “Stale-round recovery” above. Then start a new round.
 

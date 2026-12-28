@@ -100,7 +100,11 @@ with its ID and a reason. A review outside the harness cannot supply a ledger ve
 
 Read `review_transport` from the admission result. New Codex rounds use `app-server` by default. To use native subagents, set `MAP_CODEX_REVIEW_TRANSPORT=native` before admission. A resumed round keeps its transport. Rounds created before this change use native readers.
 
-For `app-server`, pipe the successful prompt builder’s JSON to the adapter once per scheduled reviewer and enabled complexity lens. Pass the admitted round and the builder’s shard. For compare mode run each role twice, with `--ordering default` and `--ordering reverse`. Otherwise omit `--ordering`. Run independent roles concurrently when possible. The adapter loads only the role’s registered resources, verifies the completed turn against its stored input and records each ACK. It sends the finalization token in a separate turn, validates the response and captures the report. The optional lens returns text. Skip native dispatch and individual capture. In normal reviews continue with Step A.3. In adversarial reviews continue with Step B.adversarial.3 to build and capture the aggregate using `--from-captures`.
+For `app-server`, pipe the successful prompt builder’s JSON to the adapter once per scheduled reviewer and enabled complexity lens. Pass the admitted round and the builder’s shard. For compare mode run each role twice, with `--ordering default` and `--ordering reverse`. Otherwise omit `--ordering`. Run independent roles concurrently when possible. The adapter loads only the role’s registered resources, verifies the completed turn against its stored input and records each ACK. It sends the finalization token in a separate turn, validates the response and captures the report. The optional lens returns text. Skip native dispatch and individual capture. The adapter returns each captured report’s `paraphrase`, including when it reuses a capture. In normal reviews continue with Step A.3.
+
+In adversarial reviews, perform the intent check in Step B.adversarial.2 before aggregation. Compare each `paraphrase` with the PR or task intent for every shard and ordering. If a reviewer misread the change, keep the evidence for a `paraphrase_mismatch` objection on each of that reviewer’s findings. If that reviewer returned `all_clear`, stop and report INCOMPLETE. Repeating the command would reuse the same report. After the operator clarifies the review inputs, use `abandon_review_round` with the pending round ID and a reason, then start a fresh round.
+
+Otherwise, in Step B.adversarial.3 build and capture the aggregate using `--from-captures`. Record the objections once the ledger assigns finding IDs.
 
 Use the prompt JSON from Step A.2 for normal reviews and Step B.adversarial.0 for adversarial reviews. Set `REVIEWER_ROLE` to the scheduled role. Pass `SHARD` only for a sharded round.
 
@@ -823,8 +827,8 @@ The finding is not dismissed: it stays counted, gets `paraphrase_recheck=true` (
 the evidence in `paraphrase_recheck_evidence`) and escalates for a human re-check.
 The recheck is stored apart from the finding's single ordinary objection, so a
 downgrade and a paraphrase recheck on the same finding both apply, in either order. A misreading reviewer that returned `all_clear` has no
-finding to mark; its clean result proves nothing, so re-dispatch it with the correct
-intent and re-capture before writing the ledger. There is no automatic judge of
+finding to mark; its clean result proves nothing[% if PROVIDER == "codex" %]. For `app-server`, follow [Codex transport](#codex-transport) when a reviewer misreads the task and returns `all_clear`. Only native readers can repeat the review in the same round.[% else %], so re-dispatch it with the correct
+intent and re-capture before writing the ledger.[% endif %] There is no automatic judge of
 paraphrase quality — the comparison stays with the parent or the human.
 
 ### Evidence validation in the admitted round

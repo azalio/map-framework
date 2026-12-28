@@ -136,6 +136,9 @@ def test_read_verified_window_from_current_thread_only(repo, monkeypatch):
     log = day / f"rollout-2025-01-01T00-00-00-{thread}.jsonl"
     event = {"type": "event_msg", "payload": {"type": "token_count", "info": {"model_context_window": 500000}}}
     log.write_text(json.dumps(event) + "\n")
+    monkeypatch.delenv("MAP_CODEX_REVIEW_TRANSPORT", raising=False)
+    assert runner._review_codex_window({}) == 200000
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     assert runner._review_codex_window({}) == 500000
     assert runner._review_codex_window({"context_window_tokens": 250000}) == 250000
     monkeypatch.setenv(WINDOW, "300000")
