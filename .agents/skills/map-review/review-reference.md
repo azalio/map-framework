@@ -94,9 +94,29 @@ If `write_review_verdict_ledger` fails, correct or recapture the reviewer output
 If the operator decides to stop pursuing a pending round, use `abandon_review_round`
 with its ID and a reason. A review outside the harness cannot supply a ledger verdict or approval.
 
+## Codex transport
+
+Read `review_transport` from the admission result. New Codex rounds use `app-server` by default. To use native subagents, set `MAP_CODEX_REVIEW_TRANSPORT=native` before admission. A resumed round keeps its transport. Rounds created before this change use native readers.
+
+For `app-server`, pipe the successful prompt builder’s JSON to the adapter once per scheduled reviewer and enabled complexity lens. Pass the admitted round and the builder’s shard. For compare mode run each role twice, with `--ordering default` and `--ordering reverse`. Otherwise omit `--ordering`. Run independent roles concurrently when possible. The adapter loads only the role’s registered resources, verifies the completed turn against its stored input and records each ACK. It sends the finalization token in a separate turn, validates the response and captures the report. The optional lens returns text. Skip native dispatch and individual capture. In normal reviews continue with Step A.3. In adversarial reviews continue with Step B.adversarial.3 to build and capture the aggregate using `--from-captures`.
+
+Use the prompt JSON from Step A.2 for normal reviews and Step B.adversarial.0 for adversarial reviews. Set `REVIEWER_ROLE` to the scheduled role. Pass `SHARD` only for a sharded round.
+
+```bash
+BRANCH=$(python3 .map/scripts/map_utils.py branch) || exit 1
+REVIEW_ROUND_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["round_id"])' ".map/$BRANCH/review-mode.json") || exit 1
+printf '%s' "${ADV_PROMPTS_JSON:-$REVIEW_PROMPTS_JSON}" | python3 .map/scripts/map_review_codex.py \
+  --reviewer "$REVIEWER_ROLE" --round-id "$REVIEW_ROUND_ID" \
+  ${SHARD:+--shard "$SHARD"} ${ORDERING_LABEL:+--ordering "$ORDERING_LABEL"}
+```
+
+If delivery fails, rerun the same command with the same prompt builder output. The adapter resumes its saved thread. If a required report is missing, report INCOMPLETE. If the advisory lens fails, report its advice as unavailable. Never switch transports mid-round. Keep the reports from the other roles.
+
+In native mode, follow [Native collection](review-reference.md#native-collection).
+
 ## Native collection
 
-Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harnesses that use this skill. Codex launches `review-reader` with `spawn_agent`. Other harnesses use their own read-only subagents. A named profile is optional for `native`. The ledger records the available profile and marks runtime isolation `unverified`. This permits `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
+Use `MAP_REVIEW_HOST=codex` in Codex and `MAP_REVIEW_HOST=native` in other harnesses that use this skill. In native mode, Codex launches `review-reader` with `spawn_agent`. Other harnesses use their own read-only subagents. A named profile is optional for `native`. The ledger records the available profile and marks runtime isolation `unverified`. This permits `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
 
 1. For each admitted ordering and shard, run `python3 .map/scripts/map_step_runner.py`
    with `build_review_prompts --review-preferences "<preferences>"` or, instead,
@@ -272,8 +292,10 @@ logs longer than 16 Ki characters are shortened in the prompt; the full log is t
 with its real base and current content (`status: changed_generated_skipped`).
 
 Each reviewer's required context (manifest, prompt, `diff`, inventory, sources, artifacts) must
-fit `review.context_budget_bytes` (trusted config; env `MAP_REVIEW_CONTEXT_BUDGET_BYTES`; default
-512 KiB for Codex including its rubric reserve, 384 KiB otherwise). Explicit limits are total caps.
+fit `review.context_budget_bytes` (trusted config, env `MAP_REVIEW_CONTEXT_BUDGET_BYTES`).
+The default byte limit is 384 KiB for other providers. For Codex it starts at 512 KiB and grows in proportion to windows above 200,000 tokens. Explicit byte limits remain absolute.
+
+For Codex without an explicit byte limit, check `context_window_tokens` and `context_budget_tokens` in the admission result. MAP reserves 25% of the window and estimates each reader’s input from the serialized resources. The window defaults to 200,000 tokens if unknown. Set `MAP_REVIEW_CONTEXT_WINDOW_TOKENS` before admission to specify the window. An explicit byte limit selects byte-only planning. A resumed round keeps its original token budget. If `review_context_token_budget_exceeded` occurs, check the reader’s window or split the change.
 `begin_review_run` reports `context_budget_bytes` and, when changed, `previous_context_budget_bytes`.
 Re-export an override in a new shell to retain it. Admission estimates bytes before consent and returns
 `stop_reason: review_context_budget_exceeded` with `total`, `budget`, `top_paths` and `hints`

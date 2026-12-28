@@ -24,7 +24,7 @@ patch is required. Do not downgrade ownership defects to file moves. A finding t
 fill all five appears in `contract_incomplete` and stays in `ledger_findings`.
 It is not counted as a proved defect; IMPORTANT/CRITICAL incompleteness still
 requires escalation and prevents PROCEED.
-Follow [Native collection](review-reference.md#native-collection). In other harnesses, use the active harness’s equivalent of `spawn_agent` and `followup_task`.
+For Codex, follow [Codex transport](review-reference.md#codex-transport). For other harnesses, follow [Native collection](review-reference.md#native-collection). In other harnesses, use the active harness’s equivalent of `spawn_agent` and `followup_task`.
 
 ## Step B.adversarial.0: Build adversarial review prompts
 
@@ -57,6 +57,7 @@ SECURITY_PROMPT=$(printf '%s' "$ADV_PROMPTS_JSON" | python3 -c 'import json,sys;
 # Dispatch only scheduled roles.
 # <n> increments on every dispatch in the run.
 
+Use the adapter command instead of the native calls below for `app-server`.
 spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_blind_<n>", message=BLIND_PROMPT)
 spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_edge_case_<n>", message=EDGE_PROMPT)  # when scheduled
 spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_acceptance_<n>", message=ACCEPTANCE_PROMPT)

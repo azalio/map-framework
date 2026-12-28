@@ -608,6 +608,7 @@ def test_vc_codex_round_defaults_to_chunk_delivery(repository):
 
 
 def test_codex_file_reader_replays_bound_pointer_after_restart(repository, monkeypatch):
+    monkeypatch.setenv('MAP_CODEX_REVIEW_TRANSPORT', 'native')
     monkeypatch.setenv('MAP_CODEX_REVIEW_FILE_READER', '1')
     (repository / 'code.py').write_text(''.join(f'value_{i} = {i}\n' for i in range(1500)))
     entry = prepare()['monitor']
@@ -633,6 +634,7 @@ def test_codex_file_reader_replays_bound_pointer_after_restart(repository, monke
 
 
 def test_codex_chunk_round_does_not_switch_on_resume(repository, monkeypatch):
+    monkeypatch.setenv('MAP_CODEX_REVIEW_TRANSPORT', 'native')
     del repository
     monkeypatch.delenv('MAP_CODEX_REVIEW_FILE_READER', raising=False)
     entry = prepare()['monitor']

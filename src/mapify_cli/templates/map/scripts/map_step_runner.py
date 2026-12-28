@@ -439,6 +439,8 @@ REVIEW_REPORT_MANIFEST_BYTES = 512
 # Codex prompts include the bundled Monitor and Predictor rubrics.
 REVIEW_ROLE_RUBRIC_RESERVE_BYTES = 128 * 1024
 REVIEW_CONTEXT_BUDGET_ENV = "MAP_REVIEW_CONTEXT_BUDGET_BYTES"
+REVIEW_DEFAULT_WINDOW = 200_000
+REVIEW_CHUNK_HEADER_TOKENS = 320
 # Safety ceiling against runaway shard plans; admission otherwise takes the shard count the measured
 # plan needs. An explicit operator cap (env or trusted review.max_shards) replaces it.
 REVIEW_MAX_SHARDS = 64
@@ -12047,9 +12049,6 @@ def begin_review_run(
         return {"status": "error", "message": error}
     open_rounds = [row for row in prior.get("convergence", {}).get("rounds", []) if not _review_round_terminal(row)]
     last_round = (prior.get("convergence", {}).get("rounds") or [None])[-1]
-    budget = _review_context_budget(review_config, provider)
-    # Previous limits are diagnostic only. Never let a ledger value override trusted policy.
-    budget_info = {"context_budget_bytes": budget}
     resumed_row = None
     if round_id:
         resumed_row = next((row for row in rounds_prior if row["round_id"] == round_id), None)
@@ -12058,6 +12057,23 @@ def begin_review_run(
     elif prior.get("convergence", {}).get("outcome") == "awaiting_human":
         resumed_row = last_round
     budget_row = resumed_row or last_round or {}
+    window = 0
+    if resumed_row is not None:
+        window = _review_admitted_window(resumed_row)
+    elif provider == "codex" and not _review_byte_override(review_config):
+        window = _review_codex_window(review_config)
+    budget = _review_context_budget(review_config, provider, window=window)
+    budget_info = {"context_budget_bytes": budget}
+    transport = ""
+    if provider == "codex":
+        if resumed_row is not None:
+            transport = resumed_row.get("review_transport", "native")
+        else:
+            transport = os.environ.get("MAP_CODEX_REVIEW_TRANSPORT", "app-server")
+        if transport not in ("app-server", "native"):
+            return {"status": "error", "message": "MAP_CODEX_REVIEW_TRANSPORT must be app-server or native"}
+    if window:
+        budget_info.update(context_window_tokens=window, context_budget_tokens=window * 3 // 4)
     previous_budget = budget_row.get("last_context_budget_bytes")
     # On a new admission also flag a different original cap, even after a resume at today's limit.
     if type(previous_budget) is not int or previous_budget <= 0 or (not resumed_row and previous_budget == budget):
@@ -12077,7 +12093,10 @@ def begin_review_run(
     if "required_files" in target and not open_rounds and not reuses_admission:
         skipped_paths = {item["path"] for item in coverage_skips}
         admitted_paths = [name for name in target["required_files"] if name not in skipped_paths]
-        sizes = _review_required_bytes(target, admitted_paths, review_config)
+        token_sizes: dict[str, int] = {}
+        sizes = _review_required_bytes(target, admitted_paths, review_config,
+                                       token_sizes=token_sizes if window else None,
+                                       diff_only="blind" in scheduled_reviewers)
         # Intent: plan against the measured per-shard, per-role non-source bytes, never below the default floor.
         measure = _review_overhead_model(
             target, provider, scheduled_reviewers, branch_dir.name, admitted_paths,
@@ -12091,7 +12110,7 @@ def begin_review_run(
         planned_error, planned = _review_plan_admission(
             target, sizes, budget, review_config, measure,
             planned_carried,
-            scheduled_reviewers, review_mode)
+            scheduled_reviewers, review_mode, token_sizes=token_sizes, token_budget=window * 3 // 4)
         if planned_error:
             return {**planned_error, **budget_info}
         shard_plan = [{"id": f"s{index:02d}", "files": files, "bytes": sum(sizes[name] for name in files)}
@@ -12168,6 +12187,11 @@ def begin_review_run(
                "target": target, "policy_hash": policy_hash,
                "capability": _review_capability(dict(payload)), "receipts": {}}
         row["context_budget_bytes"] = budget
+        if transport:
+            row["review_transport"] = transport
+        if window:
+            row["context_window_tokens"] = window
+            row["context_budget_tokens"] = window * 3 // 4
         # Store once outside the mutable ledger. A recheck can follow several partial writes.
         admitted_carried = (planned_carried if planned_carried is not None
                             else _review_carried_findings(prior, target=target, policy_hash=policy_hash))
@@ -16453,6 +16477,8 @@ def _review_shard_summary(row: dict[str, Any]) -> dict[str, Any]:
     binding = row.get("binding", {})
     sessions = {"reviewer_sessions": _review_reviewer_sessions(
         len(shards or []), binding.get("scheduled_reviewers", []), binding.get("review_mode", "normal"))}
+    if binding.get("provider") == "codex":
+        sessions["review_transport"] = row.get("review_transport", "native")
     if not shards:
         return sessions
     return {"shard_ids": [item["id"] for item in shards], "shard_count": len(shards), **sessions,
@@ -19245,8 +19271,9 @@ def _prepare_review_context(
         if provider == "codex":
             # Pin the transport per manifest. A fresh shell must not change an
             # issued prompt or strand a pending file/chunk on resume.
-            batch = (previous.get("file_delivery") is True if previous is not None
-                     else os.environ.get("MAP_CODEX_REVIEW_FILE_READER") == "1")
+            batch = (previous.get("file_delivery") is True if previous is not None else
+                     row.get("review_transport", "native") == "native"
+                     and os.environ.get("MAP_CODEX_REVIEW_FILE_READER") == "1")
         request = {"type": "context_request", "context_id": context_id,
                    "resource_id": REVIEW_CONTEXT_BATCH_RESOURCE if batch else "manifest", "offset": 0}
         ack = {"type": "context_ack", "session_id": "<session_id>", "context_id": context_id,
@@ -19326,6 +19353,7 @@ def _prepare_review_context(
         )
         prepared[reviewer] = {**entry, "prompt": (original if inline else "") + protocol,
                               "context_transport": {"context_id": context_id, "round_id": row["round_id"],
+                                                    **({"route": row.get("review_transport", "native")} if provider == "codex" else {}),
                                                     **({"delivery": "file"} if batch and provider == "codex" else {}),
                                                     "manifest_bytes": metadata["bytes"],
                                                     "original_prompt_bytes": resources["prompt"]["bytes"]}}
@@ -19337,14 +19365,30 @@ def _prepare_review_context(
             "prompt_inline": inline, "runner_schema": REVIEW_CONTEXT_RUNNER_SCHEMA, "file_delivery": file_delivery,
             **({"shard": shard} if shard else {}),
         }
+    window = _review_admitted_window(row)
     budget = _review_context_budget(_review_trusted_config(row.get("target", {})),
-                                    row.get("binding", {}).get("provider", "unknown"))
+                                    row.get("binding", {}).get("provider", "unknown"), window=window)
     required_bytes = {}
+    token_budget = window * 3 // 4
+    required_tokens: dict[str, int] = {}
+    resource_tokens: dict[str, int] = {}
     for reviewer, entry in prepared.items():
         manifest_meta = row["context_manifests"][entry["context_transport"]["context_id"]]
         manifest_resources = json.loads(_review_context_read(directory, manifest_meta))["resources"]
         required_bytes[reviewer] = manifest_meta["bytes"] + sum(
             item["bytes"] for item in manifest_resources.values() if item.get("required", True))
+        if token_budget:
+            total = _review_text_tokens(entry["prompt"])
+            for name, item in {"manifest": manifest_meta, **manifest_resources}.items():
+                if not item.get("required", True) or (name == "prompt" and manifest_meta["prompt_inline"]):
+                    continue
+                digest = item["sha256"]
+                if digest not in resource_tokens:
+                    text = _review_context_read(directory, item).decode("utf-8")
+                    resource_tokens[digest] = _review_text_tokens(text) + _review_chunk_header_tokens(item["bytes"])
+                total += resource_tokens[digest]
+            required_tokens[reviewer] = total
+            entry["context_transport"]["estimated_tokens"] = total
     if any(size > budget for size in required_bytes.values()):
         # Intent: never hand out some prompts and not others; the whole fan-out stops.
         worst_reviewer = max(required_bytes, key=lambda name: required_bytes[name])
@@ -19369,6 +19413,8 @@ def _prepare_review_context(
                 "message": "A reviewer's required context exceeds the per-reviewer budget; no prompt was returned.",
                 "hints": ["Split the change into smaller reviews.",
                           f"Raise review.context_budget_bytes in the trusted .map/config.yaml or set {REVIEW_CONTEXT_BUDGET_ENV}."]}
+    if any(total > token_budget for total in required_tokens.values()):
+        return _review_token_error(token_budget, required_tokens)
     error = _review_prompt_size_error(branch, prepared)
     if error:
         return error
@@ -19491,6 +19537,8 @@ def serve_review_context(
         session = _review_delivery_session(row, session_id, agent_id)
         if session["context_id"] != context_id or session["reviewer"] != reviewer:
             raise ValueError("Context request does not belong to this delivery session")
+        if (session.get("pending") or {}).get("type") == "app_server_batch":
+            raise ValueError("Resume the pending Codex batch before requesting more context")
     if codex_read and (session is None or delivery != "chunk" or row["binding"].get("provider") != "codex"):
         raise ValueError("Codex reads require a bound chunk delivery session")
     embedded = request.get("ack")
@@ -19982,10 +20030,18 @@ def bind_review_context(
     ordering = ordering or "default"
     session_id = _review_session_id(round_id, context_id, reviewer, ordering, agent_id)
     shard = registered.get("shard", "")
+    app_thread = agent_id.startswith("app-server:")
+    if app_thread:
+        if row.get("review_transport") != "app-server" or row["binding"]["provider"] != "codex":
+            raise ValueError("This round does not use a Codex app-server")
+        if any(sid != session_id and other["agent_id"] == agent_id
+               for sid, other in row.get("context_sessions", {}).items()):
+            raise ValueError("A Codex thread may only receive one review context and ordering")
+    inline = registered["prompt_inline"] and not app_thread
     session = row.setdefault("context_sessions", {}).setdefault(session_id, {
         **({"shard": shard} if shard else {}),
         "context_id": context_id, "reviewer": reviewer, "agent_id": agent_id, "ordering": ordering,
-        "required": required, "available": available, "offsets": ({"prompt": required["prompt"]["bytes"]} if registered["prompt_inline"] else {}),
+        "required": required, "available": available, "offsets": ({"prompt": required["prompt"]["bytes"]} if inline else {}),
         "pending": None,
     })
     row.setdefault("context_active", {})[_review_session_key(ordering, reviewer, shard)] = session_id
@@ -20060,6 +20116,11 @@ def _review_apply_ack(
     if key != session.get("pending") or start != prefix:
         raise ValueError("Acknowledgment is not the current pending chunk")
     session["offsets"][resource] = end
+    return _review_commit_offsets(directory, ledger, row, session, session_id)
+
+
+def _review_commit_offsets(directory: Path, ledger: dict[str, Any], row: dict[str, Any],
+                           session: dict[str, Any], session_id: str) -> dict[str, Any]:
     session["pending"] = None
     if all(session["offsets"].get(name, 0) == item["bytes"] for name, item in session["required"].items()):
         session.setdefault("finalization_token", os.urandom(24).hex())
@@ -20079,6 +20140,8 @@ def _review_delivery_guidance(row: dict[str, Any], reviewer: str, ordering: str,
     state = _review_delivery_state(session_id, session)
     pending = session.get("pending")
     if isinstance(pending, dict):
+        if pending.get("type") == "app_server_batch":
+            return " Next step: resume this reviewer with map_review_codex.py."
         if pending.get("type") == "context_file":
             ack = {"type": "context_ack", "session_id": session_id, "context_id": session["context_id"],
                    "resource_id": pending["resource_id"], "sha256": pending["sha256"],
@@ -31268,15 +31331,98 @@ def _review_trusted_config(target: dict[str, Any], *, strict: bool = False) -> d
     return review if isinstance(review, dict) else {}
 
 
-def _review_context_budget(review_config: dict[str, Any], provider: str = "unknown") -> int:
-    """Total required bytes one reviewer may consume: env, trusted config, then the default."""
+def _review_byte_override(review_config: dict[str, Any]) -> int:
     def positive(value: Any) -> int:
-        if isinstance(value, str) and _review_plain_digits(value.strip()):
+        if isinstance(value, str) and len(value.strip()) <= 18 and _review_plain_digits(value.strip()):
             value = int(value.strip())
         return value if type(value) is int and value > 0 else 0
 
-    return (positive(os.environ.get(REVIEW_CONTEXT_BUDGET_ENV)) or positive(review_config.get("context_budget_bytes"))
-            or REVIEW_CONTEXT_BUDGET_BYTES + (REVIEW_ROLE_RUBRIC_RESERVE_BYTES if provider == "codex" else 0))
+    return positive(os.environ.get(REVIEW_CONTEXT_BUDGET_ENV)) or positive(review_config.get("context_budget_bytes"))
+
+
+def _review_context_budget(review_config: dict[str, Any], provider: str = "unknown", *, window: int = 0) -> int:
+    default = REVIEW_CONTEXT_BUDGET_BYTES
+    if provider == "codex":
+        default = (default + REVIEW_ROLE_RUBRIC_RESERVE_BYTES) * max(REVIEW_DEFAULT_WINDOW, window) // REVIEW_DEFAULT_WINDOW
+    return _review_byte_override(review_config) or default
+
+
+def _review_valid_window(value: Any) -> bool:
+    return type(value) is int and 2 <= value <= 10_000_000
+
+
+def _review_admitted_window(row: dict[str, Any]) -> int:
+    if "context_window_tokens" not in row and "context_budget_tokens" not in row:
+        return 0
+    window = row.get("context_window_tokens")
+    budget = row.get("context_budget_tokens")
+    if (not isinstance(window, int) or not _review_valid_window(window)
+            or type(budget) is not int or budget != window * 3 // 4):
+        raise ValueError("Invalid admitted review context window or token budget")
+    return window
+
+
+def _review_codex_window(config: dict[str, Any]) -> int:
+    import tomllib
+
+    raw = os.environ.get("MAP_REVIEW_CONTEXT_WINDOW_TOKENS", "").strip()
+    if len(raw) <= 8 and _review_plain_digits(raw) and _review_valid_window(int(raw)):
+        return int(raw)
+    if _review_valid_window(config.get("context_window_tokens")):
+        return int(config["context_window_tokens"])
+    # Only the current thread of an inheriting reader can supply a larger window.
+    thread = os.environ.get("CODEX_THREAD_ID", "")
+    if (os.environ.get("MAP_REVIEW_HOST") != "codex"
+            or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}", thread)):
+        return REVIEW_DEFAULT_WINDOW
+    try:
+        profile = Path(".codex/agents/review-reader.toml")
+        if profile.is_symlink():
+            return REVIEW_DEFAULT_WINDOW
+        reader = tomllib.loads(profile.read_text(encoding="utf-8"))
+        if _review_valid_window(reader.get("model_context_window")):
+            return int(reader["model_context_window"])
+        if "model" in reader:
+            return REVIEW_DEFAULT_WINDOW
+        date = datetime.fromtimestamp(int(thread.replace("-", "")[:12], 16) / 1000)
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        directory = home / "sessions" / date.strftime("%Y/%m/%d")
+        logs = list(directory.glob(f"rollout-*-{thread}.jsonl"))
+        if len(logs) != 1 or logs[0].is_symlink() or not logs[0].is_file():
+            return REVIEW_DEFAULT_WINDOW
+        with logs[0].open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, 2) - 512 * 1024))
+            for line in reversed(stream.read().splitlines()):
+                if b'"token_count"' not in line:
+                    continue
+                event = json.loads(line)
+                payload = event.get("payload")
+                if event.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count":
+                    info = payload.get("info")
+                    value = info.get("model_context_window") if isinstance(info, dict) else None
+                    return value if isinstance(value, int) and _review_valid_window(value) else REVIEW_DEFAULT_WINDOW
+    except (OSError, ValueError, OverflowError, AttributeError):
+        pass
+    return REVIEW_DEFAULT_WINDOW
+
+
+# Count short words, digit groups and escaped punctuation in the serialized reader input.
+_REVIEW_TOKEN_PIECES = re.compile(r" ?[a-zA-Z]{1,8}|[0-9]{1,3}| +(?= )|\\| ?[^\\a-zA-Z0-9 ]{1,3}| ")
+
+
+def _review_text_tokens(text: str) -> int:
+    wire = json.dumps(text, ensure_ascii=True)
+    return max(len(_REVIEW_TOKEN_PIECES.findall(wire)), math.ceil(len(wire) / 4))
+
+
+def _review_chunk_header_tokens(size: int) -> int:
+    return REVIEW_CHUNK_HEADER_TOKENS * math.ceil(size / 8192)
+
+
+def _review_token_error(limit: int, required: dict[str, int]) -> dict[str, Any]:
+    return {"status": "error", "stop_reason": "review_context_token_budget_exceeded",
+            "context_budget_tokens": limit, "required_tokens": required,
+            "message": "The estimated reader input exceeds the token budget. Split the change or check the reader window."}
 
 
 def _review_window_config(review_config: dict[str, Any]) -> tuple[int, int]:
@@ -31471,17 +31617,24 @@ def _review_source_json_size(
 
     The line mapping and the windowed form come from the same functions the bundle uses, so sizes are exact.
     """
+    return _review_source_cost(base_raw, current_raw, has_base_ref, full_max, context, False)[0]
+
+
+def _review_source_cost(base_raw: bytes, current_raw: bytes, has_base_ref: bool, full_max: int,
+                        context: int, count_tokens: bool) -> tuple[int, int]:
     try:
         if b"\0" in base_raw or b"\0" in current_raw:
             raise UnicodeError("binary")
         base_text, current_text = base_raw.decode("utf-8"), current_raw.decode("utf-8")
     except UnicodeError:
-        return sum(4 * ((len(raw) + 2) // 3) + 2 for raw in (base_raw, current_raw)) + 2
+        size = sum(4 * ((len(raw) + 2) // 3) + 2 for raw in (base_raw, current_raw)) + 2
+        return size, size
     mapping = _review_line_mapping(base_text, current_text) if has_base_ref else []
     windowed = _review_windowed_fields(base_text, current_text, mapping, full_max, context) if has_base_ref else None
-    if windowed is not None:
-        return _review_json_size(windowed, sort_keys=True)
-    return _review_json_size(base_text) + _review_json_size(current_text) + _review_json_size(mapping, sort_keys=True)
+    parts = [windowed] if windowed is not None else [base_text, current_text, mapping]
+    serialized = [_review_json_text(item, sort_keys=True) for item in parts]
+    return (sum(len(text.encode("utf-8")) for text in serialized),
+            sum(_review_text_tokens(text) for text in serialized) if count_tokens else 0)
 
 
 # Per-path JSON envelope plus its manifest entry (digests, path, flags).
@@ -31532,6 +31685,7 @@ def _review_utf8(raw: bytes) -> bool:
 
 def _review_required_bytes(
     target: dict[str, Any], paths: list[str], review_config: dict[str, Any] | None = None,
+    *, token_sizes: dict[str, int] | None = None, diff_only: bool = True,
 ) -> dict[str, int]:
     """Estimate each path's required context the way resources are serialized (not raw sizes).
 
@@ -31543,6 +31697,7 @@ def _review_required_bytes(
     full_max, context = _review_window_config(review_config or {})
     base = target.get("base", "")
     diff_sizes: dict[str, int] = {}
+    diff_tokens: dict[str, int] = {}
     # Intent: pair against the whole admitted scope, matching the attribution (skipped generated sides included).
     all_pairs = _review_rename_pairs(base, sorted({*paths, *target.get("required_files", [])}))
     renames = {new: old for new, old in all_pairs.items() if new in paths}
@@ -31558,11 +31713,15 @@ def _review_required_bytes(
             header = _review_diff_header_paths(os.fsdecode(part.split(b"\n", 1)[0]) + "\n")
             if header:
                 diff_sizes[header[1]] = len(part)
+                if token_sizes is not None:
+                    diff_tokens[header[1]] = _review_text_tokens(os.fsdecode(part))
     sizes = {}
     for name in paths:
         if name in moved_away:
             # Intent: the attribution keeps a tiny stub for the old side of a rename.
             sizes[name] = REVIEW_SOURCE_OVERHEAD_BYTES + 256
+            if token_sizes is not None:
+                token_sizes[name] = sizes[name]
             continue
         try:
             path = Path(name)
@@ -31570,8 +31729,10 @@ def _review_required_bytes(
         except OSError:
             current = b""
         base_raw = base_contents[renames.get(name, name)]
-        source_size = _review_source_json_size(base_raw, current, bool(base), full_max, context)
+        source_size, source_tokens = _review_source_cost(base_raw, current, bool(base), full_max, context,
+                                                         token_sizes is not None)
         diff_size = diff_sizes.get(name, (len(current) + current.count(b"\n") + 400) if name in added or not base_raw else 0)
+        diff_cost = diff_tokens.get(name, source_tokens + current.count(b"\n") if diff_size else 0)
         if (base and name in added and name not in renames and current and not Path(name).is_symlink()
                 and _review_stub_eligible_name(name) and _review_utf8(current)
                 and b"\0" not in current and _review_windowed_fields(
@@ -31581,8 +31742,12 @@ def _review_required_bytes(
             # hunks replaced by a stub for every reader that receives sources; diff-only readers keep the diff.
             stub = 2 * len(os.fsencode(name)) + 512
             text_size = max(source_size + stub + REVIEW_SOURCE_OVERHEAD_BYTES, diff_size)
+            tokens = max(source_tokens + stub, diff_cost if diff_only else 0)
         else:
             text_size = source_size + diff_size + REVIEW_SOURCE_OVERHEAD_BYTES
+            tokens = source_tokens + diff_cost
+        if token_sizes is not None:
+            token_sizes[name] = tokens + REVIEW_SOURCE_OVERHEAD_BYTES + _review_chunk_header_tokens(text_size)
         sizes[name] = text_size + _review_view_overhead(text_size)
     return sizes
 
@@ -31741,6 +31906,7 @@ def _review_overhead_model(
         if sensor_weak else 0
     )
     fixed_parts: list[tuple[str, str, dict[str, int]]] = []
+    fixed_tokens: dict[str, int] = {}
     for role, prompt, access in renders:
         base_parts = {"role_prompt": len(prompt.encode("utf-8"))}
         if provider == "codex" and "monitor" in scheduled_reviewers and role in {"monitor", "predictor"}:
@@ -31755,6 +31921,11 @@ def _review_overhead_model(
             base_parts["task_artifacts"] = len(frozen.encode("utf-8"))
         if sensor_resource_bytes and (role in {"monitor", "maintainer"} or (role == "security" and strict_gates)):
             base_parts["config_fence_signals"] = sensor_resource_bytes
+        if provider == "codex":
+            rubric = ROLE_RUBRICS.get(role, "") if "role_rubric" in base_parts else ""
+            other = sum(value for key, value in base_parts.items() if key not in {"role_rubric", "role_prompt"})
+            fixed_tokens[role] = (_review_text_tokens(prompt + rubric) + other // 2
+                                  + _review_chunk_header_tokens(sum(base_parts.values())))
         fixed_parts.append((role, access, base_parts))
 
     if hot_scope_pitfalls is not None and hot_scope_pitfalls_by_directory is not None:
@@ -31777,8 +31948,8 @@ def _review_overhead_model(
 
     def measure(carried: list[dict[str, Any]], shard_files: set[str] | None) -> dict[str, Any]:
         relevant = _review_carried_relevant(carried, shard_files, required_set)
-        trailer_bytes = len(("\n\n" + REVIEW_INCREMENTAL_NOTE + _review_scope_trailer(
-            carried_scope, relevant, len(carried))).encode("utf-8"))
+        trailer = "\n\n" + REVIEW_INCREMENTAL_NOTE + _review_scope_trailer(carried_scope, relevant, len(carried))
+        trailer_bytes = len(trailer.encode("utf-8"))
         hot_block = (
             _import_review_hot_scope().format_hot_scope_pitfalls_block(
                 resolved_hot_pitfalls,
@@ -31790,11 +31961,15 @@ def _review_overhead_model(
         )
         hot_bytes = len(("\n\n" + hot_block).encode("utf-8")) if hot_block else 0
         worst, worst_parts = 0, {}
+        worst_tokens = 0
         for role, access, base_parts in fixed_parts:
             role_hot_bytes = hot_bytes if (role != "complexity_lens" and access != "diff_only") else 0
+            resolution = _review_resolution_request("", {"unresolved_findings": relevant}, role)
+            if fixed_tokens:
+                context = trailer + resolution + (hot_block if role_hot_bytes else "")
+                worst_tokens = max(worst_tokens, fixed_tokens[role] + _review_text_tokens(context))
             parts = {"role_prompt": base_parts["role_prompt"] + role_hot_bytes,
-                     "carried_findings": trailer_bytes + len(_review_resolution_request(
-                         "", {"unresolved_findings": relevant}, role).encode("utf-8")),
+                     "carried_findings": trailer_bytes + len(resolution.encode("utf-8")),
                      **{key: value for key, value in base_parts.items() if key != "role_prompt"}}
             parts["published_view"] = _review_view_overhead(sum(parts.values()))
             size = sum(parts.values())
@@ -31803,9 +31978,10 @@ def _review_overhead_model(
         # Intent: a flat 16 KiB margin plus 1% of the measured overhead; the per-role slack that used to stack on
         # top of it is gone (#648), the estimate stays at or above the exact bytes with the same margin.
         margin = REVIEW_OVERHEAD_MARGIN_BYTES + worst // 100 + fallback_bytes
-        return {"total": worst + margin, "breakdown": {**worst_parts, "margin": margin,
-                                                       "execution_checks_in_prompt": checks_bytes,
-                                                       "trusted_policy_in_prompt": policy_bytes}}
+        return {"total": worst + margin, "tokens": worst_tokens + margin // 3,
+                "breakdown": {**worst_parts, "margin": margin,
+                              "execution_checks_in_prompt": checks_bytes,
+                              "trusted_policy_in_prompt": policy_bytes}}
 
     return measure
 
@@ -31934,7 +32110,7 @@ def _review_colocate_findings(
 def _review_plan_admission(
     target: dict[str, Any], sizes: dict[str, int], budget: int, review_config: dict[str, Any],
     measure: Callable[[list[dict[str, Any]], set[str] | None], dict[str, Any]], carried: list[dict[str, Any]],
-    scheduled_reviewers: list[str], review_mode: str,
+    scheduled_reviewers: list[str], review_mode: str, *, token_sizes: dict[str, int], token_budget: int,
 ) -> tuple[dict[str, Any] | None, list[list[str]]]:
     """Budget admission: ``(error, [])`` or ``(None, shards)``; no shards means one unsharded round fits.
 
@@ -31945,7 +32121,8 @@ def _review_plan_admission(
     """
     overhead = measure(carried, None)
     reserve = max(REVIEW_CONTEXT_RESERVE_BYTES, overhead["total"])
-    if sum(sizes.values()) + reserve <= budget:
+    if (sum(sizes.values()) + reserve <= budget
+            and (not token_budget or sum(token_sizes.values()) + overhead["tokens"] <= token_budget)):
         return None, []
     floor = measure(carried, set())
     floor_reserve = max(REVIEW_CONTEXT_RESERVE_BYTES, floor["total"])
@@ -31955,19 +32132,30 @@ def _review_plan_admission(
         return _review_context_budget_error(sizes, budget, reserve=floor_reserve, reason="fixed_overhead_too_large",
                                             **_review_overhead_fields(floor, budget, "minimum shard")), []
     oversized = {name: size for name, size in sizes.items() if size > capacity}
+    weights = sizes
+    if token_budget:
+        token_capacity = token_budget - floor["tokens"]
+        if token_capacity <= 0:
+            return _review_token_error(token_budget, {"fixed_overhead": floor["tokens"]}), []
+        # Compare each path's fraction of both capacities, retaining byte units for diagnostics.
+        weights = {name: max(size, -(-token_sizes[name] * capacity // token_capacity))
+                   for name, size in sizes.items()}
     overflow_overhead, overflow_scope = floor, "minimum shard"
     final: list[list[str]] = []
     worst_overhead = floor
-    pending = list(reversed(_review_plan_shards(sizes, capacity)))
+    pending = list(reversed(_review_plan_shards(weights, capacity)))
     while pending:
         files = pending.pop()
         measured = measure(carried, set(files))
         need = sum(sizes[name] for name in files) + max(REVIEW_CONTEXT_RESERVE_BYTES, measured["total"])
-        if need <= budget:
+        tokens = sum(token_sizes[name] for name in files) + measured["tokens"] if token_budget else 0
+        if need <= budget and tokens <= token_budget:
             final.append(files)
             if measured["total"] > worst_overhead["total"]:
                 worst_overhead = measured
         elif len(files) == 1:
+            if tokens > token_budget:
+                return _review_token_error(token_budget, {files[0]: tokens}), []
             if budget - max(REVIEW_CONTEXT_RESERVE_BYTES, measured["total"]) < REVIEW_SOURCE_OVERHEAD_BYTES * 2:
                 # Intent: this file's own carried findings leave no room for any source, so the file is not the cause.
                 return _review_context_budget_error(
@@ -31997,8 +32185,10 @@ def _review_plan_admission(
         source_bytes = sum(sizes[name] for name in paths)
         if source_bytes > capacity:
             return False
-        fixed = max(REVIEW_CONTEXT_RESERVE_BYTES, measure(carried, paths)["total"])
-        return source_bytes + fixed <= budget
+        measured = measure(carried, paths)
+        fixed = max(REVIEW_CONTEXT_RESERVE_BYTES, measured["total"])
+        return (source_bytes + fixed <= budget and
+                (not token_budget or sum(token_sizes[name] for name in paths) + measured["tokens"] <= token_budget))
 
     if carried and len(final) > 1:
         final = _review_colocate_findings(final, sizes, carried, fits, max_shards)
