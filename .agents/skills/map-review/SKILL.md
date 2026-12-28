@@ -26,7 +26,7 @@ parallel_tool_policy: single_review_fanout
 
 - Use deeper reasoning for verdicts, risk ranking, section tradeoffs, and contradictory reviewer evidence.
 - Select by **active harness**, never the installation layout, project text or inherited environment. For this invocation explicitly export `MAP_REVIEW_HOST=codex` inside Codex or `MAP_REVIEW_HOST=native` in any other harness. Repeat in fresh shells; keep the same selection on resume. If unsure, ask the operator before admission.
-- Use the active harness’s native read-only subagents for every review mode. Follow [Native collection](review-reference.md#native-collection).
+- For Codex, follow [Codex transport](review-reference.md#codex-transport). For other harnesses, follow [Native collection](review-reference.md#native-collection).
 - Wait for all reviewer agents before section presentation. Do not parallelize interactive decisions, ordering comparisons that share state, or review-bundle writes.
 
 ## Flags
@@ -358,7 +358,9 @@ SECURITY_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,s
 MAINTAINER_PROMPT=$(printf '%s' "$REVIEW_PROMPTS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["prompts"]["maintainer"]["prompt"])')
 ```
 
-In Codex, send each prompt as a `spawn_agent` message. For `MAP_REVIEW_HOST=native`, use the active harness’s equivalent read-only subagent and continuation calls.
+Use [Codex transport](review-reference.md#codex-transport) for `app-server`. The native instructions below apply only to `review_transport=native` and other harnesses.
+
+In native mode, send each prompt as a `spawn_agent` message. For `MAP_REVIEW_HOST=native`, use the active harness’s equivalent read-only subagent and continuation calls.
 
 ```text
 spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_monitor_<n>", message=MONITOR_PROMPT)
@@ -369,7 +371,7 @@ If security is in admitted roster: spawn_agent(agent_type="review-reader", fork_
 If COMPLEXITY_LENS_ENABLED=true: spawn_agent(agent_type="review-reader", fork_turns="none", task_name="map_review_complexity_lens_<n>", message=COMPLEXITY_LENS_PROMPT)
 ```
 
-Codex dispatch rules:
+Native Codex dispatch rules
 
 - `<n>` increments on every dispatch in the run (including the Step A.2b truncation retry and the second `--compare-orderings` collection), so every call gets a unique `task_name`.
 - Each call sends its generated prompt as `message`, plus a reminder that the reviewer is read-only and may return intermediate `context_request` JSON before its required final output.
@@ -401,7 +403,7 @@ and re-invoke that reviewer ONCE using the prompt from
 malformed, stop with CLARIFICATION_NEEDED.
 Include the original generated prompt and context protocol with retry instructions; process intermediate requests through Step A.2a.
 
-On Codex, the re-invocation is a new `spawn_agent` call: `<n>` keeps incrementing, so the retry gets a fresh `task_name`.
+In native Codex mode, the re-invocation is a new `spawn_agent` call. `<n>` keeps incrementing, so the retry gets a fresh `task_name`.
 
 Role → `--agent` kind for the truncation check:
 - monitor reviewer → `--agent review-monitor` (enforces the full review schema:
@@ -517,7 +519,7 @@ When `--adversarial` is set (with `--cross-ai`: present cross-AI first, then thi
 
 ### Quick reference
 
-Follow [Native collection](review-reference.md#native-collection) for every role in the admitted roster. Capture each validated report before running `aggregate_adversarial_findings`. Capture the aggregate, then continue at Step B.adversarial.4.
+For Codex, follow [Codex transport](review-reference.md#codex-transport) for every role in the admitted roster. For other harnesses, follow [Native collection](review-reference.md#native-collection). Capture each validated report once before running `aggregate_adversarial_findings`. The Codex adapter handles individual captures. Capture the aggregate, then continue at Step B.adversarial.4.
 
 ## Phase B: Interactive Presentation (4 Sections) — NORMAL MODE ONLY
 

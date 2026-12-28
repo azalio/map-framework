@@ -4217,13 +4217,20 @@ class TestMapReviewSharedSourceCodexRender:
         assert "$map-review" in codex
         assert "/map-review" in claude and "$map-review" not in claude
 
-    def test_codex_collection_uses_native_readers(self) -> None:
+    def test_codex_collection_routes_before_native_fallback(self) -> None:
         for name in ("SKILL.md.jinja", "adversarial-reference.md.jinja"):
             text = self._render(name, "codex")
             assert "Task(" not in text
             assert 'spawn_agent(agent_type="review-reader", fork_turns="none"' in text
-            assert "app-server" not in text
+            assert "app-server" in text
+            assert text.index("#codex-transport") < text.index("spawn_agent(")
             assert "native-collection" in text
+
+    def test_codex_adapter_keeps_adversarial_paraphrase_check_before_aggregation(self) -> None:
+        reference = self._render("review-reference.md.jinja", "codex")
+        route = reference.split("## Codex transport\n")[1].split("## Native collection\n")[0]
+        assert route.index("Step B.adversarial.2") < route.index("paraphrase_mismatch") < route.index("Step B.adversarial.3")
+        assert "--from-captures" in route
 
     def test_claude_render_keeps_task_dispatch(self) -> None:
         for name in ("SKILL.md.jinja", "adversarial-reference.md.jinja"):

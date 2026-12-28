@@ -14,6 +14,7 @@ from tests.test_review_trusted_policy import git, runner
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     monkeypatch.chdir(tmp_path)
     git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")

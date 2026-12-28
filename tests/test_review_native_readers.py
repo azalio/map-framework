@@ -13,7 +13,8 @@ hot_scope_repo = _repo
 @pytest.mark.parametrize("gates", ["strict", "shadow"])
 @pytest.mark.parametrize("mode", ["normal", "adversarial", "compare_orderings"])
 @pytest.mark.usefixtures("hot_scope_repo")
-def test_native_readers_can_approve(provider, gates, mode):
+def test_native_readers_can_approve(provider, gates, mode, monkeypatch):
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     _git("checkout", "main")
     Path(".map").mkdir(exist_ok=True)
     Path(".map/config.yaml").write_text(f"review:\n  security_gates: {gates}\n")
@@ -34,6 +35,8 @@ def test_native_readers_can_approve(provider, gates, mode):
         check_timeouts={"suite": 15},
     )
     assert admission["status"] == "success" and admission["review_mode"] == mode, admission
+    if provider == "codex":
+        assert admission["review_transport"] == "native"
     assert admission["target"]["security_gate_policy"]["mode"] == gates
     assert runner.create_review_bundle(branch="feature")["status"] == "success"
     assert runner.run_test_gate(check_id="suite", branch="feature")["passed"]

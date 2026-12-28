@@ -26,7 +26,7 @@ def _record_computed_verdict(workspace: Path, round_id: str) -> None:
 
 @pytest.mark.parametrize("flags", ["", "--compare-orderings", "--adversarial", "--adversarial --compare-orderings"])
 @pytest.mark.parametrize("gap", ["scope", "denied", "check", "codex"])
-def test_pending_third_round_resumes_across_restart(review_git_workspace, flags, gap):
+def test_pending_third_round_resumes_across_restart(review_git_workspace, flags, gap, monkeypatch):
     """Keep incomplete third attempts resumable and count only terminal attempts."""
     workspace = review_git_workspace
     profile = Path(".claude/agents/review-reader.md")
@@ -34,6 +34,7 @@ def test_pending_third_round_resumes_across_restart(review_git_workspace, flags,
     profile.write_text("---\nname: review-reader\ntools: Read, Glob, Grep\n---\n")
     provider = "codex" if gap == "codex" else "claude"
     if provider == "codex":
+        monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
         reader = Path(".codex/agents/review-reader.toml")
         reader.parent.mkdir(parents=True, exist_ok=True)
         reader.write_bytes((Path(__file__).resolve().parents[1] / reader).read_bytes())

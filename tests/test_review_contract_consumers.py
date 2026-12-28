@@ -91,6 +91,7 @@ def _assert_all_repo_refs_serve(built: dict, roles: list[str], *, branch: str = 
 
 
 def test_python_nested_packages_surface_round1_consumers_and_serve_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAP_CODEX_REVIEW_TRANSPORT", "native")
     monkeypatch.chdir(tmp_path)
     _init_git_repo(
         tmp_path,

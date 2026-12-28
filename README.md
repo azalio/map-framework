@@ -196,9 +196,13 @@ After the last Monitor, `map-efficient` checks the combined changes for contract
 
 For stacked PRs, use `/map-review --base-ref runtime` (Codex: `$map-review --base-ref runtime`) to review only the child branch's changes against its parent's merge-base, including dirty work. Trusted review policy still comes from the default branch. An unrelated fast-forward of the target branch preserves the current round and its reviewer reports.
 
-`/map-review` requires coverage of changed paths against the selected base, including local edits. Unchanged repository files remain optional, snapshot-bound dependency context. Codex and Claude launch a native `review-reader` for each scheduled role. Other harnesses use their own read-only subagents. MAP records runtime isolation as `unverified`. Reviews can reach `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
+`/map-review` requires coverage of changed paths against the selected base, including local edits. Unchanged repository files remain optional, snapshot-bound dependency context. Claude launches a native `review-reader` for each scheduled role. Other harnesses use their own read-only subagents. MAP records runtime isolation as `unverified`. Reviews can reach `COMPLETE` and `PROCEED` in both `shadow` and `strict`.
 
-To reduce handoffs for large reviews, run `export MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` before starting Codex. The review parent requests larger chunks only when it can capture at least 65,536 tokens and relay 50 KiB verbatim. [Adaptive delivery](docs/USAGE.md#adaptive-codex-delivery) is off by default.
+Codex uses a separate read-only thread for each role, shard and ordering. The adapter sends the frozen inputs through `codex app-server --stdio` and captures the reports. Set `MAP_CODEX_REVIEW_TRANSPORT=native` before starting a new round to use the harness’s own subagents instead. Claude and other harnesses keep their native readers.
+
+By default, MAP [sizes Codex review shards](docs/USAGE.md#codex-reader-window) so that each reader’s estimated input fits within 75% of its context window. MAP assumes 200,000 tokens when the window is unknown.
+
+To reduce handoffs for large native reviews, run `export MAP_CODEX_REVIEW_ADAPTIVE_CHUNKS=1` before starting Codex. The review parent requests larger chunks only when it can capture at least 65,536 tokens and relay 50 KiB verbatim. [Adaptive delivery](docs/USAGE.md#adaptive-codex-delivery) is off by default.
 
 A guessed dependency path outside the admitted review inventory returns a recoverable diagnostic with bounded, permitted path suggestions. Retry a suggested path through the same runner; this neither expands access nor permits live repository discovery. Actual access restrictions and stale snapshots still fail closed.
 

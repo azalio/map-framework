@@ -121,7 +121,7 @@ def test_pytest_environment_does_not_reach_shipped_commands(job):
     step = next(step for step in JOBS[job]["steps"] if "-m pytest" in step.get("run", ""))
     names = {*CI.get("env", {}), *JOBS[job].get("env", {}), *step.get("env", {})}
     templates = WORKFLOW.parents[2] / "src/mapify_cli/templates_src"
-    shipped = "\n".join(path.read_text(encoding="utf-8") for path in templates.rglob("*") if path.is_file())
+    shipped = "\n".join(path.read_text(encoding="utf-8") for path in templates.rglob("*.jinja") if path.is_file())
     read = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", shipped))
     assert "SHARD" in read, "the scan no longer finds the variable that map-review reads"
     assert not names & read

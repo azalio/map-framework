@@ -8,6 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +33,7 @@ def repository(tmp_path, monkeypatch):
     return tmp_path
 
 
+@patch.dict(os.environ, MAP_CODEX_REVIEW_TRANSPORT="native")
 def prepare(mode="normal", *, base_ref=None):
     """Admit one snapshot and build its role-scoped immutable resources."""
     admitted = runner.begin_review_run(review_mode=mode, arguments="--adversarial --compare-orderings" if mode == "compare_orderings" else "", round_id="delivery-round", provider="codex", branch="feature", base_ref=base_ref)

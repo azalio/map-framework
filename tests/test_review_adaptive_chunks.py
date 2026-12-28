@@ -93,6 +93,7 @@ def test_adaptive_reread_stops_at_acknowledged_prefix(repository, monkeypatch):
 
 
 def test_serialized_budget_on_installed_cli(repository, monkeypatch):
+    monkeypatch.setenv("MAP_REVIEW_CONTEXT_WINDOW_TOKENS", "500000")
     install = repository / ".map" / "installation"
     result = CliRunner().invoke(app, ["init", str(install), "--provider", "codex", "--no-git", "--mcp", "none"])
     assert result.exit_code == 0, result.output

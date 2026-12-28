@@ -63,6 +63,8 @@ worker(map_step_runner, sys.argv[3], sys.argv[4])
 """
     env = private_environment(root)
     env.update(PYTHONPATH=str(checkout / "src"))
+    if provider == "codex":
+        env["MAP_CODEX_REVIEW_TRANSPORT"] = "native"
     result = subprocess.run([sys.executable, "-c", code, str(scripts), str(ROOT), operation, provider],
                             cwd=root, env=env, capture_output=True, text=True, timeout=1800, check=False)
     if expected_success:
