@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-28
+
 ### Added
 
 - Codex readers can revisit a disputed candidate or reread the task after an incorrect `all_clear` report. The adapter checks that the revised report preserves earlier findings and evidence. (#875)
