@@ -373,10 +373,18 @@ def test_recheck_must_keep_evidence_and_predictor_defects():
     for role, key in [("monitor", "issues"), ("blind", "findings"), ("maintainer", "findings")]:
         assert adapter.preserves_findings({key: [issue]}, {key: [issue, {"description": "new"}]}, role)
         assert not adapter.preserves_findings({key: [issue]}, {key: [{**issue, "evidence_refs": []}]}, role)
+        previous = {key: [issue], "evidence": [ref]}
+        assert adapter.preserves_findings(previous, {**previous, "evidence": [ref, {"quote": "new"}]}, role)
+        assert not adapter.preserves_findings(previous, {**previous, "evidence": []}, role)
+    audit = {"monitor_severity_audit": [{"issue": "changed return", "severity": "minor"}]}
+    assert not adapter.preserves_findings(audit, {}, "monitor")
     predictor = {"bug_class": "API", "cause": "removed argument", "evidence_refs": [ref],
-                 "additional_defects": [{"cause": "changed return", "evidence_refs": [ref]}],
+                 "evidence": [ref], "landmine_evidence": "changed return",
+                 "additional_defects": [{"cause": "changed return", "evidence_refs": [ref], "evidence": [ref]}],
                  "predicted_state": {"breaking_changes": ["argument removed"]}}
     assert adapter.preserves_findings(predictor, predictor, "predictor")
+    missing = {**predictor["additional_defects"][0], "evidence": []}
+    assert not adapter.preserves_findings(predictor, {**predictor, "additional_defects": [missing]}, "predictor")
     for key in predictor:
         revised = {k: v for k, v in predictor.items() if k != key}
         assert not adapter.preserves_findings(predictor, revised, "predictor")

@@ -290,20 +290,22 @@ def preserves_findings(previous: dict[str, Any], revised: dict[str, Any], role: 
             return old == new
         return Counter(map(runner._review_candidate_digest, old)) <= Counter(map(runner._review_candidate_digest, new))
 
-    for key in ("issues", "findings", "resolved_findings", "evidence_refs"):
+    for key in ("issues", "findings", "resolved_findings", "monitor_severity_audit"):
         if not contains(previous.get(key), revised.get(key)):
             return False
-    if role == "predictor":
-        if not contains(previous.get("predicted_state", {}).get("breaking_changes"),
-                        revised.get("predicted_state", {}).get("breaking_changes")):
+    if role != "predictor":
+        return all(contains(previous.get(key), revised.get(key)) for key in ("evidence", "evidence_refs"))
+    if not contains(previous.get("predicted_state", {}).get("breaking_changes"),
+                    revised.get("predicted_state", {}).get("breaking_changes")):
+        return False
+    fields = ("bug_class", "cause", "failure_scenario", "evidence_refs", "reachability",
+              "baseline_attribution", "landmine_evidence", "evidence")
+    for defect in [previous, *previous.get("additional_defects", [])]:
+        if not any(defect.get(key) for key in fields):
+            continue
+        if not any(all(contains(defect.get(key), new.get(key)) for key in fields)
+                   for new in [revised, *revised.get("additional_defects", [])]):
             return False
-        fields = ("bug_class", "cause", "failure_scenario", "evidence_refs", "reachability", "baseline_attribution")
-        for defect in [previous, *previous.get("additional_defects", [])]:
-            if not any(defect.get(key) for key in fields):
-                continue
-            if not any(all(contains(defect.get(key), new.get(key)) for key in fields)
-                       for new in [revised, *revised.get("additional_defects", [])]):
-                return False
     return True
 
 
