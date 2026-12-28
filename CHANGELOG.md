@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [5.2.0] - 2026-12-28
-
 ### Added
 
 - Codex readers can revisit a disputed candidate or reread the task after an incorrect `all_clear` report. The adapter checks that the revised report preserves earlier findings and evidence. (#875)
@@ -34,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Go mutation precheck names skipped tests and keeps the result inconclusive instead of reporting a failure or timeout. (#861)
 - An installed review runner skips external bundle validation when the available `mapify_cli` schema comes from a different version. (#867)
 - Repeating `mapify init` no longer adds duplicate runtime exclusions to `.git/info/exclude` after unrelated negation rules. (#852)
+
+## [5.2.0] - 2026-12-28
+
+The [release workflow](https://github.com/azalio/map-framework/actions/runs/52382404992) stopped before publication because GitHub could not assign a macOS runner. Version 5.2.0 is a Git tag only.
 
 ## [5.1.1] - 2026-12-21
 
