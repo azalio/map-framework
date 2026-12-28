@@ -192,6 +192,17 @@ def test_adversarial_parent_can_check_misread_before_aggregation(review):
     assert result["all_clear"] is again["all_clear"] is True
     assert "default:adversarial" not in current()["receipts"]
 
+    class Corrected(Blind):
+        def turn(self, text):
+            assert json.loads(text)["type"] == "finalize"
+            assert "intent" in json.loads(text)["correction"]
+            return super().turn(text).replace("The change deletes code.py.", "The change sets value to 2.")
+
+    corrected = Corrected()
+    updated = adapter.collect("blind", "r", prompts, recheck_intent=True, host_factory=lambda: corrected)
+    assert updated["paraphrase"]["change"] == "The change sets value to 2."
+    assert corrected.started == ["01941f29-7c00-7000-8000-000000000001"]
+
 
 def test_wrong_role_is_rejected_before_launch(review):
     prompts = prepare()
@@ -272,6 +283,10 @@ def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(
     adapter = importlib.import_module("map_review_codex")
     prompts = prepare()
 
+    issue = {"severity": "minor", "category": "correctness", "description": "Unrelated dependency issue",
+             "file_path": "dep.py", "line_range": "1",
+             "evidence_refs": [{"file_path": "dep.py", "revision": "current", "quote": "DEP = 1"}]}
+
     class Audit(Reader):
         def start(self, prior, profile):
             if lost and prior and (not interrupt_optional or getattr(self, "disconnected", False)):
@@ -295,7 +310,12 @@ def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(
             if recheck := json.loads(text).get("recheck"):
                 assert recheck["cause"] == "changed value" and recheck["failure_scenario"] == "stale consumer"
                 assert "dismissal_reason" not in recheck
-                return json.dumps({**json.loads(answer), "summary": "Rechecked the consumer."})
+                previous = message["previous_report"]
+                assert previous["issues"] == [issue] and "context_receipt" not in previous
+                return json.dumps({**json.loads(answer), "summary": "Rechecked the consumer.",
+                                   "issues": [] if getattr(self, "drop", False) else previous["issues"]})
+            if message["type"] == "finalize":
+                return json.dumps({**json.loads(answer), "issues": [issue]})
             return answer
 
     host = Audit()
@@ -329,9 +349,37 @@ def test_candidate_recheck_resumes_and_replaces_only_the_requested_report(
     assert changed["sha256"] != original["sha256"]
     revised = runner._read_review_shard(path.parent, changed)
     assert revised["summary"] == "Rechecked the consumer."
+    assert revised["issues"] == [issue]
     assert not runner._review_delivery_problem(current(), "monitor", revised, "")
     assert adapter.collect("monitor", "r", prompts, recheck=key,
                            host_factory=lambda: pytest.fail("duplicate recheck"))["reused"]
+    if not lost and not interrupt_optional:
+        ledger = json.loads(path.read_bytes())
+        entry = ledger["discarded_candidates"][0]
+        entry["candidate"]["dismissal_reason"] = "new reasoning"
+        entry["binding"] = runner._review_candidate_digest(
+            [entry["candidate"], {k: row[k] for k in ("target", "policy_hash")}])
+        path.write_text(json.dumps(ledger))
+        host.drop = True
+        with pytest.raises(ValueError, match="preserve"):
+            adapter.collect("monitor", "r", prompts, recheck=key, host_factory=lambda: host)
+        assert current()["receipts"]["default:monitor"] == changed
+
+
+def test_recheck_must_keep_evidence_and_predictor_defects():
+    adapter = importlib.import_module("map_review_codex")
+    ref = {"file_path": "api.py", "revision": "current", "quote": "return 2"}
+    issue = {"description": "changed return", "evidence_refs": [ref]}
+    for role, key in [("monitor", "issues"), ("blind", "findings"), ("maintainer", "findings")]:
+        assert adapter.preserves_findings({key: [issue]}, {key: [issue, {"description": "new"}]}, role)
+        assert not adapter.preserves_findings({key: [issue]}, {key: [{**issue, "evidence_refs": []}]}, role)
+    predictor = {"bug_class": "API", "cause": "removed argument", "evidence_refs": [ref],
+                 "additional_defects": [{"cause": "changed return", "evidence_refs": [ref]}],
+                 "predicted_state": {"breaking_changes": ["argument removed"]}}
+    assert adapter.preserves_findings(predictor, predictor, "predictor")
+    for key in predictor:
+        revised = {k: v for k, v in predictor.items() if k != key}
+        assert not adapter.preserves_findings(predictor, revised, "predictor")
 
 
 def test_aggregate_requires_individual_app_server_capture_even_after_delivery(review):

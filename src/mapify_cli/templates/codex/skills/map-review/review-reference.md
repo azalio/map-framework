@@ -100,7 +100,7 @@ Read `review_transport` from the admission result. New Codex rounds use `app-ser
 
 For `app-server`, pipe the successful prompt builder’s JSON to the adapter once per scheduled reviewer and enabled complexity lens. Pass the admitted round and the builder’s shard. For compare mode run each role twice, with `--ordering default` and `--ordering reverse`. Otherwise omit `--ordering`. Run independent roles concurrently when possible. The adapter loads only the role’s registered resources, verifies the completed turn against its stored input and records each ACK. It sends the finalization token in a separate turn, validates the response and captures the report. The optional lens returns text. Skip native dispatch and individual capture. The adapter returns each captured report’s `paraphrase`, including when it reuses a capture. In normal reviews continue with Step A.3.
 
-In adversarial reviews, perform the intent check in Step B.adversarial.2 before aggregation. Compare each `paraphrase` with the PR or task intent for every shard and ordering. If a reviewer misread the change, keep the evidence for a `paraphrase_mismatch` objection on each of that reviewer’s findings. If that reviewer returned `all_clear`, stop and report INCOMPLETE. Repeating the command would reuse the same report. After the operator clarifies the review inputs, use `abandon_review_round` with the pending round ID and a reason, then start a fresh round.
+In adversarial reviews, perform the intent check in Step B.adversarial.2 before aggregation. Compare each `paraphrase` with the PR or task intent for every shard and ordering. If a reviewer misread the change, keep the evidence for a `paraphrase_mismatch` objection on each of that reviewer’s findings. If that reviewer returned `all_clear`, repeat the adapter command with `--recheck-intent`. Compare the revised `paraphrase` with the original task. If the misunderstanding persists, stop and report INCOMPLETE. If the review inputs change, use `abandon_review_round` with the pending round ID and a reason, then start a fresh round.
 
 Otherwise, in Step B.adversarial.3 build and capture the aggregate using `--from-captures`. Record the objections once the ledger assigns finding IDs.
 
@@ -121,6 +121,8 @@ If Codex reports that it lost an unfinished reader’s thread, repeat the adapte
 To recheck a disputed candidate, add `--recheck RVC-<id>` to the adapter command for each applicable reader. Use the candidate ID from the ledger and the original round, shard and ordering. The adapter sends the hypothesis and evidence locations to the same thread for an independent assessment. It captures the complete revised report. A plain retry reuses the saved report. Repeating the latest `--recheck` also reuses it if the candidate binding still matches. Rebuild any affected adversarial aggregate and refresh the ledger before recording the audit.
 
 If Codex reports a lost thread during a candidate audit, repeat the command with both `--recheck` and `--replace-missing`. The new reader receives the frozen inputs from byte zero before reassessing the candidate. In adversarial mode, each successful role in the aggregate needs a matching individual capture.
+
+Each recheck includes the role’s previous report for that shard and ordering. The adapter verifies its hash and omits the old delivery receipt. The reader gets one retry in total to correct invalid JSON, a bad receipt or missing findings and evidence. If the retry fails, the previous report stays on disk.
 
 In native mode, follow [Native collection](review-reference.md#native-collection).
 
@@ -832,7 +834,7 @@ The finding is not dismissed: it stays counted, gets `paraphrase_recheck=true` (
 the evidence in `paraphrase_recheck_evidence`) and escalates for a human re-check.
 The recheck is stored apart from the finding's single ordinary objection, so a
 downgrade and a paraphrase recheck on the same finding both apply, in either order. A misreading reviewer that returned `all_clear` has no
-finding to mark; its clean result proves nothing. For `app-server`, follow [Codex transport](#codex-transport) when a reviewer misreads the task and returns `all_clear`. Only native readers can repeat the review in the same round. There is no automatic judge of
+finding to mark; its clean result proves nothing. For `app-server`, follow [Codex transport](#codex-transport) when a reviewer misreads the task and returns `all_clear`. There is no automatic judge of
 paraphrase quality — the comparison stays with the parent or the human.
 
 ### Evidence validation in the admitted round

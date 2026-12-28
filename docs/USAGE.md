@@ -644,6 +644,10 @@ To recheck a disputed candidate, add `--recheck RVC-<id>` to the adapter command
 
 If Codex reports a lost thread during a candidate audit, repeat the command with both `--recheck` and `--replace-missing`. The new reader receives the frozen inputs from byte zero before reassessing the candidate. In adversarial mode, each successful role in the aggregate needs a matching individual capture.
 
+Use `--recheck-intent` when a reviewer misunderstood the task and returned `all_clear`. This asks the same role to reread the existing inputs. If Codex lost the thread, add `--replace-missing`. Start a fresh round if the task itself changed.
+
+Each recheck includes the role’s previous report for that shard and ordering. The adapter verifies its hash and omits the old delivery receipt. The reader gets one retry in total to correct invalid JSON, a bad receipt or missing findings and evidence. If the retry fails, the previous report stays on disk.
+
 Use the native transport for adaptive chunks or a native file reader.
 
 ### Codex reader window
