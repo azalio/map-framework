@@ -56,7 +56,6 @@ none = [
     "requirements-test.txt",
     ".agents/*",
     ".claude/*",
-    ".claude-plugin/*",
     ".codex/*",
     ".map/scripts/*",
     ".map/static-analysis/*",

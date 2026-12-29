@@ -41,6 +41,8 @@ the opposite provider stays unchanged ([details](docs/USAGE.md#skill-description
 
 **1. Install**
 
+Use the Mapify CLI for Claude Code and Codex. Installation through the Claude Code plugin marketplace is no longer supported.
+
 ```bash
 uv tool install mapify-cli
 
@@ -75,7 +77,7 @@ Claude Code:
 
 ```bash
 cd your-project
-mapify init
+mapify init .
 claude
 ```
 
